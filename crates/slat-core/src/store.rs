@@ -1,0 +1,558 @@
+use crate::model::{
+    LayoutMode, SlatId, SlatState, SpaceId, SpaceState, WidthPreset, WorkspaceState,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Per-origin user preferences persisted in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SitePref {
+    pub zoom_level: f64,
+    pub shield_enabled: bool,
+}
+
+impl Default for SitePref {
+    fn default() -> Self {
+        Self {
+            zoom_level: 0.0,
+            shield_enabled: true,
+        }
+    }
+}
+
+/// History search hit ranked by FTS5 match + frecency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryHit {
+    pub url: String,
+    pub title: String,
+    pub visit_count: i64,
+    pub last_visit_epoch: i64,
+    pub frecency: f64,
+}
+
+/// Parsed Omnibar input classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedInput {
+    Command { name: String, args: String },
+    Navigate(String),
+}
+
+/// Resolves Omnibar text into either a `:command` or a navigable URL / search query.
+pub fn resolve_omnibar_input(input: &str, search_engine_template: &str) -> ResolvedInput {
+    let trimmed = input.trim();
+    if let Some(cmd_body) = trimmed.strip_prefix(':') {
+        let mut parts = cmd_body.trim().splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").to_ascii_lowercase();
+        let args = parts.next().unwrap_or("").trim().to_string();
+        return ResolvedInput::Command { name, args };
+    }
+
+    if trimmed.is_empty() {
+        return ResolvedInput::Navigate("about:blank".to_string());
+    }
+
+    if let Ok(parsed) = Url::parse(trimmed)
+        && matches!(
+            parsed.scheme(),
+            "http" | "https" | "about" | "file" | "data"
+        )
+    {
+        return ResolvedInput::Navigate(parsed.to_string());
+    }
+
+    // Hostname / localhost[:port][/path] heuristic (no whitespace).
+    if !trimmed.contains(char::is_whitespace) {
+        let host_part = trimmed.split('/').next().unwrap_or("");
+        let host_no_port = host_part.split(':').next().unwrap_or("");
+        let is_local = host_no_port.eq_ignore_ascii_case("localhost")
+            || host_no_port == "127.0.0.1"
+            || host_no_port.ends_with(".localhost")
+            || host_no_port.ends_with(".test");
+        let looks_like_domain = is_local
+            || (host_no_port.contains('.')
+                && !host_no_port.starts_with('.')
+                && !host_no_port.ends_with('.'));
+        if looks_like_domain {
+            let scheme = if is_local { "http" } else { "https" };
+            let candidate = format!("{scheme}://{trimmed}");
+            if let Ok(parsed) = Url::parse(&candidate) {
+                return ResolvedInput::Navigate(parsed.to_string());
+            }
+        }
+    }
+
+    let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+    let url = if search_engine_template.contains("{query}") {
+        search_engine_template.replace("{query}", &encoded)
+    } else {
+        format!("{search_engine_template}{encoded}")
+    };
+    ResolvedInput::Navigate(url)
+}
+
+/// SQLite WAL + FTS5 persistence store (`~/Library/Application Support/slat/slat.db`).
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Returns the default database path `~/Library/Application Support/slat/slat.db`.
+    pub fn default_db_path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join("Library/Application Support/slat/slat.db"))
+    }
+
+    /// Opens or creates the SQLite WAL database at `path`.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Opens an in-memory database for unit tests and `--smoke`.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS spaces (
+                id INTEGER PRIMARY KEY,
+                ord INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                layout_mode TEXT NOT NULL,
+                focused_slat_id INTEGER,
+                strip_scroll_x REAL NOT NULL DEFAULT 0.0,
+                tile_window_start INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS slats (
+                id INTEGER PRIMARY KEY,
+                space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                ord INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                width_preset TEXT NOT NULL,
+                zoom_level REAL NOT NULL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                visit_count INTEGER NOT NULL DEFAULT 1,
+                last_visit_epoch INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                url,
+                title,
+                content='history',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
+                INSERT INTO history_fts(rowid, url, title)
+                VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
+                INSERT INTO history_fts(history_fts, rowid, url, title)
+                VALUES ('delete', old.id, old.url, old.title);
+                INSERT INTO history_fts(rowid, url, title)
+                VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+                INSERT INTO history_fts(history_fts, rowid, url, title)
+                VALUES ('delete', old.id, old.url, old.title);
+            END;
+
+            CREATE TABLE IF NOT EXISTS site_prefs (
+                host TEXT PRIMARY KEY,
+                zoom_level REAL NOT NULL DEFAULT 0.0,
+                shield_enabled INTEGER NOT NULL DEFAULT 1
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Saves the full workspace Spaces and Slats atomically.
+    pub fn save_workspace(&mut self, ws: &WorkspaceState) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM slats", [])?;
+        tx.execute("DELETE FROM spaces", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_space_id', ?1)",
+            params![ws.active_space.0.to_string()],
+        )?;
+
+        for (space_ord, space) in ws.spaces.iter().enumerate() {
+            let layout_str = match space.layout_mode {
+                LayoutMode::Strip => "strip",
+                LayoutMode::Tile => "tile",
+            };
+            tx.execute(
+                "INSERT INTO spaces (id, ord, name, layout_mode, focused_slat_id, strip_scroll_x, tile_window_start)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    space.id.0 as i64,
+                    space_ord as i64,
+                    space.name,
+                    layout_str,
+                    space.focused_slat.map(|s| s.0 as i64),
+                    space.strip_scroll_x as f64,
+                    space.tile_window_start as i64,
+                ],
+            )?;
+
+            for (slat_ord, slat) in space.slats.iter().enumerate() {
+                let preset_str = match slat.width_preset {
+                    WidthPreset::Half => "half",
+                    WidthPreset::ThreeQuarter => "three_quarter",
+                    WidthPreset::Full => "full",
+                };
+                tx.execute(
+                    "INSERT INTO slats (id, space_id, ord, url, title, width_preset, zoom_level)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        slat.id.0 as i64,
+                        space.id.0 as i64,
+                        slat_ord as i64,
+                        slat.url,
+                        slat.title,
+                        preset_str,
+                        slat.zoom_level,
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads persisted Spaces and Slats if any exist in the store.
+    pub fn load_workspace(&self) -> Result<Option<WorkspaceState>, StoreError> {
+        let mut space_stmt = self.conn.prepare(
+            "SELECT id, name, layout_mode, focused_slat_id, strip_scroll_x, tile_window_start
+             FROM spaces ORDER BY ord ASC",
+        )?;
+        let space_rows = space_stmt.query_map([], |row| {
+            let id = SpaceId(row.get::<_, i64>(0)? as u64);
+            let name: String = row.get(1)?;
+            let layout_str: String = row.get(2)?;
+            let focused: Option<i64> = row.get(3)?;
+            let strip_scroll_x: f64 = row.get(4)?;
+            let tile_window_start: i64 = row.get(5)?;
+            Ok((
+                id,
+                name,
+                if layout_str == "tile" {
+                    LayoutMode::Tile
+                } else {
+                    LayoutMode::Strip
+                },
+                focused.map(|v| SlatId(v as u64)),
+                strip_scroll_x as f32,
+                tile_window_start.max(0) as usize,
+            ))
+        })?;
+
+        let mut spaces: Vec<SpaceState> = Vec::new();
+        for row in space_rows {
+            let (id, name, layout_mode, focused_slat, strip_scroll_x, tile_window_start) = row?;
+            let mut slat_stmt = self.conn.prepare(
+                "SELECT id, url, title, width_preset, zoom_level
+                 FROM slats WHERE space_id = ?1 ORDER BY ord ASC",
+            )?;
+            let slat_rows = slat_stmt.query_map(params![id.0 as i64], |srow| {
+                let sid = SlatId(srow.get::<_, i64>(0)? as u64);
+                let url: String = srow.get(1)?;
+                let title: String = srow.get(2)?;
+                let preset_str: String = srow.get(3)?;
+                let zoom_level: f64 = srow.get(4)?;
+                let mut slat = SlatState::new(sid, url);
+                slat.title = title;
+                slat.width_preset = match preset_str.as_str() {
+                    "half" => WidthPreset::Half,
+                    "full" => WidthPreset::Full,
+                    _ => WidthPreset::ThreeQuarter,
+                };
+                slat.zoom_level = zoom_level;
+                Ok(slat)
+            })?;
+            let mut slats = Vec::new();
+            for slat in slat_rows {
+                slats.push(slat?);
+            }
+            let mut space = SpaceState::new(id, name);
+            space.layout_mode = layout_mode;
+            space.slats = slats;
+            space.focused_slat = focused_slat;
+            space.strip_scroll_x = strip_scroll_x;
+            space.tile_window_start = tile_window_start;
+            spaces.push(space);
+        }
+
+        if spaces.is_empty() {
+            return Ok(None);
+        }
+
+        let active_str: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'active_space_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let active_space = active_str.and_then(|s| s.parse::<u64>().ok()).map(SpaceId);
+
+        Ok(Some(WorkspaceState::from_persisted(spaces, active_space)))
+    }
+
+    /// Records or increments a URL visit for FTS5 frecency autocomplete.
+    pub fn record_visit(&self, url: &str, title: &str, now_epoch: i64) -> Result<(), StoreError> {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() || trimmed_url == "about:blank" {
+            return Ok(());
+        }
+        let display_title = if title.trim().is_empty() {
+            trimmed_url
+        } else {
+            title.trim()
+        };
+        self.conn.execute(
+            "INSERT INTO history (url, title, visit_count, last_visit_epoch)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                visit_count = history.visit_count + 1,
+                last_visit_epoch = MAX(history.last_visit_epoch, excluded.last_visit_epoch)",
+            params![trimmed_url, display_title, now_epoch],
+        )?;
+        Ok(())
+    }
+
+    /// Searches history via FTS5 prefix tokens (or recent entries when `query` is blank),
+    /// ordered by frecency (`visit_count / (1.0 + age_days)`).
+    pub fn search_history(
+        &self,
+        query: &str,
+        now_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryHit>, StoreError> {
+        let limit_i64 = (limit.max(1)) as i64;
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter_map(|tok| {
+                let cleaned: String = tok
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(format!("\"{cleaned}\"*"))
+                }
+            })
+            .collect();
+
+        let mut hits = Vec::new();
+        if tokens.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT url, title, visit_count, last_visit_epoch,
+                        (CAST(visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - last_visit_epoch) AS REAL)) / 86400.0)) AS frecency
+                 FROM history
+                 ORDER BY frecency DESC, last_visit_epoch DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now_epoch, limit_i64], map_history_hit)?;
+            for row in rows {
+                hits.push(row?);
+            }
+        } else {
+            let fts_query = tokens.join(" AND ");
+            let mut stmt = self.conn.prepare(
+                "SELECT h.url, h.title, h.visit_count, h.last_visit_epoch,
+                        (CAST(h.visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - h.last_visit_epoch) AS REAL)) / 86400.0)) AS frecency
+                 FROM history_fts
+                 JOIN history h ON h.id = history_fts.rowid
+                 WHERE history_fts MATCH ?2
+                 ORDER BY frecency DESC, h.last_visit_epoch DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![now_epoch, fts_query, limit_i64], map_history_hit)?;
+            for row in rows {
+                hits.push(row?);
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Reads per-host preferences, returning defaults if none are stored.
+    pub fn get_site_pref(&self, host: &str) -> Result<SitePref, StoreError> {
+        let normalized = host.trim().to_ascii_lowercase();
+        let pref = self
+            .conn
+            .query_row(
+                "SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1",
+                params![normalized],
+                |row| {
+                    let zoom_level: f64 = row.get(0)?;
+                    let shield_int: i64 = row.get(1)?;
+                    Ok(SitePref {
+                        zoom_level,
+                        shield_enabled: shield_int != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(pref.unwrap_or_default())
+    }
+
+    /// Upserts per-host zoom level and shield toggle.
+    pub fn set_site_pref(&self, host: &str, pref: SitePref) -> Result<(), StoreError> {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO site_prefs (host, zoom_level, shield_enabled)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(host) DO UPDATE SET
+                zoom_level = excluded.zoom_level,
+                shield_enabled = excluded.shield_enabled",
+            params![normalized, pref.zoom_level, i64::from(pref.shield_enabled)],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
+    Ok(HistoryHit {
+        url: row.get(0)?,
+        title: row.get(1)?,
+        visit_count: row.get(2)?,
+        last_visit_epoch: row.get(3)?,
+        frecency: row.get(4)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sqlite_store_round_trip_and_frecency_ranking() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("slat.db");
+
+        let mut ws = WorkspaceState::new_with_initial_slat("https://rust-lang.org");
+        let s2 = ws.create_space("Work");
+        ws.toggle_layout_mode();
+        let slat_b = ws.open_slat_adjacent(Some(s2), "https://github.com/anomalyco/rune", true);
+        ws.slat_mut(slat_b).unwrap().width_preset = WidthPreset::Full;
+        ws.slat_mut(slat_b).unwrap().title = "Rune UI".to_string();
+
+        {
+            let mut store = Store::open(&db_path).unwrap();
+            store.save_workspace(&ws).unwrap();
+            store
+                .set_site_pref(
+                    "github.com",
+                    SitePref {
+                        zoom_level: 1.5,
+                        shield_enabled: false,
+                    },
+                )
+                .unwrap();
+
+            let now = 1_766_000_000;
+            store
+                .record_visit("https://old.example.com", "Rust Old Docs", now - 86400 * 30)
+                .unwrap();
+            for _ in 0..5 {
+                store
+                    .record_visit("https://doc.rust-lang.org", "Rust Book", now)
+                    .unwrap();
+            }
+
+            let hits = store.search_history("rust", now, 10).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].url, "https://doc.rust-lang.org");
+        }
+
+        // Re-open from disk and verify exact state restore.
+        let store2 = Store::open(&db_path).unwrap();
+        let restored = store2
+            .load_workspace()
+            .unwrap()
+            .expect("workspace restored");
+        assert_eq!(restored.spaces.len(), 2);
+        assert_eq!(restored.active_space, s2);
+        assert_eq!(restored.space(s2).unwrap().layout_mode, LayoutMode::Tile);
+        assert_eq!(
+            restored.slat(slat_b).unwrap().1.width_preset,
+            WidthPreset::Full
+        );
+        assert_eq!(restored.slat(slat_b).unwrap().1.title, "Rune UI");
+
+        let pref = store2.get_site_pref("github.com").unwrap();
+        assert!(!pref.shield_enabled);
+        assert!((pref.zoom_level - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn omnibar_url_resolver_handles_commands_local_hosts_domains_and_queries() {
+        let tmpl = "https://duckduckgo.com/?q={query}";
+        assert_eq!(
+            resolve_omnibar_input(":space new Dev", tmpl),
+            ResolvedInput::Command {
+                name: "space".to_string(),
+                args: "new Dev".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_omnibar_input("localhost:3000/app", tmpl),
+            ResolvedInput::Navigate("http://localhost:3000/app".to_string())
+        );
+        assert_eq!(
+            resolve_omnibar_input("example.com/docs", tmpl),
+            ResolvedInput::Navigate("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            resolve_omnibar_input("rust edition 2024", tmpl),
+            ResolvedInput::Navigate("https://duckduckgo.com/?q=rust+edition+2024".to_string())
+        );
+    }
+}

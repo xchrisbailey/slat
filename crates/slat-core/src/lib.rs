@@ -1,0 +1,25 @@
+#![forbid(unsafe_code)]
+//! Pure domain state machine, spatial Strip & Tile layout geometry, Hint labeler,
+//! Dual-Layer KeyRouter, config loader, and SQLite WAL + FTS5 persistence.
+
+pub mod config;
+pub mod hints;
+pub mod keymap;
+pub mod layout;
+pub mod model;
+pub mod store;
+
+pub use config::{Config, KeymapOverrides, ThemeMode};
+pub use hints::{
+    HINT_ALPHABET, HintEntry, HintSession, HintStep, HintTarget, generate_hint_labels,
+};
+pub use keymap::{Action, InputMode, KeyRouter, KeyStroke, Modifiers, RouteOutcome};
+pub use layout::{
+    SlatRect, StripLayout, TileLayout, TilePagination, compute_strip_layout, compute_tile_layout,
+    ensure_focused_visible,
+};
+pub use model::{
+    CLOSED_SLAT_CAP, ClosedSlat, LayoutMode, SlatId, SlatState, SpaceId, SpaceState, WidthPreset,
+    WorkspaceState,
+};
+pub use store::{HistoryHit, ResolvedInput, SitePref, Store, StoreError, resolve_omnibar_input};

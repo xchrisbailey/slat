@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/slat-core",
+    "crates/slat-ipc",
+    "crates/slat-privacy",
+    "crates/slat-deadbolt",
+    "crates/slat-engine",
+    "crates/slat-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+
+[workspace.dependencies]
+slat-core = { path = "crates/slat-core" }
+slat-ipc = { path = "crates/slat-ipc" }
+slat-privacy = { path = "crates/slat-privacy" }
+slat-deadbolt = { path = "crates/slat-deadbolt" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "521264d37095fc50112d955e08dfcfebd3f56433" }
+deadbolt-client = { git = "https://github.com/anomalyco/deadbolt", rev = "6468da0f1bde63fb3817a2ec916fce17b47598a5" }
+deadbolt-proto = { git = "https://github.com/anomalyco/deadbolt", rev = "6468da0f1bde63fb3817a2ec916fce17b47598a5" }
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
+cef = "=158.1.0"
+cef-dll-sys = "=158.1.0"
+adblock = "0.12"
+rusqlite = { version = "0.35", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+url = "2.5"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+tempfile = "3"
+libc = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

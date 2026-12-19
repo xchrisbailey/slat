@@ -1,0 +1,45 @@
+# Slat Agent Guide
+
+**Slat** is a keyboard-first macOS daily-driver browser built in Rust (edition 2024), `anomalyco/rune` (native GPU UI), and a minimal macOS CEF 158 off-screen rendering (OSR) sidecar.
+
+## Issue Tracker
+
+Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md) and [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
+
+## Domain Docs
+
+- [GLOSSARY.md](GLOSSARY.md): authoritative terminology (**Space**, **Strip**, **Tile mode**, **Slat**, **Hint mode**, **Vault**, **Filter list**).
+- [docs/agents/rune.md](docs/agents/rune.md): Rune UI, OKLCH theming, zero-overflow, and headless smoke conventions.
+- ADRs in `docs/adr/`:
+  - [0001-rust-rune-and-cef-osr-sidecar.md](docs/adr/0001-rust-rune-and-cef-osr-sidecar.md)
+  - [0002-spatial-strip-and-adaptive-tile-layout.md](docs/adr/0002-spatial-strip-and-adaptive-tile-layout.md)
+  - [0003-privacy-and-adblock-at-request-layer.md](docs/adr/0003-privacy-and-adblock-at-request-layer.md)
+  - [0004-deadbolt-direct-daemon-autofill.md](docs/adr/0004-deadbolt-direct-daemon-autofill.md)
+
+## Workspace Layout
+
+- `crates/slat-core`: pure domain state machine, Strip & Tile layout geometry, prefix-free Hint labeler, Dual-Layer `KeyRouter`, TOML config loader, SQLite WAL + FTS5 store (`#![forbid(unsafe_code)]`).
+- `crates/slat-ipc`: App ↔ Engine NDJSON protocol over `AF_UNIX` and zero-copy macOS Mach `IOSurface` frame pipe.
+- `crates/slat-privacy`: `adblock-rust` blocker, `HttpsFirstPolicy`, and Helium-inspired Chromium 158 lockdown catalog (`#![forbid(unsafe_code)]`).
+- `crates/slat-deadbolt`: direct `deadbolt-client` / `deadbolt-proto` background worker over `daemon.sock` (`#![forbid(unsafe_code)]`).
+- `crates/slat-engine`: minimal macOS CEF 158 OSR sidecar (`slat-engine` + `slat-engine-helper` packaged as `Slat Engine.app`).
+- `crates/slat-app`: native macOS Rune UI, Vimium/Hint/Deadbolt UX, crash recovery, and headless `--smoke` harness (`#![forbid(unsafe_code)]`).
+
+## Verification Gate
+
+Run before committing or closing any ticket:
+
+- `cargo fmt --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `cargo run -p slat-app -- --smoke` (once `slat-app` smoke suite is in place)
+
+## Coding Standards
+
+- Rust edition 2024, `resolver = "3"`.
+- Workspace lints: `unsafe_code = "deny"`, `unused_must_use = "deny"`, `clippy::dbg_macro = "deny"`.
+- `#![forbid(unsafe_code)]` in `slat-core`, `slat-privacy`, `slat-deadbolt`, and `slat-app`.
+- Scoped `#[allow(unsafe_code)]` with explicit `// SAFETY:` comments strictly for Mach/IOSurface & CEF FFI in `slat-ipc` and `slat-engine`.
+- In Rust 2024 `tear-pbt` tests, `gen` is a reserved keyword: import `use tear_pbt::r#gen as pbt_gen;`.
+- Spaceman WM compatibility: never bind `Option`/`Option+Shift` chords or intercept 3-finger trackpad swipes.
+- Public-repo hygiene: never commit user home paths, secrets, tokens, or `.db*` files; resolve `$HOME` paths dynamically at runtime.
