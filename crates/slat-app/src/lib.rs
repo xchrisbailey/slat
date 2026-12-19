@@ -2,6 +2,7 @@
 //! Native macOS Rune UI for Slat.
 
 pub mod engine_host;
+pub mod smoke;
 pub mod state;
 pub mod theme;
 pub mod views;

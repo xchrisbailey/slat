@@ -7,9 +7,23 @@ use slat_ipc::{EngineMsg, HostMsg, IpcListener, MachSurfacePipe, default_socket_
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
+
+/// Hook to spawn `Slat Engine.app` (or a mock sidecar process in tests).
+pub type EngineSpawner = Arc<dyn Fn(&Path, &Path) -> Result<Child, String> + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct TrackedSlat {
+    url: String,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+    visible: bool,
+}
 
 /// Backend abstraction separating `SlatApp` from `Slat Engine.app` vs `--smoke` mocks.
 pub trait EngineBackend: Send {
@@ -143,11 +157,13 @@ pub struct RealEngineHost {
     rt: Arc<Runtime>,
     mach_pipe: Arc<MachSurfacePipe>,
     surfaces: Mutex<HashMap<SlatId, NativeSurface>>,
+    tracked_slats: Arc<Mutex<HashMap<SlatId, TrackedSlat>>>,
+    shutting_down: Arc<AtomicBool>,
     out_tx: Option<tokio_mpsc::UnboundedSender<HostMsg>>,
     in_rx: mpsc::Receiver<EngineMsg>,
     waker: Arc<Mutex<Option<Waker>>>,
     connected: Arc<Mutex<bool>>,
-    child: Option<Child>,
+    child: Arc<Mutex<Option<Child>>>,
     io_task: Option<tokio::task::JoinHandle<()>>,
     socket_path: PathBuf,
     profile_dir: PathBuf,
@@ -156,89 +172,235 @@ pub struct RealEngineHost {
 
 impl RealEngineHost {
     pub fn start(rt: Arc<Runtime>) -> Result<Self, String> {
-        let mach_pipe =
-            Arc::new(MachSurfacePipe::new().map_err(|e| format!("MachSurfacePipe: {e}"))?);
-        let mach_service = mach_pipe.service_name().to_string();
         let pid = std::process::id();
         let socket_path = default_socket_path(pid)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("slat-engine-{pid}.sock")));
         let profile_dir = default_profile_dir();
         let filter_dir = slat_privacy::default_filter_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("slat-filters"));
-
-        let listener =
-            IpcListener::bind(&socket_path).map_err(|e| format!("IpcListener::bind: {e}"))?;
-
         let engine_bin = locate_engine_binary().ok_or_else(|| {
             "Slat Engine.app not found; run ./scripts/build-engine-bundle.sh first".to_string()
         })?;
-        let child = Command::new(&engine_bin)
-            .arg("--socket")
-            .arg(&socket_path)
-            .arg("--profile-dir")
-            .arg(&profile_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", engine_bin.display()))?;
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("spawn {}: {e}", engine_bin.display()))
+        });
+        Self::start_with_config(rt, socket_path, profile_dir, filter_dir, spawner)
+    }
+
+    pub fn start_with_config(
+        rt: Arc<Runtime>,
+        socket_path: PathBuf,
+        profile_dir: PathBuf,
+        filter_dir: PathBuf,
+        spawner: EngineSpawner,
+    ) -> Result<Self, String> {
+        let mach_pipe =
+            Arc::new(MachSurfacePipe::new().map_err(|e| format!("MachSurfacePipe: {e}"))?);
+        let mach_service = mach_pipe.service_name().to_string();
+
+        let mut listener = Some({
+            let _guard = rt.enter();
+            IpcListener::bind(&socket_path).map_err(|e| format!("IpcListener::bind: {e}"))?
+        });
+
+        let initial_child = (spawner)(&socket_path, &profile_dir)?;
 
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<HostMsg>();
         let (in_tx, in_rx) = mpsc::channel::<EngineMsg>();
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let connected = Arc::new(Mutex::new(false));
-
-        let _ = out_tx.send(HostMsg::Hello {
-            mach_service,
-            profile_dir: profile_dir.clone(),
-            filter_dir: filter_dir.clone(),
-        });
+        let tracked_slats: Arc<Mutex<HashMap<SlatId, TrackedSlat>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(initial_child)));
 
         let waker_clone = Arc::clone(&waker_slot);
         let connected_clone = Arc::clone(&connected);
+        let tracked_clone = Arc::clone(&tracked_slats);
+        let shutdown_clone = Arc::clone(&shutting_down);
+        let child_clone = Arc::clone(&child_slot);
+        let sock_clone = socket_path.clone();
+        let prof_clone = profile_dir.clone();
+        let filt_clone = filter_dir.clone();
+
         let io_task = rt.spawn(async move {
-            let Ok((mut reader, mut writer)) = listener.accept::<EngineMsg, HostMsg>().await else {
-                return;
-            };
-            if let Ok(mut c) = connected_clone.lock() {
-                *c = true;
-            }
-            let write_fut = async move {
-                while let Some(msg) = out_rx.recv().await {
-                    let is_shutdown = matches!(msg, HostMsg::Shutdown);
-                    if writer.send(&msg).await.is_err() || is_shutdown {
+            let mut generation: u64 = 0;
+            loop {
+                if shutdown_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(ref current_listener) = listener else {
+                    break;
+                };
+                let Ok((mut reader, mut writer)) =
+                    current_listener.accept::<EngineMsg, HostMsg>().await
+                else {
+                    if shutdown_clone.load(Ordering::SeqCst) {
                         break;
                     }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                if shutdown_clone.load(Ordering::SeqCst) {
+                    break;
                 }
-            };
-            let read_fut = async move {
-                loop {
-                    match reader.recv().await {
-                        Ok(Some(msg)) => {
-                            let _ = in_tx.send(msg);
-                            if let Ok(guard) = waker_clone.lock()
-                                && let Some(ref w) = *guard
-                            {
-                                w();
-                            }
-                        }
-                        Ok(None) | Err(_) => {
-                            if let Ok(mut c) = connected_clone.lock() {
-                                *c = false;
-                            }
-                            if let Ok(guard) = waker_clone.lock()
-                                && let Some(ref w) = *guard
-                            {
-                                w();
-                            }
+
+                if let Ok(mut c) = connected_clone.lock() {
+                    *c = true;
+                }
+
+                let hello = HostMsg::Hello {
+                    mach_service: mach_service.clone(),
+                    profile_dir: prof_clone.clone(),
+                    filter_dir: filt_clone.clone(),
+                };
+                if writer.send(&hello).await.is_err() {
+                    if let Ok(mut c) = connected_clone.lock() {
+                        *c = false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+
+                if generation > 0 {
+                    let mut snapshot: Vec<(SlatId, TrackedSlat)> = tracked_clone
+                        .lock()
+                        .map(|g| g.iter().map(|(k, v)| (*k, v.clone())).collect())
+                        .unwrap_or_default();
+                    snapshot.sort_by_key(|(id, _)| id.0);
+                    for (slat_id, st) in snapshot {
+                        let create = HostMsg::CreateSlat {
+                            slat_id,
+                            url: st.url,
+                            width_pt: st.width_pt,
+                            height_pt: st.height_pt,
+                            scale: st.scale,
+                        };
+                        let vis = HostMsg::SetVisibility {
+                            slat_id,
+                            visible: st.visible,
+                            width_pt: st.width_pt,
+                            height_pt: st.height_pt,
+                            scale: st.scale,
+                        };
+                        if writer.send(&create).await.is_err() || writer.send(&vis).await.is_err() {
                             break;
                         }
                     }
                 }
-            };
-            tokio::select! {
-                _ = write_fut => {}
-                _ = read_fut => {}
+
+                if let Ok(guard) = waker_clone.lock()
+                    && let Some(ref w) = *guard
+                {
+                    w();
+                }
+
+                let mut disconnect_expected = false;
+                loop {
+                    tokio::select! {
+                        maybe_out = out_rx.recv() => {
+                            match maybe_out {
+                                Some(msg) => {
+                                    let is_shutdown = matches!(msg, HostMsg::Shutdown);
+                                    if is_shutdown {
+                                        shutdown_clone.store(true, Ordering::SeqCst);
+                                        disconnect_expected = true;
+                                    }
+                                    if writer.send(&msg).await.is_err() || is_shutdown {
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    disconnect_expected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        incoming = reader.recv() => {
+                            match incoming {
+                                Ok(Some(msg)) => {
+                                    if let EngineMsg::SlatMeta { slat_id, ref url, .. } = msg
+                                        && !url.is_empty()
+                                        && let Ok(mut guard) = tracked_clone.lock()
+                                        && let Some(st) = guard.get_mut(&slat_id)
+                                    {
+                                        st.url = url.clone();
+                                    }
+                                    let _ = in_tx.send(msg);
+                                    if let Ok(guard) = waker_clone.lock()
+                                        && let Some(ref w) = *guard
+                                    {
+                                        w();
+                                    }
+                                }
+                                Ok(None) | Err(_) => {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut c) = connected_clone.lock() {
+                    *c = false;
+                }
+                if disconnect_expected || shutdown_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // Unexpected disconnect/crash: reap previous sidecar, mark Slats crashed, and respawn.
+                if let Ok(mut guard) = child_clone.lock()
+                    && let Some(mut old_child) = guard.take()
+                {
+                    let _ = old_child.kill();
+                    let _ = old_child.wait();
+                }
+                let mut ids: Vec<SlatId> = tracked_clone
+                    .lock()
+                    .map(|g| g.keys().copied().collect())
+                    .unwrap_or_default();
+                ids.sort_by_key(|id| id.0);
+                for slat_id in ids {
+                    let _ = in_tx.send(EngineMsg::SlatCrashed { slat_id });
+                }
+                if let Ok(guard) = waker_clone.lock()
+                    && let Some(ref w) = *guard
+                {
+                    w();
+                }
+
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if shutdown_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+                drop(listener.take());
+                let Ok(new_listener) = IpcListener::bind(&sock_clone) else {
+                    break;
+                };
+                listener = Some(new_listener);
+                match (spawner)(&sock_clone, &prof_clone) {
+                    Ok(mut new_child) => {
+                        if shutdown_clone.load(Ordering::SeqCst) {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            break;
+                        }
+                        if let Ok(mut guard) = child_clone.lock() {
+                            *guard = Some(new_child);
+                        }
+                        generation += 1;
+                    }
+                    Err(_) => break,
+                }
             }
         });
 
@@ -246,11 +408,13 @@ impl RealEngineHost {
             rt,
             mach_pipe,
             surfaces: Mutex::new(HashMap::new()),
+            tracked_slats,
+            shutting_down,
             out_tx: Some(out_tx),
             in_rx,
             waker: waker_slot,
             connected,
-            child: Some(child),
+            child: child_slot,
             io_task: Some(io_task),
             socket_path,
             profile_dir,
@@ -261,10 +425,61 @@ impl RealEngineHost {
     pub fn paths(&self) -> (&Path, &Path, &Path) {
         (&self.socket_path, &self.profile_dir, &self.filter_dir)
     }
+
+    fn record_outbound(&self, msg: &HostMsg) {
+        let mut guard = self.tracked_slats.lock().unwrap_or_else(|e| e.into_inner());
+        match msg {
+            HostMsg::CreateSlat {
+                slat_id,
+                url,
+                width_pt,
+                height_pt,
+                scale,
+            } => {
+                guard.insert(
+                    *slat_id,
+                    TrackedSlat {
+                        url: url.clone(),
+                        width_pt: *width_pt,
+                        height_pt: *height_pt,
+                        scale: *scale,
+                        visible: true,
+                    },
+                );
+            }
+            HostMsg::Navigate { slat_id, url } => {
+                if let Some(st) = guard.get_mut(slat_id) {
+                    st.url = url.clone();
+                }
+            }
+            HostMsg::SetVisibility {
+                slat_id,
+                visible,
+                width_pt,
+                height_pt,
+                scale,
+            } => {
+                if let Some(st) = guard.get_mut(slat_id) {
+                    st.visible = *visible;
+                    st.width_pt = *width_pt;
+                    st.height_pt = *height_pt;
+                    st.scale = *scale;
+                }
+            }
+            HostMsg::CloseSlat { slat_id } => {
+                guard.remove(slat_id);
+            }
+            HostMsg::Shutdown => {
+                self.shutting_down.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl EngineBackend for RealEngineHost {
     fn send(&mut self, msg: HostMsg) {
+        self.record_outbound(&msg);
         if let Some(ref tx) = self.out_tx {
             let _ = tx.send(msg);
         }
@@ -317,6 +532,7 @@ impl EngineBackend for RealEngineHost {
     }
 
     fn shutdown(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         if let Some(tx) = self.out_tx.take() {
             let _ = tx.send(HostMsg::Shutdown);
         }
@@ -324,7 +540,9 @@ impl EngineBackend for RealEngineHost {
             let _ = &self.rt;
             task.abort();
         }
-        if let Some(mut child) = self.child.take() {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -341,6 +559,7 @@ impl Drop for RealEngineHost {
 /// Deterministic in-memory `EngineBackend` for unit tests and `slat-app --smoke`.
 pub struct MockEngineHost {
     pub sent: Vec<HostMsg>,
+    pub sent_log: Arc<Mutex<Vec<HostMsg>>>,
     pub incoming: VecDeque<EngineMsg>,
     pub surfaces: HashMap<SlatId, NativeSurface>,
     pub mock_hints: HashMap<SlatId, Vec<HintTarget>>,
@@ -358,12 +577,17 @@ impl MockEngineHost {
     pub fn new() -> Self {
         Self {
             sent: Vec::new(),
+            sent_log: Arc::new(Mutex::new(Vec::new())),
             incoming: VecDeque::new(),
             surfaces: HashMap::new(),
             mock_hints: HashMap::new(),
             connected: true,
             waker: None,
         }
+    }
+
+    pub fn sent_log(&self) -> Arc<Mutex<Vec<HostMsg>>> {
+        Arc::clone(&self.sent_log)
     }
 
     pub fn push_event(&mut self, msg: EngineMsg) {
@@ -473,6 +697,9 @@ impl EngineBackend for MockEngineHost {
             }
             _ => {}
         }
+        if let Ok(mut log) = self.sent_log.lock() {
+            log.push(msg.clone());
+        }
         self.sent.push(msg);
     }
 
@@ -497,7 +724,178 @@ impl EngineBackend for MockEngineHost {
     }
 
     fn shutdown(&mut self) {
+        if let Ok(mut log) = self.sent_log.lock() {
+            log.push(HostMsg::Shutdown);
+        }
         self.sent.push(HostMsg::Shutdown);
         self.connected = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+    use tokio::runtime::Builder;
+
+    #[test]
+    fn real_engine_host_recovers_from_sidecar_crash_and_restores_slats() {
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("slat-engine-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+
+        let generation = Arc::new(AtomicUsize::new(0));
+        let gen0_msgs = Arc::new(Mutex::new(Vec::<HostMsg>::new()));
+        let gen1_msgs = Arc::new(Mutex::new(Vec::<HostMsg>::new()));
+        let (crash_tx, crash_rx) = mpsc::channel::<()>();
+        let crash_rx = Arc::new(Mutex::new(Some(crash_rx)));
+
+        let gen_spawn = Arc::clone(&generation);
+        let rt_spawn = Arc::clone(&rt);
+        let g0 = Arc::clone(&gen0_msgs);
+        let g1 = Arc::clone(&gen1_msgs);
+        let crx = Arc::clone(&crash_rx);
+
+        let spawner: EngineSpawner = Arc::new(move |sock, _prof| {
+            let gen_idx = gen_spawn.fetch_add(1, Ordering::SeqCst);
+            let sock = sock.to_path_buf();
+            let g0 = Arc::clone(&g0);
+            let g1 = Arc::clone(&g1);
+            let crx = Arc::clone(&crx);
+
+            rt_spawn.spawn(async move {
+                let (mut reader, mut writer) = slat_ipc::connect::<HostMsg, EngineMsg>(&sock)
+                    .await
+                    .unwrap();
+                if gen_idx == 0 {
+                    writer.send(&EngineMsg::Ready { version: 1 }).await.unwrap();
+                    let rx_signal = crx.lock().unwrap().take().unwrap();
+                    while let Ok(Some(msg)) = reader.recv().await {
+                        g0.lock().unwrap().push(msg);
+                        if rx_signal.try_recv().is_ok() {
+                            break;
+                        }
+                    }
+                    // Simulate unexpected sidecar crash by dropping writer/reader without Shutdown.
+                } else {
+                    writer.send(&EngineMsg::Ready { version: 1 }).await.unwrap();
+                    while let Ok(Some(msg)) = reader.recv().await {
+                        let stop = matches!(msg, HostMsg::Shutdown);
+                        g1.lock().unwrap().push(msg);
+                        if stop {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn sleep: {e}"))
+        });
+
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .unwrap();
+
+        for _ in 0..50 {
+            if host.is_connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected());
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(1),
+            url: "https://example.com".to_string(),
+            width_pt: 780.0,
+            height_pt: 720.0,
+            scale: 2.0,
+        });
+        host.send(HostMsg::Navigate {
+            slat_id: SlatId(1),
+            url: "https://docs.rs".to_string(),
+        });
+        host.send(HostMsg::SetVisibility {
+            slat_id: SlatId(1),
+            visible: false,
+            width_pt: 780.0,
+            height_pt: 720.0,
+            scale: 2.0,
+        });
+
+        for _ in 0..50 {
+            if gen0_msgs.lock().unwrap().len() >= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gen0_msgs.lock().unwrap().len() >= 4);
+
+        // Trigger simulated sidecar crash: send crash signal + one more message to wake recv().
+        let _ = crash_tx.send(());
+        host.send(HostMsg::BlurActiveInput { slat_id: SlatId(1) });
+
+        let mut saw_crashed = false;
+        for _ in 0..100 {
+            for ev in host.drain_events() {
+                if matches!(ev, EngineMsg::SlatCrashed { slat_id } if slat_id == SlatId(1)) {
+                    saw_crashed = true;
+                }
+            }
+            if saw_crashed
+                && generation.load(Ordering::SeqCst) >= 2
+                && host.is_connected()
+                && gen1_msgs.lock().unwrap().len() >= 3
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(saw_crashed, "expected SlatCrashed event before respawn");
+        assert_eq!(generation.load(Ordering::SeqCst), 2);
+        let restored = gen1_msgs.lock().unwrap().clone();
+        assert!(
+            matches!(restored.first(), Some(HostMsg::Hello { .. })),
+            "expected Hello first on respawn, got: {restored:?}"
+        );
+        assert!(
+            restored.iter().any(|m| matches!(
+                m,
+                HostMsg::CreateSlat { slat_id, url, .. }
+                    if *slat_id == SlatId(1) && url == "https://docs.rs"
+            )),
+            "expected CreateSlat replay with latest URL, got: {restored:?}"
+        );
+        assert!(
+            restored.iter().any(|m| matches!(
+                m,
+                HostMsg::SetVisibility { slat_id, visible: false, .. }
+                    if *slat_id == SlatId(1)
+            )),
+            "expected SetVisibility replay, got: {restored:?}"
+        );
+
+        host.shutdown();
     }
 }

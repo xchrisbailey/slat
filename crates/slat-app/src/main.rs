@@ -11,6 +11,10 @@ fn placeholder_init() -> SlatApp {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().any(|arg| arg == "--smoke") {
+        return slat_app::smoke::run();
+    }
+
     let slat_app = match SlatApp::connect_live() {
         Ok(app) => app,
         Err(err) => {

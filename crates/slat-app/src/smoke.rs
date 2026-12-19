@@ -1,0 +1,556 @@
+//! End-to-end headless Rune UI smoke suite (`cargo run -p slat-app -- --smoke`).
+
+use crate::engine_host::MockEngineHost;
+use crate::state::{SPACE_RAIL_HEIGHT, SlatApp, app_spec};
+use crate::views::omnibar::OmnibarEntry;
+use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use slat_core::{Config, InputMode, LayoutMode, Store, WidthPreset};
+use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
+use slat_ipc::HostMsg;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::runtime::Builder;
+
+const VIEWPORT_W: f32 = 1280.0;
+const VIEWPORT_H: f32 = 800.0;
+const WORKSPACE_H: f32 = VIEWPORT_H - SPACE_RAIL_HEIGHT;
+
+fn assert_no_overflow(rt: &Runtime<SlatApp>, stage: &str) -> Result<(), String> {
+    let warnings = rt.overflow_warnings();
+    if warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Rune overflow warnings at {stage}: {warnings:?}"))
+    }
+}
+
+fn press_key(rt: &mut Runtime<SlatApp>, key: Key, mods: Mods, stage: &str) -> Result<(), String> {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflow(rt, stage)
+}
+
+type SentLog = Arc<Mutex<Vec<HostMsg>>>;
+
+fn make_smoke_app(
+    rt_tokio: Arc<tokio::runtime::Runtime>,
+    db_path: &std::path::Path,
+    mock_deadbolt: Arc<MockDeadboltBackend>,
+) -> Result<(SlatApp, SentLog), String> {
+    let store = Store::open(db_path).map_err(|e| format!("Store::open: {e}"))?;
+    let engine = MockEngineHost::new();
+    let sent_log = engine.sent_log();
+    let deadbolt: Arc<dyn DeadboltBackend> = mock_deadbolt;
+    let app = SlatApp::with_backends(
+        rt_tokio,
+        Config::default(),
+        store,
+        Box::new(engine),
+        deadbolt,
+    );
+    Ok((app, sent_log))
+}
+
+/// Runs all 7 end-to-end headless smoke scenarios against production `SlatApp`.
+pub fn run_all() -> Result<(), String> {
+    let rt_tokio = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?,
+    );
+    let tmp = TempDir::new().map_err(|e| format!("TempDir: {e}"))?;
+    let db_path = tmp.path().join("slat-smoke.db");
+
+    {
+        let mock_deadbolt = Arc::new(MockDeadboltBackend::new(VaultStatus::Locked {
+            touch_id_ready: true,
+        }));
+        mock_deadbolt.seed_login(
+            MockLogin::new(
+                "personal:gh",
+                "GitHub",
+                "https://github.com/login",
+                "chris",
+                "s3cr3t-passphrase",
+            )
+            .with_otp("654321"),
+        );
+
+        let (app_state, sent_log) =
+            make_smoke_app(Arc::clone(&rt_tokio), &db_path, Arc::clone(&mock_deadbolt))?;
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app_state)
+            .headless_runtime((VIEWPORT_W, VIEWPORT_H), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "initial frame")?;
+
+        // 1. Spaces: creation, rename, and Cmd+1 / Cmd+2 switching.
+        rt.update(|app, _tx| {
+            app.submit_omnibar(":space new Research");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "space new")?;
+        if rt.state.workspace.spaces.len() != 2
+            || rt.state.workspace.active_space().name != "Research"
+        {
+            return Err("expected second Space 'Research' to be active".to_string());
+        }
+
+        rt.update(|app, _tx| {
+            app.submit_omnibar(":space rename DeepWork");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "space rename")?;
+        if rt.state.workspace.active_space().name != "DeepWork" {
+            return Err("expected Space renamed to 'DeepWork'".to_string());
+        }
+
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::NONE
+        };
+        press_key(&mut rt, Key::Command('1'), cmd, "Cmd+1 space")?;
+        if rt.state.workspace.active_space().name != "Main" {
+            return Err("expected Cmd+1 to switch to Main Space".to_string());
+        }
+        press_key(&mut rt, Key::Command('2'), cmd, "Cmd+2 space")?;
+        if rt.state.workspace.active_space().name != "DeepWork" {
+            return Err("expected Cmd+2 to switch back to DeepWork Space".to_string());
+        }
+
+        // 2. Strip layout: 5 Slats, width preset cycling (`r`), focus scroll framing, and visibility culling.
+        rt.update(|app, _tx| {
+            for i in 2..=5 {
+                app.open_slat(&format!("https://strip-{i}.example.com"));
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "strip 5 slats")?;
+
+        if rt
+            .state
+            .workspace
+            .active_space()
+            .focused()
+            .unwrap()
+            .width_preset
+            != WidthPreset::ThreeQuarter
+        {
+            return Err("expected default width preset ThreeQuarter".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("r".to_string()),
+            Mods::NONE,
+            "cycle preset Full",
+        )?;
+        if rt
+            .state
+            .workspace
+            .active_space()
+            .focused()
+            .unwrap()
+            .width_preset
+            != WidthPreset::Full
+        {
+            return Err("expected width preset Full after 'r'".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("r".to_string()),
+            Mods::NONE,
+            "cycle preset Half",
+        )?;
+        if rt
+            .state
+            .workspace
+            .active_space()
+            .focused()
+            .unwrap()
+            .width_preset
+            != WidthPreset::Half
+        {
+            return Err("expected width preset Half after second 'r'".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("r".to_string()),
+            Mods::NONE,
+            "cycle preset ThreeQuarter",
+        )?;
+
+        let (strip_rects, strip_pill) = rt.state.active_layout_rects(VIEWPORT_W, WORKSPACE_H);
+        if strip_pill.is_some() {
+            return Err("Strip mode must not show a Tile pagination pill".to_string());
+        }
+        if !strip_rects.iter().any(|r| !r.visible) {
+            return Err("expected off-screen Slat culling in 5-Slat Strip".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("[".to_string()),
+            Mods::NONE,
+            "strip focus prev",
+        )?;
+        let has_culled_ipc = sent_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, HostMsg::SetVisibility { visible: false, .. }));
+        if !has_culled_ipc {
+            return Err(
+                "expected SetVisibility { visible: false } IPC for culled Strip Slat".to_string(),
+            );
+        }
+
+        // 3. Tile mode across 1, 2, 3, 4, and 6 Slats (exact 4-slat sliding window & pagination pill).
+        press_key(
+            &mut rt,
+            Key::Command('1'),
+            cmd,
+            "switch Main for Tile tests",
+        )?;
+        if rt.state.workspace.active_space().layout_mode != LayoutMode::Strip {
+            return Err("expected Main Space initially in Strip mode".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("t".to_string()),
+            Mods::NONE,
+            "toggle Tile mode (1 slat)",
+        )?;
+        for count in [1usize, 2, 3, 4, 6] {
+            rt.update(|app, _tx| {
+                while app.workspace.active_space().slats.len() < count {
+                    let next = app.workspace.active_space().slats.len() + 1;
+                    app.open_slat(&format!("https://tile-{next}.example.com"));
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert_no_overflow(&rt, &format!("tile {count} slats"))?;
+            let (rects, pill) = rt.state.active_layout_rects(VIEWPORT_W, WORKSPACE_H);
+            let visible_count = rects.iter().filter(|r| r.visible).count();
+            if count <= 4 {
+                if visible_count != count || pill.is_some() {
+                    return Err(format!(
+                        "tile {count}: expected {count} visible & no pill, got {visible_count}, {pill:?}"
+                    ));
+                }
+            } else {
+                if visible_count != 4 {
+                    return Err(format!("tile 6: expected 4 visible, got {visible_count}"));
+                }
+                if pill.as_deref() != Some("3–6 of 6") {
+                    return Err(format!("tile 6: expected pill '3–6 of 6', got {pill:?}"));
+                }
+                // Slide window back to start (`[` repeated) and check pill "1–4 of 6".
+                for _ in 0..5 {
+                    press_key(
+                        &mut rt,
+                        Key::Text("[".to_string()),
+                        Mods::NONE,
+                        "tile slide left",
+                    )?;
+                }
+                let (_, shifted_pill) = rt.state.active_layout_rects(VIEWPORT_W, WORKSPACE_H);
+                if shifted_pill.as_deref() != Some("1–4 of 6") {
+                    return Err(format!(
+                        "tile 6 shifted start: expected pill '1–4 of 6', got {shifted_pill:?}"
+                    ));
+                }
+            }
+        }
+
+        // 4. Dual-Layer KeyRouter: Hint (`f` / `F`), SlatInputFocus auto-yield, PassThrough (`i`), Cmd preemption, Option passthrough.
+        rt.update(|app, _tx| {
+            app.navigate_focused("https://github.com/login");
+            app.drain_engine_events();
+        });
+        rt.frame(1.0 / 60.0);
+        let focused_slat = rt.state.workspace.active_space().focused_slat.unwrap();
+
+        press_key(
+            &mut rt,
+            Key::Text("f".to_string()),
+            Mods::NONE,
+            "Hint f open",
+        )?;
+        if rt.state.input_mode != InputMode::Hint || rt.state.hint_session.is_none() {
+            return Err("expected Hint mode active after 'f'".to_string());
+        }
+        let hint_label = rt.state.hint_session.as_ref().unwrap().entries[0]
+            .label
+            .clone();
+        for ch in hint_label.chars() {
+            press_key(&mut rt, Key::Text(ch.to_string()), Mods::NONE, "Hint char")?;
+        }
+        if rt.state.input_mode != InputMode::Normal {
+            return Err("expected Hint match to return to Normal".to_string());
+        }
+
+        // `F` opens hint target in a new Slat via `SlatOpenRequested`.
+        let slats_before_big_f = rt.state.workspace.active_space().slats.len();
+        press_key(
+            &mut rt,
+            Key::Text("F".to_string()),
+            Mods::NONE,
+            "Hint F open",
+        )?;
+        let hint_label_new = rt.state.hint_session.as_ref().unwrap().entries[0]
+            .label
+            .clone();
+        for ch in hint_label_new.chars() {
+            press_key(
+                &mut rt,
+                Key::Text(ch.to_string()),
+                Mods::NONE,
+                "Hint F char",
+            )?;
+        }
+        rt.frame(1.0 / 60.0);
+        if rt.state.workspace.active_space().slats.len() != slats_before_big_f + 1 {
+            return Err("expected Hint 'F' activation to open a new Slat".to_string());
+        }
+
+        // SlatInputFocus auto-yield -> Esc blurs; Pass-through (`i`) -> Cmd+L preempts -> Esc returns Normal.
+        rt.update(|app, _tx| {
+            app.focus_slat(focused_slat);
+            app.workspace.slat_mut(focused_slat).unwrap().input_focused = true;
+            app.input_mode = InputMode::WebInput;
+        });
+        sent_log.lock().unwrap().clear();
+        press_key(
+            &mut rt,
+            Key::Text("j".to_string()),
+            Mods::NONE,
+            "WebInput forwards j",
+        )?;
+        if !sent_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, HostMsg::KeyEvent { key, .. } if key == "j"))
+        {
+            return Err("expected WebInput to forward 'j' to CEF".to_string());
+        }
+        press_key(&mut rt, Key::Escape, Mods::NONE, "WebInput Esc blurs")?;
+        if rt.state.input_mode != InputMode::Normal {
+            return Err("expected Esc in WebInput to blur back to Normal".to_string());
+        }
+
+        press_key(
+            &mut rt,
+            Key::Text("i".to_string()),
+            Mods::NONE,
+            "enter PassThrough",
+        )?;
+        if rt.state.input_mode != InputMode::PassThrough {
+            return Err("expected 'i' to enter PassThrough".to_string());
+        }
+        // Spaceman WM compatibility: Option+h in Normal/PassThrough forwards untamed.
+        press_key(
+            &mut rt,
+            Key::Text("h".to_string()),
+            Mods {
+                alt: true,
+                ..Mods::NONE
+            },
+            "Option+h passthrough",
+        )?;
+        // Layer 1 Cmd chord preempts PassThrough.
+        press_key(
+            &mut rt,
+            Key::Command('l'),
+            cmd,
+            "Cmd+L preempts PassThrough",
+        )?;
+        if !rt.state.omnibar.open || rt.state.input_mode != InputMode::Omnibar {
+            return Err("expected Cmd+L to preempt PassThrough and open Omnibar".to_string());
+        }
+        press_key(&mut rt, Key::Escape, Mods::NONE, "Esc closes Omnibar")?;
+        if rt.state.omnibar.open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Esc to close Omnibar to Normal".to_string());
+        }
+
+        // 5. Omnibar URL resolution, FTS5 history autocomplete, and `:commands`.
+        rt.update(|app, _tx| {
+            app.navigate_focused("https://docs.rs/slat/latest");
+            app.drain_engine_events();
+            app.open_omnibar(crate::state::OmnibarMode::NavigateCurrent, "docs");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "omnibar FTS5 results")?;
+        let history_hits = crate::views::omnibar::build_entries(&rt.state);
+        if !history_hits.iter().any(
+            |e| matches!(e, OmnibarEntry::History { url, .. } if url.contains("docs.rs/slat/latest")),
+        ) {
+            return Err(format!("expected FTS5 history match for docs.rs, got: {history_hits:?}"));
+        }
+        rt.update(|app, _tx| {
+            app.submit_omnibar(":shield");
+            app.submit_omnibar(":theme dark");
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "omnibar commands :shield/:theme")?;
+
+        // 6. Deadbolt picker (`Locked` Touch ID -> unlock -> `Ready` -> fill) + `NotRunning` / `ProtocolMismatch` + Save banner.
+        rt.update(|app, _tx| {
+            app.navigate_focused("https://github.com/login");
+            app.drain_engine_events();
+        });
+        press_key(
+            &mut rt,
+            Key::Command('p'),
+            Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::NONE
+            },
+            "open Deadbolt picker Locked",
+        )?;
+        if !rt.state.deadbolt_picker.open {
+            return Err("expected Deadbolt picker open".to_string());
+        }
+
+        // Verify NotRunning & ProtocolMismatch states also render with 0 overflow.
+        let prev_status = rt.state.vault_status;
+        rt.update(|app, _tx| app.vault_status = VaultStatus::NotRunning);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "Deadbolt NotRunning")?;
+        rt.update(|app, _tx| {
+            app.vault_status = VaultStatus::ProtocolMismatch {
+                expected: 1,
+                found: 2,
+            };
+        });
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "Deadbolt ProtocolMismatch")?;
+        rt.update(|app, _tx| app.vault_status = prev_status);
+        rt.frame(1.0 / 60.0);
+
+        // Unlock with Enter in Locked state, wait for Ready + logins, then fill with Enter.
+        press_key(&mut rt, Key::Enter, Mods::NONE, "unlock Deadbolt")?;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.vault_status == VaultStatus::Ready
+                && !rt.state.deadbolt_picker.logins.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Deadbolt unlocked with logins")?;
+        if rt.state.vault_status != VaultStatus::Ready || rt.state.deadbolt_picker.logins.len() != 1
+        {
+            return Err("expected Deadbolt Ready with 1 seeded GitHub login".to_string());
+        }
+
+        sent_log.lock().unwrap().clear();
+        press_key(&mut rt, Key::Enter, Mods::NONE, "fill Deadbolt login")?;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.deadbolt_picker.open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Deadbolt after fill")?;
+        if !sent_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, HostMsg::FillCredentials { username, .. } if username == "chris"))
+        {
+            return Err("expected HostMsg::FillCredentials dispatched after Enter".to_string());
+        }
+
+        // LoginSubmitted -> non-blocking Save login banner -> confirm save.
+        let target_slat = rt.state.workspace.active_space().focused_slat.unwrap();
+        rt.update(|app, _tx| {
+            app.check_submitted_login(
+                target_slat,
+                "https://github.com".to_string(),
+                "https://github.com/login".to_string(),
+                "GitHub".to_string(),
+                "octocat".to_string(),
+                "new-secret".to_string(),
+            );
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.save_banner.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Deadbolt save banner")?;
+        if rt.state.save_banner.is_none() {
+            return Err("expected SaveLoginBanner to appear for new username".to_string());
+        }
+        rt.update(|app, _tx| app.confirm_save_login_banner());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.save_banner.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Deadbolt banner dismissed")?;
+
+        // Ensure Strip/Space counts are persisted cleanly before restart check.
+        rt.update(|app, _tx| app.flush_persistence());
+    }
+
+    // 7. Session save & restore across app restart on the same SQLite database.
+    let restore_deadbolt = Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+    let (restored_app, _) = make_smoke_app(Arc::clone(&rt_tokio), &db_path, restore_deadbolt)?;
+    if restored_app.workspace.spaces.len() != 2 {
+        return Err(format!(
+            "expected 2 restored Spaces, found {}",
+            restored_app.workspace.spaces.len()
+        ));
+    }
+    if restored_app.workspace.spaces[1].name != "DeepWork" {
+        return Err(format!(
+            "expected second restored Space 'DeepWork', got {}",
+            restored_app.workspace.spaces[1].name
+        ));
+    }
+    let mut restored_rt = App::new(app_spec(|| unreachable!()))
+        .with_state(restored_app)
+        .headless_runtime((VIEWPORT_W, VIEWPORT_H), Env::new(true, 2.0));
+    restored_rt.frame(1.0 / 60.0);
+    assert_no_overflow(&restored_rt, "restored session frame")?;
+
+    Ok(())
+}
+
+/// CLI entrypoint for `cargo run -p slat-app -- --smoke`.
+pub fn run() -> ExitCode {
+    match run_all() {
+        Ok(()) => {
+            println!(
+                "[slat-smoke] PASS: all 7 headless UI & integration scenarios passed with 0 overflow warnings"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[slat-smoke] FAIL: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_suite_passes() {
+        run_all().expect("slat-app headless smoke suite");
+    }
+}

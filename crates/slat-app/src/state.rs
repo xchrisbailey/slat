@@ -819,6 +819,7 @@ impl SlatApp {
                             slat.title = title.clone();
                         }
                         slat.is_loading = is_loading;
+                        slat.crashed = false;
                         slat.can_go_back = can_go_back;
                         slat.can_go_forward = can_go_forward;
                     }
@@ -1111,7 +1112,7 @@ impl SlatApp {
         });
     }
 
-    fn check_submitted_login(
+    pub(crate) fn check_submitted_login(
         &mut self,
         slat_id: SlatId,
         origin: String,
