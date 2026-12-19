@@ -652,7 +652,8 @@ impl EngineRuntime {
             SlatDownloadHandler::new(Arc::clone(&self.emit)),
         );
 
-        let window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
+        let mut window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
+        window_info.shared_texture_enabled = 1;
         let browser_settings = BrowserSettings {
             size: std::mem::size_of::<BrowserSettings>(),
             windowless_frame_rate: 60,
@@ -744,6 +745,7 @@ fn main() {
         eprintln!("slat-engine: failed to load Chromium Embedded Framework.framework");
         std::process::exit(1);
     }
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
 
     init_ns_application();
 

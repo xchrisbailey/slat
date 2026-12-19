@@ -24,6 +24,9 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_soft(0.0)
+        .on_layout_tx(|app: &mut SlatApp, [_x, _y, w, h], tx: &mut Tx| {
+            app.sync_viewport(w, h, tx.scale());
+        })
         .on_wheel(|app: &mut SlatApp, ev: WheelEvent, _tx: &mut Tx| {
             // 2-finger horizontal Strip scroll (never touching 3-finger Spaceman swipes).
             if app.workspace.active_space().layout_mode == LayoutMode::Strip

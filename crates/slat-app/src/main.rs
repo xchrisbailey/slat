@@ -24,7 +24,13 @@ fn main() -> ExitCode {
     };
 
     let initial_scheme = color_scheme_of(slat_app.config.theme);
-    let app = App::new(app_spec(placeholder_init)).with_state(slat_app);
+    let app = App::new(app_spec(placeholder_init))
+        .chrome(rune::Chrome {
+            full_size_content: true,
+            traffic_lights: Some((12.0, 10.0)),
+            drag_regions: true,
+        })
+        .with_state(slat_app);
     let handle = app.handle();
     handle.set_color_scheme(initial_scheme);
     let h_clone = handle.clone();

@@ -144,9 +144,6 @@ wrap_render_handler! {
                 return;
             }
 
-            let actual_w = info.extra.coded_size.width.max(0) as u32;
-            let actual_h = info.extra.coded_size.height.max(0) as u32;
-
             let (decision, scale_x100, mach_tx) = {
                 let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = guard.slats.get_mut(&self.slat_id) else {
@@ -155,6 +152,19 @@ wrap_render_handler! {
                 if !entry.visible {
                     return;
                 }
+                let coded_w = info.extra.coded_size.width.max(0) as u32;
+                let coded_h = info.extra.coded_size.height.max(0) as u32;
+                let (actual_w, actual_h) = if coded_w > 0 && coded_h > 0 {
+                    (coded_w, coded_h)
+                } else {
+                    let cw = info.extra.content_rect.width.max(0) as u32;
+                    let ch = info.extra.content_rect.height.max(0) as u32;
+                    if cw > 0 && ch > 0 {
+                        (cw, ch)
+                    } else {
+                        entry.viewport.expected_pixel_size()
+                    }
+                };
                 let decision = evaluate_accelerated_frame(entry.viewport, (actual_w, actual_h));
                 if let FrameDecision::Accept {
                     clear_resize_pending: true,

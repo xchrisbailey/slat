@@ -394,6 +394,21 @@ impl SlatApp {
         true
     }
 
+    /// Syncs layout geometry and backing scale whenever the workspace canvas resizes.
+    pub fn sync_viewport(&mut self, vw: f32, vh: f32, scale: f32) {
+        if vw <= 1.0 || vh <= 1.0 {
+            return;
+        }
+        let (prev_w, prev_h, prev_scale) = self.last_viewport;
+        if (vw - prev_w).abs() > 0.5
+            || (vh - prev_h).abs() > 0.5
+            || (scale - prev_scale).abs() > 0.01
+        {
+            self.sync_visibility(vw, vh, scale);
+            self.reframe_strip_to_focused();
+        }
+    }
+
     pub fn pan_strip_horizontal(&mut self, dx: f32) {
         let (vw, vh, _) = self.last_viewport;
         let space = self.workspace.active_space_mut();
@@ -1562,7 +1577,11 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
         .w_full()
         .h_full()
         .fill(palette.bg)
-        .child(views::space_rail::view(state, &palette))
+        .child(views::space_rail::view(
+            state,
+            &palette,
+            cx.titlebar_inset(),
+        ))
         .child(views::workspace::view(
             state,
             &palette,

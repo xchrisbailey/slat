@@ -6,7 +6,7 @@ use rune::{Color, El, Family, Mods, TextStyle, Tx, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode};
 use slat_deadbolt::VaultStatus;
 
-pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
+pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El {
     let label_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
     let badge_style = TextStyle::new(10.5, 600.0).family(Family::Mono);
 
@@ -151,14 +151,22 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(vault_pill)
         .child(mode_pill);
 
+    let left_pad = if titlebar_inset > 0.0 {
+        titlebar_inset + 12.0
+    } else {
+        10.0
+    };
+
     row()
         .key("space-rail")
         .w_full()
         .h(SPACE_RAIL_HEIGHT)
         .shrink_by(0.0)
-        .px(10.0)
+        .pl(left_pad)
+        .pr(10.0)
         .gap(8.0)
         .center_y()
+        .window_drag()
         .fill(palette.rail_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.border)
         .clip_soft(0.0)
