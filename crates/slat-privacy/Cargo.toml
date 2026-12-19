@@ -7,3 +7,12 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+adblock = { workspace = true }
+serde = { workspace = true }
+slat-core = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tear-pbt = { workspace = true }
+tempfile = { workspace = true }
