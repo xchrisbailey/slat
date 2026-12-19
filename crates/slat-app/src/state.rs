@@ -3,20 +3,26 @@
 use crate::engine_host::{EngineBackend, RealEngineHost, key_event_to_host_msg, rune_mods_to_ipc};
 use crate::theme::{ThemePalette, color_scheme_of};
 use crate::views;
+use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
-    Action, Config, HistoryHit, InputMode, KeyRouter, KeyStroke, LayoutMode, Modifiers,
-    ResolvedInput, RouteOutcome, SlatId, SlatRect, SpaceId, ThemeMode, WorkspaceState,
+    Action, Config, HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, LayoutMode,
+    Modifiers, ResolvedInput, RouteOutcome, SlatId, SlatRect, SpaceId, ThemeMode, WorkspaceState,
     compute_strip_layout, compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
 };
-use slat_deadbolt::{DeadboltBackend, LiveDeadboltBackend, VaultStatus};
+use slat_deadbolt::{
+    DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
+    LiveDeadboltBackend, LoginSummary, SavedLogin, SubmitCheckResult, UnlockOutcome, VaultStatus,
+    validate_eligible_url,
+};
 use slat_ipc::{EngineMsg, HostMsg};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
+use zeroize::Zeroizing;
 
 /// Top HUD Space rail height in logical points.
 pub const SPACE_RAIL_HEIGHT: f32 = 32.0;
@@ -73,6 +79,39 @@ impl Default for FindBarState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginFormContext {
+    pub frame_id: String,
+    pub origin: String,
+    pub has_username: bool,
+    pub has_password: bool,
+    pub is_new_password: bool,
+}
+
+#[derive(Debug)]
+pub enum DeadboltUiEvent {
+    StatusChanged(VaultStatus),
+    Unlocked(Result<UnlockOutcome, DeadboltError>),
+    LoginsLoaded {
+        origin: String,
+        result: Result<Vec<LoginSummary>, DeadboltError>,
+    },
+    FillReady {
+        slat_id: SlatId,
+        frame_id: String,
+        copy_otp_only: bool,
+        result: Result<Zeroizing<FillValues>, DeadboltError>,
+    },
+    PasswordGenerated {
+        slat_id: SlatId,
+        frame_id: String,
+        result: Result<Zeroizing<GeneratedPassword>, DeadboltError>,
+    },
+    SubmitChecked {
+        banner: Option<SaveLoginBanner>,
+    },
+    Saved(Result<SavedLogin, DeadboltError>),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadToast {
     pub download_id: u64,
     pub filename: String,
@@ -100,6 +139,11 @@ pub struct SlatApp {
     pub omnibar: OmnibarState,
     pub find_bar: FindBarState,
     pub downloads: Vec<DownloadToast>,
+    pub hint_session: Option<HintSession>,
+    pub hint_new_slat_pending: bool,
+    pub deadbolt_picker: DeadboltPickerState,
+    pub save_banner: Option<SaveLoginBanner>,
+    pub login_forms: HashMap<SlatId, LoginFormContext>,
     pub target_strip_scroll_x: f32,
     pub last_viewport: (f32, f32, f32),
     pub visibility_cache: HashMap<SlatId, (bool, u32, u32)>,
@@ -111,8 +155,8 @@ pub struct SlatApp {
     pub dirty_since: Option<Instant>,
     pub waker: Option<Waker>,
     pub app_handle: Option<AppHandle<SlatApp>>,
-    pub deadbolt_msg_tx: mpsc::Sender<VaultStatus>,
-    pub deadbolt_msg_rx: mpsc::Receiver<VaultStatus>,
+    pub deadbolt_msg_tx: mpsc::Sender<DeadboltUiEvent>,
+    pub deadbolt_msg_rx: mpsc::Receiver<DeadboltUiEvent>,
 }
 
 impl SlatApp {
@@ -151,6 +195,11 @@ impl SlatApp {
             omnibar: OmnibarState::default(),
             find_bar: FindBarState::default(),
             downloads: Vec::new(),
+            hint_session: None,
+            hint_new_slat_pending: false,
+            deadbolt_picker: DeadboltPickerState::default(),
+            save_banner: None,
+            login_forms: HashMap::new(),
             target_strip_scroll_x,
             last_viewport: (1360.0, 860.0 - SPACE_RAIL_HEIGHT, 2.0),
             visibility_cache: HashMap::new(),
@@ -675,8 +724,10 @@ impl SlatApp {
                     self.status_notice = Some(format!("Copied {}", slat.url));
                 }
             }
-            Action::EnterHintMode { .. } => {
+            Action::EnterHintMode { new_slat } => {
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
+                    self.hint_session = None;
+                    self.hint_new_slat_pending = new_slat;
                     self.input_mode = InputMode::Hint;
                     self.engine.send(HostMsg::ScanHints { slat_id });
                 }
@@ -687,6 +738,8 @@ impl SlatApp {
             Action::ExitToNormal => {
                 self.omnibar.open = false;
                 self.find_bar.open = false;
+                self.hint_session = None;
+                self.deadbolt_picker.open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                 }
@@ -706,7 +759,7 @@ impl SlatApp {
                 self.input_mode = InputMode::Find;
             }
             Action::OpenDeadboltPicker => {
-                self.input_mode = InputMode::DeadboltPicker;
+                self.open_deadbolt_picker();
             }
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 if let Some(slat) = self.workspace.active_space_mut().focused_mut() {
@@ -864,14 +917,516 @@ impl SlatApp {
                         slat.is_loading = false;
                     }
                 }
-                EngineMsg::SlatCursor { .. }
-                | EngineMsg::HintsScanned { .. }
-                | EngineMsg::LoginFormDetected { .. }
-                | EngineMsg::LoginSubmitted { .. }
-                | EngineMsg::FrameAck { .. } => {}
+                EngineMsg::HintsScanned { slat_id, hints } => {
+                    if self.workspace.active_space().focused_slat == Some(slat_id)
+                        && self.input_mode == InputMode::Hint
+                    {
+                        self.hint_session =
+                            Some(HintSession::new(hints, self.hint_new_slat_pending));
+                    }
+                }
+                EngineMsg::LoginFormDetected {
+                    slat_id,
+                    frame_id,
+                    origin,
+                    has_username,
+                    has_password,
+                    is_new_password,
+                } => {
+                    self.login_forms.insert(
+                        slat_id,
+                        LoginFormContext {
+                            frame_id,
+                            origin,
+                            has_username,
+                            has_password,
+                            is_new_password,
+                        },
+                    );
+                }
+                EngineMsg::LoginSubmitted {
+                    slat_id,
+                    origin,
+                    url,
+                    title,
+                    username,
+                    password,
+                } => {
+                    self.check_submitted_login(slat_id, origin, url, title, username, password);
+                }
+                EngineMsg::SlatCursor { .. } | EngineMsg::FrameAck { .. } => {}
             }
         }
         true
+    }
+
+    fn authoritative_form_context(&self, slat_id: SlatId) -> (String, String) {
+        if let Some(ctx) = self.login_forms.get(&slat_id) {
+            return (ctx.frame_id.clone(), ctx.origin.clone());
+        }
+        let origin = self
+            .workspace
+            .slat(slat_id)
+            .and_then(|(_, s)| validate_eligible_url(&s.url).ok())
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_default();
+        (String::new(), origin)
+    }
+
+    pub fn open_deadbolt_picker(&mut self) {
+        let Some(slat_id) = self.workspace.active_space().focused_slat else {
+            return;
+        };
+        let (frame_id, origin) = self.authoritative_form_context(slat_id);
+        self.deadbolt_picker = DeadboltPickerState {
+            open: true,
+            slat_id: Some(slat_id),
+            frame_id,
+            origin: origin.clone(),
+            logins: Vec::new(),
+            selected: 0,
+            loading: false,
+            error: None,
+            generated_preview: None,
+        };
+        self.input_mode = InputMode::DeadboltPicker;
+        self.vault_status = self.deadbolt.status();
+        if self.vault_status == VaultStatus::Ready && !origin.is_empty() {
+            self.load_deadbolt_logins(origin);
+        }
+    }
+
+    pub fn close_deadbolt_picker(&mut self) {
+        self.deadbolt_picker.open = false;
+        if self.input_mode == InputMode::DeadboltPicker {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    fn load_deadbolt_logins(&mut self, origin: String) {
+        self.deadbolt_picker.loading = true;
+        self.deadbolt_picker.error = None;
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend.list_logins(&origin).await;
+            let _ = tx.send(DeadboltUiEvent::LoginsLoaded { origin, result });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn trigger_deadbolt_unlock(&mut self) {
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend.unlock().await;
+            let status = backend.status();
+            let _ = tx.send(DeadboltUiEvent::StatusChanged(status));
+            let _ = tx.send(DeadboltUiEvent::Unlocked(result));
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn trigger_deadbolt_fill(&mut self, login_ref: &str, copy_otp_only: bool) {
+        let Some(slat_id) = self.deadbolt_picker.slat_id else {
+            return;
+        };
+        let frame_id = self.deadbolt_picker.frame_id.clone();
+        let origin = self.deadbolt_picker.origin.clone();
+        if origin.is_empty() {
+            return;
+        }
+        let login_ref = login_ref.to_string();
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend.fill_login(&origin, &login_ref).await;
+            let _ = tx.send(DeadboltUiEvent::FillReady {
+                slat_id,
+                frame_id,
+                copy_otp_only,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn trigger_deadbolt_generate(&mut self) {
+        let Some(slat_id) = self.deadbolt_picker.slat_id else {
+            return;
+        };
+        let frame_id = self.deadbolt_picker.frame_id.clone();
+        let origin = self.deadbolt_picker.origin.clone();
+        if origin.is_empty() {
+            return;
+        }
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend
+                .generate_password(&origin, GenerateRules::default())
+                .await;
+            let _ = tx.send(DeadboltUiEvent::PasswordGenerated {
+                slat_id,
+                frame_id,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    fn check_submitted_login(
+        &mut self,
+        slat_id: SlatId,
+        origin: String,
+        url: String,
+        title: String,
+        username: String,
+        password: String,
+    ) {
+        if password.is_empty() {
+            return;
+        }
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let user_opt = (!username.is_empty()).then_some(username.as_str());
+            let banner = match backend.check_submitted(&origin, user_opt, &password).await {
+                Ok(SubmitCheckResult::New) => Some(SaveLoginBanner {
+                    slat_id,
+                    origin,
+                    url,
+                    title,
+                    username,
+                    password,
+                    existing_login_ref: None,
+                }),
+                Ok(SubmitCheckResult::Changed { login_ref }) => Some(SaveLoginBanner {
+                    slat_id,
+                    origin,
+                    url,
+                    title,
+                    username,
+                    password,
+                    existing_login_ref: Some(login_ref),
+                }),
+                _ => None,
+            };
+            let _ = tx.send(DeadboltUiEvent::SubmitChecked { banner });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn confirm_save_login_banner(&mut self) {
+        let Some(banner) = self.save_banner.take() else {
+            return;
+        };
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend
+                .save_login(
+                    &banner.origin,
+                    banner.existing_login_ref.as_deref(),
+                    &banner.title,
+                    &banner.url,
+                    &banner.username,
+                    &banner.password,
+                )
+                .await;
+            let _ = tx.send(DeadboltUiEvent::Saved(result));
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn drain_deadbolt_events(&mut self, mut tx_opt: Option<&mut Tx>) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.deadbolt_msg_rx.try_recv() {
+            changed = true;
+            match ev {
+                DeadboltUiEvent::StatusChanged(status) => {
+                    let was_ready = self.vault_status == VaultStatus::Ready;
+                    self.vault_status = status;
+                    if !was_ready
+                        && status == VaultStatus::Ready
+                        && self.deadbolt_picker.open
+                        && !self.deadbolt_picker.origin.is_empty()
+                    {
+                        self.load_deadbolt_logins(self.deadbolt_picker.origin.clone());
+                    }
+                }
+                DeadboltUiEvent::Unlocked(res) => match res {
+                    Ok(UnlockOutcome::Unlocked) => {
+                        self.vault_status = VaultStatus::Ready;
+                        if self.deadbolt_picker.open && !self.deadbolt_picker.origin.is_empty() {
+                            self.load_deadbolt_logins(self.deadbolt_picker.origin.clone());
+                        }
+                    }
+                    Ok(UnlockOutcome::AppActivated { .. }) => {
+                        self.status_notice = Some("Unlock in Deadbolt window".to_string());
+                    }
+                    Err(err) => {
+                        self.deadbolt_picker.error = Some(err.to_string());
+                    }
+                },
+                DeadboltUiEvent::LoginsLoaded { origin, result } => {
+                    if self.deadbolt_picker.origin == origin {
+                        self.deadbolt_picker.loading = false;
+                        match result {
+                            Ok(logins) => {
+                                self.deadbolt_picker.logins = logins;
+                                self.deadbolt_picker.selected = 0;
+                            }
+                            Err(err) => {
+                                self.deadbolt_picker.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                DeadboltUiEvent::FillReady {
+                    slat_id,
+                    frame_id,
+                    copy_otp_only,
+                    result,
+                } => match result {
+                    Ok(values) => {
+                        if copy_otp_only {
+                            if let Some(ref otp) = values.otp {
+                                self.last_clipboard_copy = Some(otp.clone());
+                                if let Some(ref mut tx) = tx_opt {
+                                    tx.copy(otp);
+                                }
+                                self.status_notice = Some("Copied TOTP".to_string());
+                            } else {
+                                self.deadbolt_picker.error =
+                                    Some("No TOTP configured for login".to_string());
+                            }
+                        } else {
+                            self.engine.send(HostMsg::FillCredentials {
+                                slat_id,
+                                frame_id,
+                                username: values.username.clone().unwrap_or_default(),
+                                password: values.password.clone().unwrap_or_default(),
+                                otp: values.otp.clone(),
+                            });
+                            self.close_deadbolt_picker();
+                        }
+                    }
+                    Err(err) => {
+                        self.deadbolt_picker.error = Some(err.to_string());
+                    }
+                },
+                DeadboltUiEvent::PasswordGenerated {
+                    slat_id,
+                    frame_id,
+                    result,
+                } => match result {
+                    Ok(gen_pw) => {
+                        self.deadbolt_picker.generated_preview =
+                            Some((gen_pw.id.clone(), "<generated>".to_string()));
+                        self.engine.send(HostMsg::FillCredentials {
+                            slat_id,
+                            frame_id,
+                            username: String::new(),
+                            password: gen_pw.password.clone(),
+                            otp: None,
+                        });
+                        self.status_notice = Some("Generated & filled password".to_string());
+                    }
+                    Err(err) => {
+                        self.deadbolt_picker.error = Some(err.to_string());
+                    }
+                },
+                DeadboltUiEvent::SubmitChecked { banner } => {
+                    if banner.is_some() {
+                        self.save_banner = banner;
+                    }
+                }
+                DeadboltUiEvent::Saved(res) => match res {
+                    Ok(saved) => {
+                        self.status_notice = Some(if saved.created {
+                            "Saved login in Deadbolt".to_string()
+                        } else {
+                            "Updated login in Deadbolt".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(format!("Deadbolt save failed: {err}"));
+                    }
+                },
+            }
+        }
+        changed
+    }
+
+    fn handle_hint_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.key == Key::Escape {
+            self.hint_session = None;
+            self.input_mode = InputMode::Normal;
+            return true;
+        }
+        let Some(slat_id) = self.workspace.active_space().focused_slat else {
+            return false;
+        };
+        let Some(ref mut session) = self.hint_session else {
+            return false;
+        };
+        match &ev.key {
+            Key::Backspace => session.backspace(),
+            Key::Text(txt) => {
+                let mut matched_target = None;
+                let new_slat = session.new_slat;
+                for ch in txt.chars() {
+                    if let HintStep::Matched(target) = session.push_char(ch) {
+                        matched_target = Some(target);
+                        break;
+                    }
+                }
+                if let Some(target) = matched_target {
+                    self.hint_session = None;
+                    self.input_mode = InputMode::Normal;
+                    self.engine.send(HostMsg::ActivateHint {
+                        slat_id,
+                        target_id: target.id,
+                        new_slat,
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_deadbolt_picker_key(&mut self, ev: &KeyEvent) -> bool {
+        let count = self.deadbolt_picker.logins.len();
+        match &ev.key {
+            Key::Escape => {
+                self.close_deadbolt_picker();
+                true
+            }
+            Key::Down => {
+                if count > 0 {
+                    self.deadbolt_picker.selected = (self.deadbolt_picker.selected + 1) % count;
+                }
+                true
+            }
+            Key::Up => {
+                if count > 0 {
+                    self.deadbolt_picker.selected = if self.deadbolt_picker.selected == 0 {
+                        count - 1
+                    } else {
+                        self.deadbolt_picker.selected - 1
+                    };
+                }
+                true
+            }
+            Key::Enter => {
+                match self.vault_status {
+                    VaultStatus::Locked { .. } => self.trigger_deadbolt_unlock(),
+                    VaultStatus::Ready => {
+                        if let Some(login) = self
+                            .deadbolt_picker
+                            .logins
+                            .get(self.deadbolt_picker.selected)
+                        {
+                            let lref = login.login_ref.clone();
+                            self.trigger_deadbolt_fill(&lref, false);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Key::Text(s) => match s.as_str() {
+                "j" => {
+                    if count > 0 {
+                        self.deadbolt_picker.selected = (self.deadbolt_picker.selected + 1) % count;
+                    }
+                    true
+                }
+                "k" => {
+                    if count > 0 {
+                        self.deadbolt_picker.selected = if self.deadbolt_picker.selected == 0 {
+                            count - 1
+                        } else {
+                            self.deadbolt_picker.selected - 1
+                        };
+                    }
+                    true
+                }
+                "c" => {
+                    if let Some(login) = self
+                        .deadbolt_picker
+                        .logins
+                        .get(self.deadbolt_picker.selected)
+                    {
+                        let lref = login.login_ref.clone();
+                        self.trigger_deadbolt_fill(&lref, true);
+                    }
+                    true
+                }
+                "g" => {
+                    self.trigger_deadbolt_generate();
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -881,6 +1436,15 @@ impl SlatApp {
             .active_space()
             .focused()
             .is_some_and(|s| s.input_focused);
+
+        // Cmd chords always preempt modal overlays (Hint, DeadboltPicker, etc.).
+        if !stroke.modifiers.cmd {
+            match self.input_mode {
+                InputMode::Hint => return self.handle_hint_key(ev),
+                InputMode::DeadboltPicker => return self.handle_deadbolt_picker_key(ev),
+                _ => {}
+            }
+        }
 
         match self
             .key_router
@@ -942,22 +1506,27 @@ fn setup(app: &mut SlatApp, waker: Waker) {
     if let Some(mut rx) = app.vault_rx.take() {
         let tx = app.deadbolt_msg_tx.clone();
         let w = waker;
+        let app_handle = app.app_handle.clone();
         app.rt.spawn(async move {
             while rx.changed().await.is_ok() {
                 let status = *rx.borrow();
-                if tx.send(status).is_err() {
+                if tx.send(DeadboltUiEvent::StatusChanged(status)).is_err() {
                     break;
                 }
                 w();
+                if let Some(ref handle) = app_handle {
+                    handle.update(|app, tx| {
+                        app.drain_deadbolt_events(Some(tx));
+                    });
+                }
             }
         });
     }
 }
 
-fn poll(app: &mut SlatApp, _now_s: f64, _tx: &mut Tx) -> bool {
+fn poll(app: &mut SlatApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_engine_events();
-    while let Ok(status) = app.deadbolt_msg_rx.try_recv() {
-        app.vault_status = status;
+    if app.drain_deadbolt_events(Some(tx)) {
         changed = true;
     }
     if app.step_strip_scroll_animation() {
@@ -1009,6 +1578,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
 
     if state.omnibar.open {
         root = root.child(views::omnibar::view(state, &palette));
+    }
+    if state.deadbolt_picker.open {
+        root = root.child(views::deadbolt_ui::render_picker(state, &palette));
     }
     if state.find_bar.open {
         root = root.child(views::find_bar::view(state, &palette));
@@ -1129,5 +1701,181 @@ mod tests {
         let restored = make_test_app(&db_path);
         assert_eq!(restored.workspace.spaces.len(), 2);
         assert_eq!(restored.workspace.active_space().name, "Research");
+    }
+
+    #[test]
+    fn headless_hint_mode_key_routing_and_deadbolt_ui_zero_overflow() {
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open_in_memory().unwrap();
+        let mock_deadbolt = Arc::new(MockDeadboltBackend::new(VaultStatus::Locked {
+            touch_id_ready: true,
+        }));
+        mock_deadbolt.seed_login(
+            slat_deadbolt::MockLogin::new(
+                "personal:1",
+                "GitHub",
+                "https://github.com/login",
+                "chris",
+                "hunter2",
+            )
+            .with_otp("654321"),
+        );
+        let deadbolt: Arc<dyn DeadboltBackend> = mock_deadbolt.clone();
+        let mut app_state = SlatApp::with_backends(
+            Arc::clone(&rt_tokio),
+            Config::default(),
+            store,
+            Box::new(MockEngineHost::new()),
+            deadbolt,
+        );
+        app_state.navigate_focused("https://github.com/login");
+        let focused_slat = app_state.workspace.active_space().focused_slat.unwrap();
+
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app_state)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+
+        // 1. Hint mode (`f`) -> HintsScanned -> prefix/backspace/exact match -> ActivateHint.
+        rt.key(KeyEvent {
+            key: Key::Text("f".to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::Hint);
+        assert!(rt.state.hint_session.is_some());
+        assert!(rt.overflow_warnings().is_empty());
+
+        let label = rt.state.hint_session.as_ref().unwrap().entries[0]
+            .label
+            .clone();
+        for ch in label.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::NONE,
+            });
+        }
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        // 2. SlatInputFocus auto-yield -> Esc blurs back to Normal; PassThrough (`i` / `Esc`).
+        rt.update(|app, _tx| {
+            app.engine.drain_events();
+        });
+        // Simulate SlatInputFocus { focused: true }
+        rt.state
+            .workspace
+            .slat_mut(focused_slat)
+            .unwrap()
+            .input_focused = true;
+        rt.state.input_mode = InputMode::WebInput;
+        rt.key(KeyEvent {
+            key: Key::Text("j".to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::WebInput);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        // Pass-through mode (`i` -> `Esc`)
+        rt.key(KeyEvent {
+            key: Key::Text("i".to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::PassThrough);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        // 3. Deadbolt picker: Locked (Touch ID) -> unlock -> Ready -> logins loaded -> fill.
+        rt.update(|app, _tx| {
+            app.navigate_focused("https://github.com/login");
+            app.drain_engine_events();
+        });
+        rt.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::NONE
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.deadbolt_picker.open);
+        assert!(matches!(
+            rt.state.vault_status,
+            VaultStatus::Locked {
+                touch_id_ready: true
+            }
+        ));
+        assert!(rt.overflow_warnings().is_empty());
+
+        // Press Enter in Locked state triggers unlock().
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.vault_status == VaultStatus::Ready
+                && !rt.state.deadbolt_picker.logins.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rt.state.vault_status, VaultStatus::Ready);
+        assert_eq!(rt.state.deadbolt_picker.logins.len(), 1);
+        assert!(rt.overflow_warnings().is_empty());
+
+        // Press Enter to fill credentials into CEF.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.deadbolt_picker.open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!rt.state.deadbolt_picker.open);
+
+        // 4. LoginSubmitted -> Save login banner -> zero overflow warnings.
+        rt.update(|app, _tx| {
+            app.check_submitted_login(
+                focused_slat,
+                "https://github.com".to_string(),
+                "https://github.com/login".to_string(),
+                "GitHub".to_string(),
+                "newuser".to_string(),
+                "newpass".to_string(),
+            );
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.save_banner.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rt.state.save_banner.is_some());
+        assert!(rt.overflow_warnings().is_empty());
     }
 }

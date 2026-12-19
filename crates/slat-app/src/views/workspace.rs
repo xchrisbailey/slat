@@ -3,11 +3,12 @@
 use crate::engine_host::{pointer_event_to_host_msg, wheel_event_to_host_msg};
 use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
+use crate::views::{deadbolt_ui, hint_overlay};
 use rune::{
     Align, Color, El, Family, MagnifyEvent, Mods, PointerEvent, SurfaceFit, TextStyle, Tx,
     WheelEvent, col, el, row, text,
 };
-use slat_core::{Action, LayoutMode, SlatId, SlatRect};
+use slat_core::{Action, InputMode, LayoutMode, SlatId, SlatRect};
 use slat_ipc::HostMsg;
 use slat_ipc::protocol::{MouseButton, PointerEventKind};
 
@@ -36,7 +37,11 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             false
         });
 
+    let mut focused_rect_for_hints = None;
     for rect in rects.into_iter().filter(|r| r.visible) {
+        if rect.focused {
+            focused_rect_for_hints = Some(rect);
+        }
         let Some(slat) = space.slats.iter().find(|s| s.id == rect.slat_id) else {
             continue;
         };
@@ -161,7 +166,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
 
         let surface_el = build_surface_view(state, palette, rect, slat.crashed);
 
-        let slat_box = col()
+        let mut slat_box = col()
             .key(format!("slat-card-{}", sid.0))
             .pin(Some(rect.x), Some(rect.y), None, None)
             .size(rect.width.max(1.0), rect.height.max(1.0))
@@ -176,10 +181,22 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     palette.border
                 },
             )
-            .child(header)
-            .child(surface_el);
+            .child(header);
 
+        if let Some(ref banner) = state.save_banner
+            && banner.slat_id == sid
+        {
+            slat_box = slat_box.child(deadbolt_ui::render_save_banner(banner, palette));
+        }
+
+        slat_box = slat_box.child(surface_el);
         canvas = canvas.child(slat_box);
+    }
+
+    if state.input_mode == InputMode::Hint
+        && let Some(focused_rect) = focused_rect_for_hints
+    {
+        canvas = canvas.child(hint_overlay::view(state, palette, focused_rect));
     }
 
     if let Some(pill) = pagination_pill {
