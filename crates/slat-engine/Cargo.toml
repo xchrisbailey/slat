@@ -6,4 +6,26 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "slat-engine"
+path = "src/main.rs"
+
+[[bin]]
+name = "slat-engine-helper"
+path = "src/bin/slat_engine_helper.rs"
+
 [dependencies]
+cef = { workspace = true }
+cef-dll-sys = { workspace = true }
+libc = { workspace = true }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSObject"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slat-core = { workspace = true }
+slat-ipc = { workspace = true }
+slat-privacy = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }

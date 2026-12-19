@@ -1,0 +1,382 @@
+//! Multi-slat OSR RenderHandler, DisplayHandler, FindHandler, and DownloadHandler.
+
+use crate::bridge::MsgSink;
+use crate::frame_crop::{FrameDecision, SlatViewport, evaluate_accelerated_frame};
+use crate::mach_tx::MachTransmitter;
+use cef::*;
+use slat_ipc::{CursorKind, EngineMsg, SlatId};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Per-slat OSR viewport & residency state shared with CEF handlers.
+#[derive(Debug, Clone)]
+pub struct SlatRenderEntry {
+    pub viewport: SlatViewport,
+    pub visible: bool,
+}
+
+/// Shared registry of Slat viewports and optional Mach transmitter.
+pub struct RenderRegistry {
+    pub slats: HashMap<SlatId, SlatRenderEntry>,
+    pub mach_tx: Option<Arc<MachTransmitter>>,
+}
+
+impl RenderRegistry {
+    pub fn new() -> Self {
+        Self {
+            slats: HashMap::new(),
+            mach_tx: None,
+        }
+    }
+}
+
+impl Default for RenderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Maps a CEF [`CursorType`] to IPC [`CursorKind`].
+pub fn map_cef_cursor(cursor: cef::CursorType) -> CursorKind {
+    if cursor == cef::CursorType::HAND {
+        CursorKind::Hand
+    } else if cursor == cef::CursorType::IBEAM {
+        CursorKind::IBeam
+    } else if cursor == cef::CursorType::CROSS {
+        CursorKind::Crosshair
+    } else if cursor == cef::CursorType::WAIT {
+        CursorKind::Wait
+    } else if cursor == cef::CursorType::PROGRESS {
+        CursorKind::Progress
+    } else if cursor == cef::CursorType::GRAB {
+        CursorKind::Grab
+    } else if cursor == cef::CursorType::GRABBING {
+        CursorKind::Grabbing
+    } else if cursor == cef::CursorType::NOTALLOWED {
+        CursorKind::NotAllowed
+    } else if cursor == cef::CursorType::NORTHSOUTHRESIZE
+        || cursor == cef::CursorType::NORTHRESIZE
+        || cursor == cef::CursorType::SOUTHRESIZE
+    {
+        CursorKind::ResizeNs
+    } else if cursor == cef::CursorType::EASTWESTRESIZE
+        || cursor == cef::CursorType::EASTRESIZE
+        || cursor == cef::CursorType::WESTRESIZE
+    {
+        CursorKind::ResizeEw
+    } else if cursor == cef::CursorType::NORTHWESTSOUTHEASTRESIZE {
+        CursorKind::ResizeNwse
+    } else if cursor == cef::CursorType::NORTHEASTSOUTHWESTRESIZE {
+        CursorKind::ResizeNesw
+    } else if cursor == cef::CursorType::CUSTOM {
+        CursorKind::Custom
+    } else {
+        CursorKind::Pointer
+    }
+}
+
+wrap_render_handler! {
+    pub struct SlatRenderHandler {
+        pub slat_id: SlatId,
+        pub registry: Arc<Mutex<RenderRegistry>>,
+        pub emit: MsgSink,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            let Some(rect) = rect else {
+                return;
+            };
+            let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let vp = guard
+                .slats
+                .get(&self.slat_id)
+                .map(|s| s.viewport)
+                .unwrap_or_else(|| SlatViewport::new(1024.0, 768.0, 2.0));
+            rect.x = 0;
+            rect.y = 0;
+            rect.width = vp.width_pt.round().max(1.0) as i32;
+            rect.height = vp.height_pt.round().max(1.0) as i32;
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let Some(info) = screen_info else {
+                return 0;
+            };
+            let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let vp = guard
+                .slats
+                .get(&self.slat_id)
+                .map(|s| s.viewport)
+                .unwrap_or_else(|| SlatViewport::new(1024.0, 768.0, 2.0));
+            info.device_scale_factor = vp.scale;
+            let w = vp.width_pt.round().max(1.0) as i32;
+            let h = vp.height_pt.round().max(1.0) as i32;
+            info.rect = Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            };
+            info.available_rect = info.rect.clone();
+            1
+        }
+
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
+            let Some(info) = info else {
+                return;
+            };
+            if info.shared_texture_io_surface.is_null() {
+                return;
+            }
+
+            let actual_w = info.extra.coded_size.width.max(0) as u32;
+            let actual_h = info.extra.coded_size.height.max(0) as u32;
+
+            let (decision, scale_x100, mach_tx) = {
+                let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = guard.slats.get_mut(&self.slat_id) else {
+                    return;
+                };
+                if !entry.visible {
+                    return;
+                }
+                let decision = evaluate_accelerated_frame(entry.viewport, (actual_w, actual_h));
+                if let FrameDecision::Accept {
+                    clear_resize_pending: true,
+                    ..
+                } = decision
+                {
+                    entry.viewport.resize_pending = false;
+                }
+                (decision, entry.viewport.scale_x100(), guard.mach_tx.clone())
+            };
+
+            let FrameDecision::Accept { width, height, .. } = decision else {
+                return;
+            };
+            let Some(mach_tx) = mach_tx else {
+                return;
+            };
+
+            // SAFETY: `info.shared_texture_io_surface` is non-null and provided live by CEF
+            // during `on_accelerated_paint`.
+            #[allow(unsafe_code)]
+            let sent = unsafe {
+                mach_tx.send_surface(
+                    self.slat_id,
+                    info.shared_texture_io_surface,
+                    width,
+                    height,
+                    scale_x100,
+                )
+            };
+            if let Ok(frame_id) = sent {
+                (self.emit)(EngineMsg::FrameAck {
+                    slat_id: self.slat_id,
+                    frame_id,
+                });
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    pub struct SlatDisplayHandler {
+        pub slat_id: SlatId,
+        pub emit: MsgSink,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if frame.as_ref().is_some_and(|f| f.is_main() == 0) {
+                return;
+            }
+            let url = url.map(|u| u.to_string()).unwrap_or_default();
+            let (is_loading, can_go_back, can_go_forward) = browser
+                .map(|b| {
+                    (
+                        b.is_loading() != 0,
+                        b.can_go_back() != 0,
+                        b.can_go_forward() != 0,
+                    )
+                })
+                .unwrap_or((false, false, false));
+            (self.emit)(EngineMsg::SlatMeta {
+                slat_id: self.slat_id,
+                url,
+                title: String::new(),
+                is_loading,
+                can_go_back,
+                can_go_forward,
+            });
+        }
+
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title.map(|t| t.to_string()).unwrap_or_default();
+            let (url, is_loading, can_go_back, can_go_forward) = browser
+                .map(|b| {
+                    let url = b
+                        .main_frame()
+                        .map(|f| CefString::from(&f.url()).to_string())
+                        .unwrap_or_default();
+                    (
+                        url,
+                        b.is_loading() != 0,
+                        b.can_go_back() != 0,
+                        b.can_go_forward() != 0,
+                    )
+                })
+                .unwrap_or_default();
+            (self.emit)(EngineMsg::SlatMeta {
+                slat_id: self.slat_id,
+                url,
+                title,
+                is_loading,
+                can_go_back,
+                can_go_forward,
+            });
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: *mut u8,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            (self.emit)(EngineMsg::SlatCursor {
+                slat_id: self.slat_id,
+                cursor: map_cef_cursor(type_),
+            });
+            0
+        }
+    }
+}
+
+wrap_find_handler! {
+    pub struct SlatFindHandler {
+        pub slat_id: SlatId,
+        pub emit: MsgSink,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            (self.emit)(EngineMsg::FindResult {
+                slat_id: self.slat_id,
+                count: count.max(0) as u32,
+                active_ordinal: active_match_ordinal.max(0) as u32,
+            });
+        }
+    }
+}
+
+fn downloads_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+wrap_download_handler! {
+    pub struct SlatDownloadHandler {
+        pub emit: MsgSink,
+    }
+
+    impl DownloadHandler {
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(item) = download_item else {
+                return 0;
+            };
+            let download_id = u64::from(item.id());
+            let url = CefString::from(&item.url()).to_string();
+            let filename = suggested_name
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "download".to_string());
+            let total_bytes = u64::try_from(item.total_bytes()).ok();
+
+            let dest = downloads_dir().join(&filename);
+            (self.emit)(EngineMsg::DownloadStarted {
+                download_id,
+                url,
+                filename,
+                total_bytes,
+            });
+            if let Some(cb) = callback {
+                let path_str = CefString::from(dest.to_string_lossy().as_ref());
+                cb.cont(Some(&path_str), 0);
+            }
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else {
+                return;
+            };
+            let download_id = u64::from(item.id());
+            let received_bytes = item.received_bytes().max(0) as u64;
+            let total_bytes = u64::try_from(item.total_bytes()).ok();
+            if item.is_complete() != 0 {
+                let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
+                (self.emit)(EngineMsg::DownloadDone {
+                    download_id,
+                    path,
+                    success: true,
+                    error: None,
+                });
+            } else if item.is_canceled() != 0 {
+                let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
+                (self.emit)(EngineMsg::DownloadDone {
+                    download_id,
+                    path,
+                    success: false,
+                    error: Some("download canceled".to_string()),
+                });
+            } else {
+                (self.emit)(EngineMsg::DownloadProgress {
+                    download_id,
+                    received_bytes,
+                    total_bytes,
+                });
+            }
+        }
+    }
+}

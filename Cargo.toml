@@ -31,7 +31,7 @@ deadbolt-proto = { git = "https://github.com/anomalyco/deadbolt", rev = "6468da0
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
 cef = "=158.1.0"
 cef-dll-sys = "=158.1.0"
-adblock = "0.12"
+adblock = { version = "0.12", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 serde = { version = "1", features = ["derive"] }

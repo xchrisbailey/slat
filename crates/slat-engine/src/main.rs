@@ -1,1 +1,821 @@
-fn main() {}
+//! Dedicated macOS CEF 158 OSR sidecar (`slat-engine`).
+
+use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
+use cef::*;
+use objc2::rc::Retained;
+use objc2::runtime::Bool;
+use objc2::{ClassType, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_foundation::{NSObjectProtocol, ns_string};
+use slat_engine::bridge::{
+    BridgeState, MsgSink, SlatDevToolsObserver, eval_in_isolated_world, js_fill_credentials,
+};
+use slat_engine::frame_crop::SlatViewport;
+use slat_engine::mach_tx::MachTransmitter;
+use slat_engine::render::{
+    RenderRegistry, SlatDisplayHandler, SlatDownloadHandler, SlatFindHandler, SlatRenderEntry,
+    SlatRenderHandler,
+};
+use slat_engine::request::{
+    RequestPolicyEngine, SlatLifeSpanHandler, SlatLoadHandler, SlatRequestHandler,
+};
+use slat_ipc::protocol::{
+    KeyEventKind, MouseButton, PROTOCOL_VERSION, PointerEventKind, ScrollEdge,
+};
+use slat_ipc::socket::{connect, default_socket_path};
+use slat_ipc::{EngineMsg, HostMsg, Modifiers, SlatId};
+use slat_privacy::{
+    AdBlocker, DISABLED_CHROMIUM_FEATURES, LOCK_CHROME_SERVICE_PREFS, PrefValue,
+    THIRD_PARTY_COOKIE_PREFS, disable_features_switch_value,
+};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+#[derive(Default)]
+struct AppIvars {
+    handling_send_event: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSApplication))]
+    #[ivars = AppIvars]
+    struct SlatNsApplication;
+
+    unsafe impl NSObjectProtocol for SlatNsApplication {}
+
+    unsafe impl CrAppProtocol for SlatNsApplication {
+        #[unsafe(method(isHandlingSendEvent))]
+        fn is_handling_send_event(&self) -> Bool {
+            Bool::new(self.ivars().handling_send_event.get())
+        }
+    }
+
+    unsafe impl CrAppControlProtocol for SlatNsApplication {
+        #[unsafe(method(setHandlingSendEvent:))]
+        fn set_handling_send_event(&self, handling_send_event: Bool) {
+            self.ivars()
+                .handling_send_event
+                .set(handling_send_event.as_bool());
+        }
+    }
+
+    unsafe impl CefAppProtocol for SlatNsApplication {}
+);
+
+#[allow(unsafe_code)]
+fn init_ns_application() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: Running on the macOS main thread prior to `cef::initialize`; `SlatNsApplication`
+    // subclasses `NSApplication` and implements `CefAppProtocol`.
+    unsafe {
+        let app: Retained<SlatNsApplication> =
+            msg_send![SlatNsApplication::class(), sharedApplication];
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let _ = mtm;
+        let _ = ns_string!("slat-engine");
+    }
+}
+
+wrap_browser_process_handler! {
+    struct SlatBrowserProcessHandler {
+        prefs_applied: Arc<Mutex<bool>>,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            apply_locked_request_context_prefs();
+            if let Ok(mut applied) = self.prefs_applied.lock() {
+                *applied = true;
+            }
+        }
+    }
+}
+
+wrap_app! {
+    struct SlatCefApp {
+        prefs_applied: Arc<Mutex<bool>>,
+    }
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(cmd) = command_line else {
+                return;
+            };
+            let disabled = disable_features_switch_value();
+            cmd.append_switch_with_value(
+                Some(&CefString::from("disable-features")),
+                Some(&CefString::from(disabled.as_str())),
+            );
+            cmd.append_switch_with_value(
+                Some(&CefString::from("force-webrtc-ip-handling-policy")),
+                Some(&CefString::from("disable_non_proxied_udp")),
+            );
+            cmd.append_switch(Some(&CefString::from("disable-background-networking")));
+            cmd.append_switch(Some(&CefString::from("disable-component-update")));
+            cmd.append_switch(Some(&CefString::from("no-first-run")));
+            cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            let _ = DISABLED_CHROMIUM_FEATURES.len();
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(SlatBrowserProcessHandler::new(Arc::clone(&self.prefs_applied)))
+        }
+    }
+}
+
+wrap_client! {
+    struct SlatClient {
+        render_handler: RenderHandler,
+        request_handler: RequestHandler,
+        life_span_handler: LifeSpanHandler,
+        load_handler: LoadHandler,
+        display_handler: DisplayHandler,
+        find_handler: FindHandler,
+        download_handler: DownloadHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(self.render_handler.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request_handler.clone())
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span_handler.clone())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load_handler.clone())
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display_handler.clone())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.find_handler.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.download_handler.clone())
+        }
+    }
+}
+
+fn apply_pref_entry(ctx: &RequestContext, name: &str, value: PrefValue) {
+    let pref_name = CefString::from(name);
+    if ctx.can_set_preference(Some(&pref_name)) == 0 {
+        return;
+    }
+    let Some(mut cef_val) = value_create() else {
+        return;
+    };
+    match value {
+        PrefValue::Bool(b) => {
+            let _ = cef_val.set_bool(i32::from(b));
+        }
+        PrefValue::Int(i) => {
+            let _ = cef_val.set_int(i);
+        }
+        PrefValue::String(s) => {
+            let cef_s = CefString::from(s);
+            let _ = cef_val.set_string(Some(&cef_s));
+        }
+    }
+    let mut error = CefString::default();
+    let ok = ctx.set_preference(Some(&pref_name), Some(&mut cef_val), Some(&mut error));
+    if ok == 0 {
+        eprintln!("slat-engine: failed setting pref {name}: {error}");
+        return;
+    }
+
+    // Read-back verification.
+    if let Some(readback) = ctx.preference(Some(&pref_name)) {
+        let matched = match value {
+            PrefValue::Bool(b) => (readback.bool() != 0) == b,
+            PrefValue::Int(i) => readback.int() == i,
+            PrefValue::String(s) => CefString::from(&readback.string()).to_string() == s,
+        };
+        if !matched {
+            eprintln!("slat-engine: preference readback mismatch for {name}");
+        }
+    }
+}
+
+fn apply_locked_request_context_prefs() {
+    let Some(ctx) = request_context_get_global_context() else {
+        return;
+    };
+    for &(name, val) in LOCK_CHROME_SERVICE_PREFS
+        .iter()
+        .chain(THIRD_PARTY_COOKIE_PREFS.iter())
+    {
+        apply_pref_entry(&ctx, name, val);
+    }
+}
+
+fn default_profile_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/slat/profile"))
+        .unwrap_or_else(|| std::env::temp_dir().join("slat-profile"))
+}
+
+fn parse_cli_socket_and_profile() -> (PathBuf, PathBuf) {
+    let mut socket_path = None;
+    let mut profile_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => socket_path = args.next().map(PathBuf::from),
+            "--profile-dir" => profile_dir = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    let sock = socket_path
+        .or_else(|| default_socket_path(std::process::id()))
+        .unwrap_or_else(|| std::env::temp_dir().join("slat-engine.sock"));
+    let prof = profile_dir.unwrap_or_else(default_profile_dir);
+    (sock, prof)
+}
+
+fn cef_modifiers(mods: Modifiers) -> u32 {
+    let mut flags = 0_u32;
+    if mods.shift {
+        flags |= 1 << 1;
+    }
+    if mods.ctrl {
+        flags |= 1 << 2;
+    }
+    if mods.opt {
+        flags |= 1 << 3;
+    }
+    if mods.cmd {
+        flags |= 1 << 7;
+    }
+    flags
+}
+
+struct EngineRuntime {
+    browsers: Arc<Mutex<HashMap<SlatId, Browser>>>,
+    observers: HashMap<SlatId, Registration>,
+    registry: Arc<Mutex<RenderRegistry>>,
+    policy: Arc<Mutex<RequestPolicyEngine>>,
+    bridge_state: Arc<Mutex<BridgeState>>,
+    filter_dir: PathBuf,
+    emit: MsgSink,
+}
+
+impl EngineRuntime {
+    fn handle_host_msg(&mut self, msg: HostMsg) -> bool {
+        match msg {
+            HostMsg::Hello {
+                mach_service,
+                profile_dir: _,
+                filter_dir,
+            } => {
+                self.filter_dir = filter_dir.clone();
+                {
+                    let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                    p.reload_filters(&filter_dir);
+                }
+                match MachTransmitter::connect(&mach_service) {
+                    Ok(tx) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        reg.mach_tx = Some(Arc::new(tx));
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "slat-engine: failed MachSurfaceSender::connect({mach_service}): {err}"
+                        );
+                    }
+                }
+                (self.emit)(EngineMsg::Ready {
+                    version: PROTOCOL_VERSION,
+                });
+            }
+            HostMsg::CreateSlat {
+                slat_id,
+                url,
+                width_pt,
+                height_pt,
+                scale,
+            } => {
+                self.create_slat(slat_id, &url, width_pt, height_pt, scale);
+            }
+            HostMsg::CloseSlat { slat_id } => {
+                if let Some(browser) = self
+                    .browsers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slat_id)
+                    && let Some(host) = browser.host()
+                {
+                    host.close_browser(1);
+                }
+                self.observers.remove(&slat_id);
+                self.registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .slats
+                    .remove(&slat_id);
+                self.policy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_slat(slat_id);
+                self.bridge_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_slat(slat_id);
+            }
+            HostMsg::Navigate { slat_id, url } => {
+                if let Some(frame) = self.browser(slat_id).and_then(|b| b.main_frame()) {
+                    let target = CefString::from(url.as_str());
+                    frame.load_url(Some(&target));
+                }
+            }
+            HostMsg::GoBack { slat_id } => {
+                if let Some(b) = self.browser(slat_id)
+                    && b.can_go_back() != 0
+                {
+                    b.go_back();
+                }
+            }
+            HostMsg::GoForward { slat_id } => {
+                if let Some(b) = self.browser(slat_id)
+                    && b.can_go_forward() != 0
+                {
+                    b.go_forward();
+                }
+            }
+            HostMsg::Reload { slat_id } => {
+                if let Some(b) = self.browser(slat_id) {
+                    b.reload();
+                }
+            }
+            HostMsg::Stop { slat_id } => {
+                if let Some(b) = self.browser(slat_id) {
+                    b.stop_load();
+                }
+            }
+            HostMsg::SetVisibility {
+                slat_id,
+                visible,
+                width_pt,
+                height_pt,
+                scale,
+            } => {
+                let mut size_changed = false;
+                {
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = reg.slats.get_mut(&slat_id) {
+                        let old_px = entry.viewport.expected_pixel_size();
+                        let mut next = SlatViewport::new(width_pt, height_pt, scale);
+                        if next.expected_pixel_size() != old_px {
+                            next.resize_pending = true;
+                            size_changed = true;
+                        } else {
+                            next.resize_pending = entry.viewport.resize_pending;
+                        }
+                        entry.viewport = next;
+                        entry.visible = visible;
+                    }
+                }
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    host.was_hidden(i32::from(!visible));
+                    if size_changed && visible {
+                        host.was_resized();
+                    }
+                }
+            }
+            HostMsg::PointerEvent {
+                slat_id,
+                kind,
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    let event = MouseEvent {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                        modifiers: cef_modifiers(modifiers),
+                    };
+                    let btn = match button.unwrap_or(MouseButton::Left) {
+                        MouseButton::Left => MouseButtonType::LEFT,
+                        MouseButton::Middle => MouseButtonType::MIDDLE,
+                        MouseButton::Right => MouseButtonType::RIGHT,
+                    };
+                    match kind {
+                        PointerEventKind::Move => host.send_mouse_move_event(Some(&event), 0),
+                        PointerEventKind::Leave => host.send_mouse_move_event(Some(&event), 1),
+                        PointerEventKind::Down => host.send_mouse_click_event(
+                            Some(&event),
+                            btn,
+                            0,
+                            click_count.max(1) as i32,
+                        ),
+                        PointerEventKind::Up => host.send_mouse_click_event(
+                            Some(&event),
+                            btn,
+                            1,
+                            click_count.max(1) as i32,
+                        ),
+                    }
+                }
+            }
+            HostMsg::WheelEvent {
+                slat_id,
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    let event = MouseEvent {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                        modifiers: cef_modifiers(modifiers),
+                    };
+                    host.send_mouse_wheel_event(
+                        Some(&event),
+                        delta_x.round() as i32,
+                        delta_y.round() as i32,
+                    );
+                }
+            }
+            HostMsg::KeyEvent {
+                slat_id,
+                kind,
+                key: _,
+                text,
+                key_code,
+                native_key_code,
+                modifiers,
+                is_repeat: _,
+            } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    let ch = text
+                        .as_deref()
+                        .and_then(|t| t.encode_utf16().next())
+                        .unwrap_or(0);
+                    let event_type = match kind {
+                        KeyEventKind::RawKeyDown => KeyEventType::RAWKEYDOWN,
+                        KeyEventKind::KeyDown => KeyEventType::KEYDOWN,
+                        KeyEventKind::KeyUp => KeyEventType::KEYUP,
+                        KeyEventKind::Char => KeyEventType::CHAR,
+                    };
+                    let event = KeyEvent {
+                        size: std::mem::size_of::<KeyEvent>(),
+                        type_: event_type,
+                        modifiers: cef_modifiers(modifiers),
+                        windows_key_code: key_code as i32,
+                        native_key_code: native_key_code as i32,
+                        is_system_key: 0,
+                        character: ch,
+                        unmodified_character: ch,
+                        focus_on_editable_field: 0,
+                    };
+                    host.send_key_event(Some(&event));
+                }
+            }
+            HostMsg::FocusSlat { slat_id, focused } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    host.set_focus(i32::from(focused));
+                }
+            }
+            HostMsg::SetZoom {
+                slat_id,
+                zoom_level,
+            } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    host.set_zoom_level(zoom_level);
+                }
+            }
+            HostMsg::SetSiteShield { host, enabled } => {
+                let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                p.set_site_shield(&host, enabled);
+            }
+            HostMsg::ReloadFilters => {
+                let filter_dir = self.filter_dir.clone();
+                let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                p.reload_filters(&filter_dir);
+            }
+            HostMsg::ScrollBy { slat_id, dx, dy } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js = format!("window.scrollBy({dx}, {dy});");
+                    let _ =
+                        eval_in_isolated_world(&browser, slat_id, None, &js, &self.bridge_state);
+                }
+            }
+            HostMsg::ScrollTo { slat_id, edge } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js = match edge {
+                        ScrollEdge::Top => "window.scrollTo(0, 0);",
+                        ScrollEdge::Bottom => {
+                            "window.scrollTo(0, document.documentElement.scrollHeight);"
+                        }
+                    };
+                    let _ = eval_in_isolated_world(&browser, slat_id, None, js, &self.bridge_state);
+                }
+            }
+            HostMsg::BlurActiveInput { slat_id } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js =
+                        "globalThis.__slatBridge && globalThis.__slatBridge.blurActiveInput();";
+                    let _ = eval_in_isolated_world(&browser, slat_id, None, js, &self.bridge_state);
+                }
+            }
+            HostMsg::ScanHints { slat_id } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js = "globalThis.__slatBridge && globalThis.__slatBridge.scanHints();";
+                    let _ = eval_in_isolated_world(&browser, slat_id, None, js, &self.bridge_state);
+                }
+            }
+            HostMsg::ActivateHint {
+                slat_id,
+                target_id,
+                new_slat,
+            } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js = format!(
+                        "globalThis.__slatBridge && globalThis.__slatBridge.activateHint({target_id}, {new_slat});"
+                    );
+                    let _ =
+                        eval_in_isolated_world(&browser, slat_id, None, &js, &self.bridge_state);
+                }
+            }
+            HostMsg::Find {
+                slat_id,
+                query,
+                forward,
+                match_case,
+            } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    let q = CefString::from(query.as_str());
+                    host.find(Some(&q), i32::from(forward), i32::from(match_case), 1);
+                }
+            }
+            HostMsg::StopFind { slat_id } => {
+                if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    host.stop_finding(1);
+                }
+            }
+            HostMsg::FillCredentials {
+                slat_id,
+                frame_id,
+                username,
+                password,
+                otp,
+            } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let js = js_fill_credentials(&username, &password, otp.as_deref());
+                    let fid = (!frame_id.is_empty()).then_some(frame_id.as_str());
+                    let _ = eval_in_isolated_world(&browser, slat_id, fid, &js, &self.bridge_state);
+                }
+            }
+            HostMsg::Shutdown => {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn browser(&self, slat_id: SlatId) -> Option<Browser> {
+        self.browsers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slat_id)
+            .cloned()
+    }
+
+    fn create_slat(
+        &mut self,
+        slat_id: SlatId,
+        url: &str,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
+    ) {
+        {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.slats.insert(
+                slat_id,
+                SlatRenderEntry {
+                    viewport: SlatViewport::new(width_pt, height_pt, scale),
+                    visible: true,
+                },
+            );
+        }
+
+        let browsers_ref = Arc::clone(&self.browsers);
+        let bridge_ref = Arc::clone(&self.bridge_state);
+        let emit_ref = Arc::clone(&self.emit);
+        let mut observers_pending: Option<Registration> = None;
+
+        let on_created: slat_engine::request::BrowserCreatedCallback = {
+            let browsers_ref = Arc::clone(&browsers_ref);
+            Arc::new(move |sid, browser| {
+                browsers_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid, browser);
+            })
+        };
+
+        let mut client = SlatClient::new(
+            SlatRenderHandler::new(slat_id, Arc::clone(&self.registry), Arc::clone(&self.emit)),
+            SlatRequestHandler::new(slat_id, Arc::clone(&self.policy), Arc::clone(&self.emit)),
+            SlatLifeSpanHandler::new(slat_id, Arc::clone(&self.emit), on_created),
+            SlatLoadHandler::new(
+                slat_id,
+                Arc::clone(&self.policy),
+                Arc::clone(&self.bridge_state),
+                Arc::clone(&self.emit),
+            ),
+            SlatDisplayHandler::new(slat_id, Arc::clone(&self.emit)),
+            SlatFindHandler::new(slat_id, Arc::clone(&self.emit)),
+            SlatDownloadHandler::new(Arc::clone(&self.emit)),
+        );
+
+        let window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
+        let browser_settings = BrowserSettings {
+            size: std::mem::size_of::<BrowserSettings>(),
+            windowless_frame_rate: 60,
+            ..Default::default()
+        };
+        let cef_url = CefString::from(url);
+
+        if let Some(browser) = browser_host_create_browser_sync(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&cef_url),
+            Some(&browser_settings),
+            None,
+            None,
+        ) {
+            if let Some(host) = browser.host() {
+                let mut observer = SlatDevToolsObserver::new(slat_id, bridge_ref, emit_ref);
+                observers_pending = host.add_dev_tools_message_observer(Some(&mut observer));
+            }
+            browsers_ref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(slat_id, browser);
+        }
+
+        if let Some(reg) = observers_pending {
+            self.observers.insert(slat_id, reg);
+        }
+    }
+}
+
+fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc::Sender<EngineMsg> {
+    let (out_tx, out_rx) = mpsc::channel::<EngineMsg>();
+    std::thread::Builder::new()
+        .name("slat-engine-ipc".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let Ok((mut reader, mut writer)) =
+                    connect::<HostMsg, EngineMsg>(&socket_path).await
+                else {
+                    let _ = in_tx.send(HostMsg::Shutdown);
+                    return;
+                };
+
+                let writer_task = tokio::task::spawn_blocking(move || {
+                    let handle = tokio::runtime::Handle::current();
+                    while let Ok(msg) = out_rx.recv() {
+                        if handle.block_on(writer.send(&msg)).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                loop {
+                    match reader.recv().await {
+                        Ok(Some(msg)) => {
+                            let is_shutdown = matches!(msg, HostMsg::Shutdown);
+                            if in_tx.send(msg).is_err() || is_shutdown {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            let _ = in_tx.send(HostMsg::Shutdown);
+                            break;
+                        }
+                    }
+                }
+
+                let _ = writer_task.await;
+            });
+        })
+        .expect("spawn slat-engine-ipc thread");
+    out_tx
+}
+
+fn main() {
+    let Ok(exe) = std::env::current_exe() else {
+        std::process::exit(1);
+    };
+
+    let loader = library_loader::LibraryLoader::new(&exe, false);
+    if !loader.load() {
+        eprintln!("slat-engine: failed to load Chromium Embedded Framework.framework");
+        std::process::exit(1);
+    }
+
+    init_ns_application();
+
+    let (socket_path, profile_dir) = parse_cli_socket_and_profile();
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let args = args::Args::new();
+    let prefs_applied = Arc::new(Mutex::new(false));
+    let mut app = SlatCefApp::new(prefs_applied);
+
+    let exit_code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if exit_code >= 0 {
+        std::process::exit(exit_code);
+    }
+
+    let helper_path = exe
+        .parent()
+        .map(|p| p.join("../Frameworks/slat-engine Helper.app/Contents/MacOS/slat-engine Helper"))
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_else(|| exe.clone());
+
+    let settings = Settings {
+        size: std::mem::size_of::<Settings>(),
+        no_sandbox: 0,
+        browser_subprocess_path: CefString::from(helper_path.to_string_lossy().as_ref()),
+        external_message_pump: 1,
+        windowless_rendering_enabled: 1,
+        root_cache_path: CefString::from(profile_dir.to_string_lossy().as_ref()),
+        persist_session_cookies: 1,
+        ..Default::default()
+    };
+
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    ) == 0
+    {
+        eprintln!("slat-engine: cef::initialize failed");
+        std::process::exit(1);
+    }
+
+    let (in_tx, in_rx) = mpsc::channel::<HostMsg>();
+    let out_tx = spawn_ipc_thread(socket_path, in_tx);
+    let emit: MsgSink = Arc::new(move |msg| {
+        let _ = out_tx.send(msg);
+    });
+
+    let mut runtime = EngineRuntime {
+        browsers: Arc::new(Mutex::new(HashMap::new())),
+        observers: HashMap::new(),
+        registry: Arc::new(Mutex::new(RenderRegistry::new())),
+        policy: Arc::new(Mutex::new(RequestPolicyEngine::new(AdBlocker::new()))),
+        bridge_state: Arc::new(Mutex::new(BridgeState::default())),
+        filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
+        emit,
+    };
+
+    loop {
+        while let Ok(msg) = in_rx.try_recv() {
+            if !runtime.handle_host_msg(msg) {
+                quit_message_loop();
+                shutdown();
+                return;
+            }
+        }
+        do_message_loop_work();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
