@@ -1,0 +1,503 @@
+//! Abstraction over the CEF OSR sidecar (`RealEngineHost` and `MockEngineHost`).
+
+use rune::{Key, KeyEvent, Mods, NativeSurface, PointerEvent, Waker, WheelEvent};
+use slat_core::{HintTarget, Modifiers, SlatId};
+use slat_ipc::protocol::{KeyEventKind, MouseButton, PointerEventKind};
+use slat_ipc::{EngineMsg, HostMsg, IpcListener, MachSurfacePipe, default_socket_path};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc as tokio_mpsc;
+
+/// Backend abstraction separating `SlatApp` from `Slat Engine.app` vs `--smoke` mocks.
+pub trait EngineBackend: Send {
+    fn send(&mut self, msg: HostMsg);
+    fn drain_events(&mut self) -> Vec<EngineMsg>;
+    fn surface_for(&mut self, slat_id: SlatId) -> NativeSurface;
+    fn unregister_surface(&mut self, slat_id: SlatId);
+    fn is_connected(&self) -> bool;
+    fn set_waker(&mut self, waker: Waker);
+    fn shutdown(&mut self);
+}
+
+/// Translates Rune modifier flags to IPC `Modifiers`.
+pub fn rune_mods_to_ipc(mods: Mods) -> Modifiers {
+    Modifiers {
+        cmd: mods.cmd,
+        shift: mods.shift,
+        ctrl: mods.ctrl,
+        opt: mods.alt,
+    }
+}
+
+/// Translates a Rune `PointerEvent` into a Slat-local `HostMsg::PointerEvent`.
+pub fn pointer_event_to_host_msg(
+    slat_id: SlatId,
+    kind: PointerEventKind,
+    ev: PointerEvent,
+    button: Option<MouseButton>,
+    click_count: u32,
+    mods: Mods,
+) -> HostMsg {
+    HostMsg::PointerEvent {
+        slat_id,
+        kind,
+        x: ev.x.max(0.0),
+        y: ev.y.max(0.0),
+        button,
+        click_count,
+        modifiers: rune_mods_to_ipc(mods),
+    }
+}
+
+/// Translates a Rune `WheelEvent` into a Slat-local `HostMsg::WheelEvent`.
+pub fn wheel_event_to_host_msg(slat_id: SlatId, ev: WheelEvent) -> HostMsg {
+    HostMsg::WheelEvent {
+        slat_id,
+        x: ev.x.max(0.0),
+        y: ev.y.max(0.0),
+        delta_x: ev.dx,
+        delta_y: ev.dy,
+        modifiers: rune_mods_to_ipc(ev.mods),
+    }
+}
+
+/// Translates a Rune `KeyEvent` into a `HostMsg::KeyEvent` for Pass-through / WebInput forwarding.
+pub fn key_event_to_host_msg(slat_id: SlatId, ev: &KeyEvent) -> HostMsg {
+    let (key_name, text, key_code) = match &ev.key {
+        Key::Text(s) => {
+            let code = s.chars().next().map(|c| c as u32).unwrap_or(0);
+            (s.clone(), Some(s.clone()), code)
+        }
+        Key::Command(c) => (c.to_string(), None, *c as u32),
+        Key::Enter => ("Enter".to_string(), Some("\r".to_string()), 0x0D),
+        Key::Backspace => ("Backspace".to_string(), None, 0x08),
+        Key::Delete => ("Delete".to_string(), None, 0x2E),
+        Key::Tab => ("Tab".to_string(), Some("\t".to_string()), 0x09),
+        Key::Escape => ("Escape".to_string(), None, 0x1B),
+        Key::Left => ("ArrowLeft".to_string(), None, 0x25),
+        Key::Up => ("ArrowUp".to_string(), None, 0x26),
+        Key::Right => ("ArrowRight".to_string(), None, 0x27),
+        Key::Down => ("ArrowDown".to_string(), None, 0x28),
+        Key::Home => ("Home".to_string(), None, 0x24),
+        Key::End => ("End".to_string(), None, 0x23),
+        Key::PageUp => ("PageUp".to_string(), None, 0x21),
+        Key::PageDown => ("PageDown".to_string(), None, 0x22),
+        other => (format!("{other:?}"), None, 0),
+    };
+    HostMsg::KeyEvent {
+        slat_id,
+        kind: KeyEventKind::KeyDown,
+        key: key_name,
+        text,
+        key_code,
+        native_key_code: key_code,
+        modifiers: rune_mods_to_ipc(ev.mods),
+        is_repeat: false,
+    }
+}
+
+/// Resolves the `slat-engine` executable inside `Slat Engine.app` or Cargo target paths.
+pub fn locate_engine_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("SLAT_ENGINE_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate in [
+            dir.join("Slat Engine.app/Contents/MacOS/slat-engine"),
+            dir.join("../Resources/Slat Engine.app/Contents/MacOS/slat-engine"),
+            dir.join("slat-engine"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for rel in [
+        "target/release/Slat Engine.app/Contents/MacOS/slat-engine",
+        "target/debug/Slat Engine.app/Contents/MacOS/slat-engine",
+    ] {
+        let p = Path::new(rel);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn default_profile_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/slat/profile"))
+        .unwrap_or_else(|| std::env::temp_dir().join("slat-profile"))
+}
+
+/// Production `EngineBackend` managing `Slat Engine.app`, `AF_UNIX` NDJSON, and `MachSurfacePipe`.
+pub struct RealEngineHost {
+    rt: Arc<Runtime>,
+    mach_pipe: Arc<MachSurfacePipe>,
+    surfaces: Mutex<HashMap<SlatId, NativeSurface>>,
+    out_tx: Option<tokio_mpsc::UnboundedSender<HostMsg>>,
+    in_rx: mpsc::Receiver<EngineMsg>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    connected: Arc<Mutex<bool>>,
+    child: Option<Child>,
+    io_task: Option<tokio::task::JoinHandle<()>>,
+    socket_path: PathBuf,
+    profile_dir: PathBuf,
+    filter_dir: PathBuf,
+}
+
+impl RealEngineHost {
+    pub fn start(rt: Arc<Runtime>) -> Result<Self, String> {
+        let mach_pipe =
+            Arc::new(MachSurfacePipe::new().map_err(|e| format!("MachSurfacePipe: {e}"))?);
+        let mach_service = mach_pipe.service_name().to_string();
+        let pid = std::process::id();
+        let socket_path = default_socket_path(pid)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("slat-engine-{pid}.sock")));
+        let profile_dir = default_profile_dir();
+        let filter_dir = slat_privacy::default_filter_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("slat-filters"));
+
+        let listener =
+            IpcListener::bind(&socket_path).map_err(|e| format!("IpcListener::bind: {e}"))?;
+
+        let engine_bin = locate_engine_binary().ok_or_else(|| {
+            "Slat Engine.app not found; run ./scripts/build-engine-bundle.sh first".to_string()
+        })?;
+        let child = Command::new(&engine_bin)
+            .arg("--socket")
+            .arg(&socket_path)
+            .arg("--profile-dir")
+            .arg(&profile_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn {}: {e}", engine_bin.display()))?;
+
+        let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<HostMsg>();
+        let (in_tx, in_rx) = mpsc::channel::<EngineMsg>();
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let connected = Arc::new(Mutex::new(false));
+
+        let _ = out_tx.send(HostMsg::Hello {
+            mach_service,
+            profile_dir: profile_dir.clone(),
+            filter_dir: filter_dir.clone(),
+        });
+
+        let waker_clone = Arc::clone(&waker_slot);
+        let connected_clone = Arc::clone(&connected);
+        let io_task = rt.spawn(async move {
+            let Ok((mut reader, mut writer)) = listener.accept::<EngineMsg, HostMsg>().await else {
+                return;
+            };
+            if let Ok(mut c) = connected_clone.lock() {
+                *c = true;
+            }
+            let write_fut = async move {
+                while let Some(msg) = out_rx.recv().await {
+                    let is_shutdown = matches!(msg, HostMsg::Shutdown);
+                    if writer.send(&msg).await.is_err() || is_shutdown {
+                        break;
+                    }
+                }
+            };
+            let read_fut = async move {
+                loop {
+                    match reader.recv().await {
+                        Ok(Some(msg)) => {
+                            let _ = in_tx.send(msg);
+                            if let Ok(guard) = waker_clone.lock()
+                                && let Some(ref w) = *guard
+                            {
+                                w();
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            if let Ok(mut c) = connected_clone.lock() {
+                                *c = false;
+                            }
+                            if let Ok(guard) = waker_clone.lock()
+                                && let Some(ref w) = *guard
+                            {
+                                w();
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = write_fut => {}
+                _ = read_fut => {}
+            }
+        });
+
+        Ok(Self {
+            rt,
+            mach_pipe,
+            surfaces: Mutex::new(HashMap::new()),
+            out_tx: Some(out_tx),
+            in_rx,
+            waker: waker_slot,
+            connected,
+            child: Some(child),
+            io_task: Some(io_task),
+            socket_path,
+            profile_dir,
+            filter_dir,
+        })
+    }
+
+    pub fn paths(&self) -> (&Path, &Path, &Path) {
+        (&self.socket_path, &self.profile_dir, &self.filter_dir)
+    }
+}
+
+impl EngineBackend for RealEngineHost {
+    fn send(&mut self, msg: HostMsg) {
+        if let Some(ref tx) = self.out_tx {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<EngineMsg> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.in_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn surface_for(&mut self, slat_id: SlatId) -> NativeSurface {
+        let mut map = self.surfaces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&slat_id) {
+            return existing.clone();
+        }
+        let surface = NativeSurface::new();
+        if let Ok(guard) = self.waker.lock()
+            && let Some(ref w) = *guard
+        {
+            surface.set_waker(w.clone());
+        }
+        self.mach_pipe.register_surface(slat_id, surface.clone());
+        map.insert(slat_id, surface.clone());
+        surface
+    }
+
+    fn unregister_surface(&mut self, slat_id: SlatId) {
+        self.mach_pipe.unregister_surface(slat_id);
+        self.surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&slat_id);
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.lock().map(|c| *c).unwrap_or(false)
+    }
+
+    fn set_waker(&mut self, waker: Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker.clone());
+        }
+        let map = self.surfaces.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            s.set_waker(waker.clone());
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.out_tx.take() {
+            let _ = tx.send(HostMsg::Shutdown);
+        }
+        if let Some(task) = self.io_task.take() {
+            let _ = &self.rt;
+            task.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.mach_pipe.shutdown();
+    }
+}
+
+impl Drop for RealEngineHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Deterministic in-memory `EngineBackend` for unit tests and `slat-app --smoke`.
+pub struct MockEngineHost {
+    pub sent: Vec<HostMsg>,
+    pub incoming: VecDeque<EngineMsg>,
+    pub surfaces: HashMap<SlatId, NativeSurface>,
+    pub mock_hints: HashMap<SlatId, Vec<HintTarget>>,
+    pub connected: bool,
+    pub waker: Option<Waker>,
+}
+
+impl Default for MockEngineHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockEngineHost {
+    pub fn new() -> Self {
+        Self {
+            sent: Vec::new(),
+            incoming: VecDeque::new(),
+            surfaces: HashMap::new(),
+            mock_hints: HashMap::new(),
+            connected: true,
+            waker: None,
+        }
+    }
+
+    pub fn push_event(&mut self, msg: EngineMsg) {
+        self.incoming.push_back(msg);
+        if let Some(ref w) = self.waker {
+            w();
+        }
+    }
+
+    pub fn set_hints(&mut self, slat_id: SlatId, hints: Vec<HintTarget>) {
+        self.mock_hints.insert(slat_id, hints);
+    }
+}
+
+impl EngineBackend for MockEngineHost {
+    fn send(&mut self, msg: HostMsg) {
+        match &msg {
+            HostMsg::CreateSlat { slat_id, url, .. } => {
+                let host = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| url.clone());
+                self.incoming.push_back(EngineMsg::SlatMeta {
+                    slat_id: *slat_id,
+                    url: url.clone(),
+                    title: host,
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                });
+            }
+            HostMsg::Navigate { slat_id, url } => {
+                let title = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| url.clone());
+                self.incoming.push_back(EngineMsg::SlatMeta {
+                    slat_id: *slat_id,
+                    url: url.clone(),
+                    title,
+                    is_loading: false,
+                    can_go_back: true,
+                    can_go_forward: false,
+                });
+            }
+            HostMsg::ScanHints { slat_id } => {
+                let hints = self.mock_hints.get(slat_id).cloned().unwrap_or_else(|| {
+                    vec![
+                        HintTarget {
+                            id: 1,
+                            x: 32.0,
+                            y: 48.0,
+                            width: 120.0,
+                            height: 24.0,
+                            tag: "a".to_string(),
+                        },
+                        HintTarget {
+                            id: 2,
+                            x: 180.0,
+                            y: 96.0,
+                            width: 96.0,
+                            height: 28.0,
+                            tag: "button".to_string(),
+                        },
+                    ]
+                });
+                self.incoming.push_back(EngineMsg::HintsScanned {
+                    slat_id: *slat_id,
+                    hints,
+                });
+            }
+            HostMsg::ActivateHint {
+                slat_id,
+                target_id,
+                new_slat,
+            } => {
+                let target_url = format!("https://hint-{target_id}.example.com/");
+                if *new_slat {
+                    self.incoming.push_back(EngineMsg::SlatOpenRequested {
+                        source_slat_id: *slat_id,
+                        url: target_url,
+                    });
+                } else {
+                    self.incoming.push_back(EngineMsg::SlatMeta {
+                        slat_id: *slat_id,
+                        url: target_url,
+                        title: format!("Hint {target_id}"),
+                        is_loading: false,
+                        can_go_back: true,
+                        can_go_forward: false,
+                    });
+                }
+            }
+            HostMsg::Find { slat_id, query, .. } => {
+                let count = if query.is_empty() { 0 } else { 3 };
+                self.incoming.push_back(EngineMsg::FindResult {
+                    slat_id: *slat_id,
+                    count,
+                    active_ordinal: u32::from(count > 0),
+                });
+            }
+            HostMsg::BlurActiveInput { slat_id } => {
+                self.incoming.push_back(EngineMsg::SlatInputFocus {
+                    slat_id: *slat_id,
+                    focused: false,
+                });
+            }
+            _ => {}
+        }
+        self.sent.push(msg);
+    }
+
+    fn drain_events(&mut self) -> Vec<EngineMsg> {
+        self.incoming.drain(..).collect()
+    }
+
+    fn surface_for(&mut self, slat_id: SlatId) -> NativeSurface {
+        self.surfaces.entry(slat_id).or_default().clone()
+    }
+
+    fn unregister_surface(&mut self, slat_id: SlatId) {
+        self.surfaces.remove(&slat_id);
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    fn shutdown(&mut self) {
+        self.sent.push(HostMsg::Shutdown);
+        self.connected = false;
+    }
+}

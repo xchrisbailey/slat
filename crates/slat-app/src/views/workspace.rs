@@ -1,0 +1,295 @@
+//! Strip & adaptive Tile spatial workspace canvas with zero-copy `El::native_surface`.
+
+use crate::engine_host::{pointer_event_to_host_msg, wheel_event_to_host_msg};
+use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
+use crate::theme::ThemePalette;
+use rune::{
+    Align, Color, El, Family, MagnifyEvent, Mods, PointerEvent, SurfaceFit, TextStyle, Tx,
+    WheelEvent, col, el, row, text,
+};
+use slat_core::{Action, LayoutMode, SlatId, SlatRect};
+use slat_ipc::HostMsg;
+use slat_ipc::protocol::{MouseButton, PointerEventKind};
+
+pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
+    let (rects, pagination_pill) = state.active_layout_rects(vw, vh);
+    let space = state.workspace.active_space();
+    let title_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
+    let badge_style = TextStyle::new(10.5, 600.0).family(Family::Mono);
+
+    let mut canvas = el()
+        .key("workspace-canvas")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .on_wheel(|app: &mut SlatApp, ev: WheelEvent, _tx: &mut Tx| {
+            // 2-finger horizontal Strip scroll (never touching 3-finger Spaceman swipes).
+            if app.workspace.active_space().layout_mode == LayoutMode::Strip
+                && ev.dx.abs() > ev.dy.abs() * 1.2
+                && ev.dx.abs() > 0.5
+                && !ev.mods.alt
+            {
+                app.pan_strip_horizontal(ev.dx);
+                return true;
+            }
+            false
+        });
+
+    for rect in rects.into_iter().filter(|r| r.visible) {
+        let Some(slat) = space.slats.iter().find(|s| s.id == rect.slat_id) else {
+            continue;
+        };
+        let sid = slat.id;
+        let host = url::Url::parse(&slat.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let is_https = slat.url.starts_with("https://");
+        let title_text = if slat.title.is_empty() {
+            slat.url.clone()
+        } else {
+            slat.title.clone()
+        };
+
+        let header = row()
+            .key(format!("slat-header-{}", sid.0))
+            .w_full()
+            .h(SLAT_HEADER_HEIGHT)
+            .shrink_by(0.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .clip_soft(0.0)
+            .fill(if rect.focused {
+                palette.surface
+            } else {
+                palette.rail_bg
+            })
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.border)
+            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                app.focus_slat(sid);
+            })
+            .child(
+                el().key(format!("slat-proto-{}", sid.0))
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .shrink_by(0.0)
+                    .fill(if is_https {
+                        palette.accent_soft
+                    } else {
+                        palette.warning_soft
+                    })
+                    .child(
+                        text(if is_https { "HTTPS" } else { "HTTP" })
+                            .font(badge_style)
+                            .color(if is_https {
+                                palette.accent
+                            } else {
+                                palette.warning
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .clip_x()
+                    .child(
+                        text(title_text)
+                            .font(title_style)
+                            .color(if rect.focused {
+                                palette.fg
+                            } else {
+                                palette.fg_muted
+                            })
+                            .truncate(),
+                    )
+                    .children((!host.is_empty()).then(|| {
+                        text(host)
+                            .font(badge_style)
+                            .color(palette.fg_subtle)
+                            .truncate()
+                    })),
+            )
+            .children(
+                slat.is_loading
+                    .then(|| text("…").font(badge_style).color(palette.accent)),
+            )
+            .children((slat.blocked_count > 0).then(|| {
+                el().key(format!("slat-shield-{}", sid.0))
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .shrink_by(0.0)
+                    .fill(palette.pill_bg)
+                    .child(
+                        text(format!("{} blocked", slat.blocked_count))
+                            .font(badge_style)
+                            .color(palette.pill_fg),
+                    )
+            }))
+            .child(
+                el().key(format!("slat-key-{}", sid.0))
+                    .role("button")
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .shrink_by(0.0)
+                    .fill(palette.well)
+                    .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                        app.focus_slat(sid);
+                        app.dispatch_action(Action::OpenDeadboltPicker);
+                    })
+                    .child(text("Key").font(badge_style).color(palette.fg_muted)),
+            )
+            .child(
+                el().key(format!("slat-close-{}", sid.0))
+                    .role("button")
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .shrink_by(0.0)
+                    .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                        app.close_slat_by_id(sid);
+                    })
+                    .child(text("×").font(title_style).color(palette.fg_subtle)),
+            );
+
+        let surface_el = build_surface_view(state, palette, rect, slat.crashed);
+
+        let slat_box = col()
+            .key(format!("slat-card-{}", sid.0))
+            .pin(Some(rect.x), Some(rect.y), None, None)
+            .size(rect.width.max(1.0), rect.height.max(1.0))
+            .radius(6.0)
+            .clip_rounded(6.0)
+            .fill(palette.surface)
+            .border(
+                if rect.focused { 1.5 } else { 1.0 },
+                if rect.focused {
+                    palette.border_focus
+                } else {
+                    palette.border
+                },
+            )
+            .child(header)
+            .child(surface_el);
+
+        canvas = canvas.child(slat_box);
+    }
+
+    if let Some(pill) = pagination_pill {
+        canvas = canvas.child(
+            el().key("tile-pagination-pill")
+                .pin(None, Some(10.0), Some(14.0), None)
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .child(text(pill).font(badge_style).color(palette.fg_muted)),
+        );
+    }
+
+    canvas
+}
+
+fn build_surface_view(
+    state: &SlatApp,
+    palette: &ThemePalette,
+    rect: SlatRect,
+    crashed: bool,
+) -> El {
+    let sid = rect.slat_id;
+    let body = el()
+        .key(format!("slat-surface-wrap-{}", sid.0))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_soft(0.0);
+
+    if crashed {
+        let msg_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
+        return body.center().fill(palette.well).child(
+            text("Slat renderer crashed — reloading...")
+                .font(msg_style)
+                .color(palette.danger),
+        );
+    }
+
+    let mut content = el()
+        .key(format!("slat-surface-{}", sid.0))
+        .w_full()
+        .h_full()
+        .fill(Color::TRANSPARENT)
+        .on_pointer_move_local(move |app: &mut SlatApp, ev: PointerEvent, _tx: &mut Tx| {
+            app.engine.send(pointer_event_to_host_msg(
+                sid,
+                PointerEventKind::Move,
+                ev,
+                None,
+                0,
+                Mods::NONE,
+            ));
+        })
+        .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+            app.focus_slat(sid);
+            app.engine.send(HostMsg::PointerEvent {
+                slat_id: sid,
+                kind: PointerEventKind::Down,
+                x: 10.0,
+                y: 10.0,
+                button: Some(MouseButton::Left),
+                click_count: 1,
+                modifiers: slat_core::Modifiers::default(),
+            });
+            app.engine.send(HostMsg::PointerEvent {
+                slat_id: sid,
+                kind: PointerEventKind::Up,
+                x: 10.0,
+                y: 10.0,
+                button: Some(MouseButton::Left),
+                click_count: 1,
+                modifiers: slat_core::Modifiers::default(),
+            });
+        })
+        .on_wheel(move |app: &mut SlatApp, ev: WheelEvent, _tx: &mut Tx| {
+            if app.workspace.active_space().layout_mode == LayoutMode::Strip
+                && ev.dx.abs() > ev.dy.abs() * 1.2
+                && ev.dx.abs() > 0.5
+                && !ev.mods.alt
+            {
+                return false;
+            }
+            app.engine.send(wheel_event_to_host_msg(sid, ev));
+            true
+        })
+        .on_magnify(move |app: &mut SlatApp, ev: MagnifyEvent, _tx: &mut Tx| {
+            let zoom_delta = ev.delta as f64;
+            if let Some(slat) = app.workspace.slat_mut(sid) {
+                slat.zoom_level = (slat.zoom_level + zoom_delta).clamp(-3.0, 3.0);
+                app.engine.send(HostMsg::SetZoom {
+                    slat_id: sid,
+                    zoom_level: slat.zoom_level,
+                });
+            }
+            true
+        });
+
+    if let Some(existing) = lookup_registered_surface(state, sid) {
+        content = content
+            .native_surface(&existing, SurfaceFit::Fill)
+            .surface_anchor(Align::Start, Align::Start)
+            .surface_unscaled(true);
+    }
+
+    body.child(content)
+}
+
+fn lookup_registered_surface(state: &SlatApp, sid: SlatId) -> Option<rune::NativeSurface> {
+    state.surfaces.get(&sid).cloned()
+}

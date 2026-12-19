@@ -2845,6 +2845,19 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slat-app"
 version = "0.1.0"
+dependencies = [
+ "rune",
+ "serde",
+ "serde_json",
+ "slat-core",
+ "slat-deadbolt",
+ "slat-ipc",
+ "slat-privacy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "slat-core"
