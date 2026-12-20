@@ -17,6 +17,7 @@ pub enum InputMode {
     Help,
     Settings,
     SpaceManager,
+    ContextMenu,
 }
 
 impl InputMode {
@@ -33,6 +34,7 @@ impl InputMode {
             Self::Help => "HELP",
             Self::Settings => "SETTINGS",
             Self::SpaceManager => "SPACES",
+            Self::ContextMenu => "MENU",
         }
     }
 }
@@ -188,6 +190,7 @@ impl KeyRouter {
                 | InputMode::Help
                 | InputMode::Settings
                 | InputMode::SpaceManager
+                | InputMode::ContextMenu
         ) {
             self.pending_prefix = None;
             if key == "Escape" {

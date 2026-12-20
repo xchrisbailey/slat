@@ -5,6 +5,9 @@ use crate::engine_host::{
 };
 use crate::theme::{ThemePalette, color_scheme_of};
 use crate::views;
+use crate::views::context_menu::{
+    self, ContextMenuAction, ContextMenuState, actionable_count, nth_actionable,
+};
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
 use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
 use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
@@ -26,7 +29,8 @@ use slat_deadbolt::{
     validate_eligible_url,
 };
 use slat_ipc::{
-    EngineMsg, HostMsg, PasskeyAssertionPayload, PasskeyCreatedPayload, PasskeyReplyPayload,
+    ContextMenuContext, EngineMsg, HostMsg, PasskeyAssertionPayload, PasskeyCreatedPayload,
+    PasskeyReplyPayload,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -177,6 +181,7 @@ pub struct SlatApp {
     pub help_open: bool,
     pub settings: SettingsPanelState,
     pub space_manager: SpaceManagerState,
+    pub context_menu: ContextMenuState,
     pub pending_font_sync: bool,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
@@ -241,6 +246,7 @@ impl SlatApp {
             help_open: false,
             settings: SettingsPanelState::default(),
             space_manager: SpaceManagerState::default(),
+            context_menu: ContextMenuState::default(),
             pending_font_sync: true,
             save_banner: None,
             login_forms: HashMap::new(),
@@ -517,6 +523,7 @@ impl SlatApp {
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
         if self.passkey_prompt.open {
             self.cancel_passkey_prompt();
         }
@@ -550,6 +557,9 @@ impl SlatApp {
     pub fn close_slat_by_id(&mut self, slat_id: SlatId) {
         if self.workspace.close_slat(slat_id).is_some() {
             self.conditional_passkeys.remove(&slat_id);
+            if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
+                self.close_context_menu();
+            }
             if self.passkey_prompt.open && self.passkey_prompt.slat_id == Some(slat_id) {
                 let req_id = self.passkey_prompt.request_id;
                 self.abort_active_passkey_task(Some(req_id));
@@ -916,6 +926,7 @@ impl SlatApp {
                     || self.help_open
                     || self.settings.open
                     || self.space_manager.open
+                    || self.context_menu.open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
@@ -925,6 +936,7 @@ impl SlatApp {
                 self.settings.open = false;
                 self.space_manager.open = false;
                 self.space_manager.confirm_delete = false;
+                self.context_menu.open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -951,6 +963,7 @@ impl SlatApp {
                 self.settings.open = false;
                 self.space_manager.open = false;
                 self.space_manager.confirm_delete = false;
+                self.context_menu.open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -1234,6 +1247,9 @@ impl SlatApp {
                 } => {
                     self.handle_passkey_cancelled(slat_id, request_id);
                 }
+                EngineMsg::ContextMenuRequested(ctx) => {
+                    self.open_context_menu(ctx);
+                }
                 EngineMsg::SlatCursor { .. } | EngineMsg::FrameAck { .. } => {}
             }
         }
@@ -1264,6 +1280,7 @@ impl SlatApp {
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1301,6 +1318,7 @@ impl SlatApp {
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1855,6 +1873,7 @@ impl SlatApp {
         self.help_open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
         self.settings.open = true;
         self.settings.feedback = None;
         self.sync_settings_inputs();
@@ -1918,6 +1937,7 @@ impl SlatApp {
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
+        self.context_menu.open = false;
         self.space_manager.open = true;
         self.space_manager.mode = SpaceManagerMode::Manage;
         self.space_manager.selected_space = space_id.or(Some(self.workspace.active_space));
@@ -2124,6 +2144,9 @@ impl SlatApp {
         }
         for slat_id in slat_ids {
             self.conditional_passkeys.remove(&slat_id);
+            if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
+                self.close_context_menu();
+            }
             if self.passkey_prompt.open && self.passkey_prompt.slat_id == Some(slat_id) {
                 let req_id = self.passkey_prompt.request_id;
                 self.abort_active_passkey_task(Some(req_id));
@@ -2197,6 +2220,115 @@ impl SlatApp {
             .unwrap_or_else(|| "Space".to_string());
         self.space_manager.feedback = Some(format!("Moved focused Slat to \"{target_name}\""));
         true
+    }
+
+    pub fn open_context_menu(&mut self, ctx: ContextMenuContext) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
+
+        if self
+            .workspace
+            .active_space()
+            .slats
+            .iter()
+            .any(|s| s.id == ctx.slat_id)
+        {
+            self.focus_slat(ctx.slat_id);
+        }
+
+        let (vw, vh, _scale) = self.last_viewport;
+        let (rects, _) = self.active_layout_rects(vw, vh);
+        let slat_rect = rects.into_iter().find(|r| r.slat_id == ctx.slat_id);
+        let (anchor_x, anchor_y) = match slat_rect {
+            Some(r) => (
+                r.x + ctx.x,
+                SPACE_RAIL_HEIGHT + r.y + SLAT_HEADER_HEIGHT + ctx.y,
+            ),
+            None => (ctx.x, SPACE_RAIL_HEIGHT + SLAT_HEADER_HEIGHT + ctx.y),
+        };
+        let fallback_url = self.workspace.slat(ctx.slat_id).map(|(_, s)| s.url.clone());
+        let entries = context_menu::build_entries(&ctx, fallback_url.as_deref());
+        if entries.is_empty() {
+            return;
+        }
+        self.context_menu = ContextMenuState {
+            open: true,
+            slat_id: Some(ctx.slat_id),
+            anchor_x,
+            anchor_y,
+            entries,
+            selected: 0,
+        };
+        self.input_mode = InputMode::ContextMenu;
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu.open = false;
+        if self.input_mode == InputMode::ContextMenu {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn execute_context_menu_action(&mut self, action: ContextMenuAction, tx: Option<&mut Tx>) {
+        let target_slat = self
+            .context_menu
+            .slat_id
+            .or(self.workspace.active_space().focused_slat);
+        self.close_context_menu();
+
+        match action {
+            ContextMenuAction::OpenLinkNewSlat(url) | ContextMenuAction::OpenImageNewSlat(url) => {
+                self.open_slat(&url);
+            }
+            ContextMenuAction::CopyText(value)
+            | ContextMenuAction::CopyImageUrl(value)
+            | ContextMenuAction::CopyPageUrl(value) => {
+                if let Some(tx) = tx {
+                    tx.copy(&value);
+                }
+                self.last_clipboard_copy = Some(value);
+                self.status_notice = Some("Copied to clipboard".to_string());
+            }
+            ContextMenuAction::Edit(command) => {
+                if let Some(slat_id) = target_slat {
+                    self.engine.send(HostMsg::EditAction { slat_id, command });
+                }
+            }
+            ContextMenuAction::SearchSelection(query) => {
+                if let ResolvedInput::Navigate(url) =
+                    resolve_omnibar_input(&query, &self.config.search_engine_url)
+                {
+                    self.open_slat(&url);
+                }
+            }
+            ContextMenuAction::AutofillDeadbolt => {
+                self.open_deadbolt_picker();
+            }
+            ContextMenuAction::GoBack => {
+                if let Some(slat_id) = target_slat {
+                    self.engine.send(HostMsg::GoBack { slat_id });
+                }
+            }
+            ContextMenuAction::GoForward => {
+                if let Some(slat_id) = target_slat {
+                    self.engine.send(HostMsg::GoForward { slat_id });
+                }
+            }
+            ContextMenuAction::Reload => {
+                if let Some(slat_id) = target_slat {
+                    self.engine.send(HostMsg::Reload { slat_id });
+                }
+            }
+        }
     }
 
     pub fn persist_config(&mut self, success_msg: &str) {
@@ -3107,6 +3239,62 @@ impl SlatApp {
         }
     }
 
+    fn handle_context_menu_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let count = actionable_count(&self.context_menu.entries);
+        match &ev.key {
+            Key::Escape => {
+                self.close_context_menu();
+                true
+            }
+            Key::Down => {
+                if count > 0 {
+                    self.context_menu.selected = (self.context_menu.selected + 1) % count;
+                }
+                true
+            }
+            Key::Up => {
+                if count > 0 {
+                    self.context_menu.selected = if self.context_menu.selected == 0 {
+                        count - 1
+                    } else {
+                        self.context_menu.selected - 1
+                    };
+                }
+                true
+            }
+            Key::Enter => {
+                if let Some(item) =
+                    nth_actionable(&self.context_menu.entries, self.context_menu.selected).cloned()
+                {
+                    self.execute_context_menu_action(item.action, Some(tx));
+                } else {
+                    self.close_context_menu();
+                }
+                true
+            }
+            Key::Text(s) => match s.as_str() {
+                "j" => {
+                    if count > 0 {
+                        self.context_menu.selected = (self.context_menu.selected + 1) % count;
+                    }
+                    true
+                }
+                "k" => {
+                    if count > 0 {
+                        self.context_menu.selected = if self.context_menu.selected == 0 {
+                            count - 1
+                        } else {
+                            self.context_menu.selected - 1
+                        };
+                    }
+                    true
+                }
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
     pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let stroke = rune_key_to_stroke(ev);
         let page_focused = self
@@ -3122,6 +3310,7 @@ impl SlatApp {
                 InputMode::DeadboltPicker => return self.handle_deadbolt_picker_key(ev),
                 InputMode::PasskeyPrompt => return self.handle_passkey_prompt_key(ev),
                 InputMode::Help => return self.handle_help_key(ev),
+                InputMode::ContextMenu => return self.handle_context_menu_key(ev, tx),
                 _ => {}
             }
         }
@@ -3305,6 +3494,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     if state.space_manager.open {
         root = root.child(views::space_manager::view(state, &palette, win_w, win_h));
     }
+    if state.context_menu.open {
+        root = root.child(views::context_menu::view(state, &palette, win_w, win_h));
+    }
 
     root
 }
@@ -3342,6 +3534,7 @@ mod tests {
     use crate::engine_host::MockEngineHost;
     use rune::{App, Env, Mods};
     use slat_deadbolt::MockDeadboltBackend;
+    use slat_ipc::EditCommand;
     use tempfile::TempDir;
 
     fn make_test_app(db_path: &std::path::Path) -> SlatApp {
@@ -4553,6 +4746,170 @@ mod tests {
                 .unwrap();
             assert_eq!(reloaded.spaces.len(), 2);
             assert_eq!(reloaded.spaces[1].name, "Design");
+        }
+    }
+
+    #[test]
+    fn headless_context_menu_actions_keyboard_and_edge_clamping_zero_overflow() {
+        for size in [(1280.0_f32, 800.0_f32), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-ctx-menu.db");
+            let rt_tokio = Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let store = Store::open(&db_path).unwrap();
+            let engine = MockEngineHost::new();
+            let sent_log = engine.sent_log();
+            let incoming = engine.incoming_handle();
+            let deadbolt: Arc<dyn DeadboltBackend> =
+                Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+            let app = SlatApp::with_backends(
+                rt_tokio,
+                Config::default(),
+                store,
+                Box::new(engine),
+                deadbolt,
+            );
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            let sid = rt.state.workspace.active_space().focused_slat.unwrap();
+
+            // 1. Link + selection right-click near bottom-right corner should clamp cleanly inside window.
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::ContextMenuRequested(ContextMenuContext {
+                    slat_id: sid,
+                    x: size.0 - 15.0,
+                    y: size.1 - 40.0,
+                    link_url: Some("https://example.org/guide".into()),
+                    src_url: Some("https://example.org/hero.png".into()),
+                    has_image: true,
+                    selection_text: Some("selected text".into()),
+                    is_editable: false,
+                    page_url: Some("https://example.org".into()),
+                    frame_url: Some("https://example.org".into()),
+                    can_go_back: true,
+                    can_go_forward: false,
+                }));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.context_menu.open);
+            assert_eq!(rt.state.input_mode, InputMode::ContextMenu);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "context menu overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Navigate down to Copy Link Address and trigger via Enter.
+            rt.key(KeyEvent {
+                key: Key::Down,
+                mods: Mods::NONE,
+            });
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.context_menu.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+            assert_eq!(
+                rt.state.last_clipboard_copy.as_deref(),
+                Some("https://example.org/guide")
+            );
+
+            // 2. Open again and click "Open Link in New Slat".
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::ContextMenuRequested(ContextMenuContext {
+                    slat_id: sid,
+                    x: 120.0,
+                    y: 120.0,
+                    link_url: Some("https://example.org/next".into()),
+                    src_url: None,
+                    has_image: false,
+                    selection_text: None,
+                    is_editable: false,
+                    page_url: Some("https://example.org".into()),
+                    frame_url: Some("https://example.org".into()),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }));
+            rt.frame(1.0 / 60.0);
+            rt.click("ctx-menu-item-open-link");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.workspace.active_space().slats.len(), 2);
+            assert_eq!(
+                rt.state.workspace.active_space().focused().unwrap().url,
+                "https://example.org/next"
+            );
+
+            // 3. Editable input right-click exposes Paste -> EditAction::Paste and Deadbolt trigger.
+            let sid2 = rt.state.workspace.active_space().focused_slat.unwrap();
+            sent_log.lock().unwrap().clear();
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::ContextMenuRequested(ContextMenuContext {
+                    slat_id: sid2,
+                    x: 80.0,
+                    y: 90.0,
+                    link_url: None,
+                    src_url: None,
+                    has_image: false,
+                    selection_text: Some("abc".into()),
+                    is_editable: true,
+                    page_url: Some("https://example.org/login".into()),
+                    frame_url: Some("https://example.org/login".into()),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.overflow_warnings().is_empty());
+            rt.click("ctx-menu-item-paste");
+            rt.frame(1.0 / 60.0);
+            assert!(
+                sent_log.lock().unwrap().iter().any(|m| matches!(
+                    m,
+                    HostMsg::EditAction {
+                        slat_id,
+                        command: EditCommand::Paste
+                    } if *slat_id == sid2
+                )),
+                "expected HostMsg::EditAction(Paste)"
+            );
+
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::ContextMenuRequested(ContextMenuContext {
+                    slat_id: sid2,
+                    x: 80.0,
+                    y: 90.0,
+                    link_url: None,
+                    src_url: None,
+                    has_image: false,
+                    selection_text: None,
+                    is_editable: true,
+                    page_url: Some("https://example.org/login".into()),
+                    frame_url: Some("https://example.org/login".into()),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }));
+            rt.frame(1.0 / 60.0);
+            rt.click("ctx-menu-item-deadbolt");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.deadbolt_picker.open);
+            assert_eq!(rt.state.input_mode, InputMode::DeadboltPicker);
         }
     }
 }

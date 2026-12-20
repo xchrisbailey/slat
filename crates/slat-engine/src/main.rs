@@ -24,7 +24,7 @@ use slat_ipc::protocol::{
     KeyEventKind, MouseButton, PROTOCOL_VERSION, PointerEventKind, ScrollEdge,
 };
 use slat_ipc::socket::{connect, default_socket_path};
-use slat_ipc::{EngineMsg, HostMsg, Modifiers, SlatId};
+use slat_ipc::{ContextMenuContext, EditCommand, EngineMsg, HostMsg, Modifiers, SlatId};
 use slat_privacy::{
     AdBlocker, DISABLED_CHROMIUM_FEATURES, LOCK_CHROME_SERVICE_PREFS, PrefValue,
     THIRD_PARTY_COOKIE_PREFS, disable_features_switch_value,
@@ -193,44 +193,128 @@ wrap_request_context_handler! {
     }
 }
 
+wrap_context_menu_handler! {
+    struct SlatContextMenuHandler {
+        slat_id: SlatId,
+        emit: MsgSink,
+    }
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            if let Some(m) = model {
+                let _ = m.clear();
+            }
+        }
+
+        fn run_context_menu(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            let opt_str = |s: CefStringUserfree| {
+                let converted = CefString::from(&s).to_string();
+                (!converted.is_empty()).then_some(converted)
+            };
+            let (can_go_back, can_go_forward) = browser
+                .map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0))
+                .unwrap_or((false, false));
+            let ctx = if let Some(p) = params {
+                ContextMenuContext {
+                    slat_id: self.slat_id,
+                    x: p.xcoord() as f32,
+                    y: p.ycoord() as f32,
+                    link_url: opt_str(p.link_url()),
+                    src_url: opt_str(p.source_url()),
+                    has_image: p.has_image_contents() != 0,
+                    selection_text: opt_str(p.selection_text()),
+                    is_editable: p.is_editable() != 0,
+                    page_url: opt_str(p.page_url()),
+                    frame_url: opt_str(p.frame_url()),
+                    can_go_back,
+                    can_go_forward,
+                }
+            } else {
+                ContextMenuContext {
+                    slat_id: self.slat_id,
+                    x: 0.0,
+                    y: 0.0,
+                    link_url: None,
+                    src_url: None,
+                    has_image: false,
+                    selection_text: None,
+                    is_editable: false,
+                    page_url: None,
+                    frame_url: None,
+                    can_go_back,
+                    can_go_forward,
+                }
+            };
+            (self.emit)(EngineMsg::ContextMenuRequested(ctx));
+            1
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SlatClientHandlers {
+    render_handler: RenderHandler,
+    request_handler: RequestHandler,
+    life_span_handler: LifeSpanHandler,
+    load_handler: LoadHandler,
+    display_handler: DisplayHandler,
+    find_handler: FindHandler,
+    download_handler: DownloadHandler,
+    context_menu_handler: ContextMenuHandler,
+}
+
 wrap_client! {
     struct SlatClient {
-        render_handler: RenderHandler,
-        request_handler: RequestHandler,
-        life_span_handler: LifeSpanHandler,
-        load_handler: LoadHandler,
-        display_handler: DisplayHandler,
-        find_handler: FindHandler,
-        download_handler: DownloadHandler,
+        handlers: SlatClientHandlers,
     }
 
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render_handler.clone())
+            Some(self.handlers.render_handler.clone())
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(self.request_handler.clone())
+            Some(self.handlers.request_handler.clone())
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life_span_handler.clone())
+            Some(self.handlers.life_span_handler.clone())
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load_handler.clone())
+            Some(self.handlers.load_handler.clone())
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display_handler.clone())
+            Some(self.handlers.display_handler.clone())
         }
 
         fn find_handler(&self) -> Option<FindHandler> {
-            Some(self.find_handler.clone())
+            Some(self.handlers.find_handler.clone())
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(self.download_handler.clone())
+            Some(self.handlers.download_handler.clone())
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.handlers.context_menu_handler.clone())
         }
     }
 }
@@ -778,6 +862,18 @@ impl EngineRuntime {
                     );
                 }
             }
+            HostMsg::EditAction { slat_id, command } => {
+                if let Some(browser) = self.browser(slat_id)
+                    && let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame())
+                {
+                    match command {
+                        EditCommand::Copy => frame.copy(),
+                        EditCommand::Cut => frame.cut(),
+                        EditCommand::Paste => frame.paste(),
+                        EditCommand::SelectAll => frame.select_all(),
+                    }
+                }
+            }
             HostMsg::Shutdown => {
                 return false;
             }
@@ -871,20 +967,33 @@ impl EngineRuntime {
             })
         };
 
-        let mut client = SlatClient::new(
-            SlatRenderHandler::new(slat_id, Arc::clone(&self.registry), Arc::clone(&self.emit)),
-            SlatRequestHandler::new(slat_id, Arc::clone(&self.policy), Arc::clone(&self.emit)),
-            SlatLifeSpanHandler::new(slat_id, Arc::clone(&self.emit), on_created),
-            SlatLoadHandler::new(
+        let mut client = SlatClient::new(SlatClientHandlers {
+            render_handler: SlatRenderHandler::new(
+                slat_id,
+                Arc::clone(&self.registry),
+                Arc::clone(&self.emit),
+            ),
+            request_handler: SlatRequestHandler::new(
+                slat_id,
+                Arc::clone(&self.policy),
+                Arc::clone(&self.emit),
+            ),
+            life_span_handler: SlatLifeSpanHandler::new(
+                slat_id,
+                Arc::clone(&self.emit),
+                on_created,
+            ),
+            load_handler: SlatLoadHandler::new(
                 slat_id,
                 Arc::clone(&self.policy),
                 Arc::clone(&self.bridge_state),
                 Arc::clone(&self.emit),
             ),
-            SlatDisplayHandler::new(slat_id, Arc::clone(&self.emit)),
-            SlatFindHandler::new(slat_id, Arc::clone(&self.emit)),
-            SlatDownloadHandler::new(Arc::clone(&self.emit)),
-        );
+            display_handler: SlatDisplayHandler::new(slat_id, Arc::clone(&self.emit)),
+            find_handler: SlatFindHandler::new(slat_id, Arc::clone(&self.emit)),
+            download_handler: SlatDownloadHandler::new(Arc::clone(&self.emit)),
+            context_menu_handler: SlatContextMenuHandler::new(slat_id, Arc::clone(&self.emit)),
+        });
 
         let mut window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
         window_info.shared_texture_enabled = 1;

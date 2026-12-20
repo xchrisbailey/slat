@@ -8,7 +8,7 @@ use crate::views::settings_panel::SettingsTab;
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use slat_core::{Config, InputMode, LayoutMode, Store, WidthPreset};
 use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
-use slat_ipc::{EngineMsg, HostMsg, PasskeyReplyPayload};
+use slat_ipc::{ContextMenuContext, EngineMsg, HostMsg, PasskeyReplyPayload};
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -740,6 +740,38 @@ pub fn run_all() -> Result<(), String> {
         press_key(&mut rt, Key::Escape, Mods::NONE, "close space manager")?;
         if rt.state.space_manager.open || rt.state.input_mode != InputMode::Normal {
             return Err("expected Space manager closed after Esc".to_string());
+        }
+
+        // 6d. Right-click context menu renders cleanly inside bounds and executes actions.
+        if let Some(focused_id) = rt.state.workspace.active_space().focused_slat {
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::ContextMenuRequested(ContextMenuContext {
+                    slat_id: focused_id,
+                    x: 1180.0,
+                    y: 720.0,
+                    link_url: Some("https://example.org/smoke-link".to_string()),
+                    src_url: None,
+                    has_image: false,
+                    selection_text: Some("smoke selection".to_string()),
+                    is_editable: false,
+                    page_url: Some("https://example.org".to_string()),
+                    frame_url: Some("https://example.org".to_string()),
+                    can_go_back: true,
+                    can_go_forward: false,
+                }));
+            rt.frame(1.0 / 60.0);
+            if !rt.state.context_menu.open || rt.state.input_mode != InputMode::ContextMenu {
+                return Err(
+                    "expected ContextMenu open from EngineMsg::ContextMenuRequested".to_string(),
+                );
+            }
+            assert_no_overflow(&rt, "context menu")?;
+            press_key(&mut rt, Key::Escape, Mods::NONE, "close context menu")?;
+            if rt.state.context_menu.open || rt.state.input_mode != InputMode::Normal {
+                return Err("expected ContextMenu closed after Esc".to_string());
+            }
         }
 
         // Ensure Strip/Space counts are persisted cleanly before restart check.

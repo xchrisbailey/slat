@@ -67,6 +67,33 @@ pub enum CursorKind {
     Custom,
 }
 
+/// Page editing action dispatched to the active frame in `slat-engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditCommand {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+}
+
+/// Hit-test and navigation metadata captured by CEF `ContextMenuHandler`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextMenuContext {
+    pub slat_id: SlatId,
+    pub x: f32,
+    pub y: f32,
+    pub link_url: Option<String>,
+    pub src_url: Option<String>,
+    pub has_image: bool,
+    pub selection_text: Option<String>,
+    pub is_editable: bool,
+    pub page_url: Option<String>,
+    pub frame_url: Option<String>,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
 /// Control, navigation, input, DOM, and autofill messages sent from `slat-app` to `slat-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -193,6 +220,10 @@ pub enum HostMsg {
         slat_id: SlatId,
         request_id: u64,
         reply: PasskeyReplyPayload,
+    },
+    EditAction {
+        slat_id: SlatId,
+        command: EditCommand,
     },
     Shutdown,
 }
@@ -344,6 +375,7 @@ pub enum EngineMsg {
         slat_id: SlatId,
         request_id: u64,
     },
+    ContextMenuRequested(ContextMenuContext),
 }
 
 /// Serializes any protocol message into a single NDJSON line ending with `\n`.
@@ -553,10 +585,14 @@ mod tests {
                     message: "cancelled".into(),
                 },
             },
+            HostMsg::EditAction {
+                slat_id: s1,
+                command: EditCommand::Copy,
+            },
             HostMsg::Shutdown,
         ];
 
-        assert_eq!(cases.len(), 32);
+        assert_eq!(cases.len(), 33);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize HostMsg");
             assert!(line.ends_with('\n'));
@@ -697,9 +733,23 @@ mod tests {
                 slat_id: s1,
                 request_id: 3,
             },
+            EngineMsg::ContextMenuRequested(ContextMenuContext {
+                slat_id: s1,
+                x: 140.0,
+                y: 260.0,
+                link_url: Some("https://example.org/docs".into()),
+                src_url: None,
+                has_image: false,
+                selection_text: Some("example".into()),
+                is_editable: false,
+                page_url: Some("https://example.org".into()),
+                frame_url: Some("https://example.org".into()),
+                can_go_back: true,
+                can_go_forward: false,
+            }),
         ];
 
-        assert_eq!(cases.len(), 20);
+        assert_eq!(cases.len(), 21);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize EngineMsg");
             assert!(line.ends_with('\n'));

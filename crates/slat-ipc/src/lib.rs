@@ -6,9 +6,10 @@ pub mod socket;
 
 pub use mach_rx::{FRAME_MSG_ID, MachPipeError, MachSurfacePipe, MachSurfaceSender};
 pub use protocol::{
-    CursorKind, EngineMsg, HintTarget, HostMsg, KeyEventKind, Modifiers, MouseButton,
-    PROTOCOL_VERSION, PasskeyAssertionPayload, PasskeyCreatedPayload, PasskeyReplyPayload,
-    PointerEventKind, ScrollEdge, SlatId, decode_ndjson_line, encode_ndjson_line,
+    ContextMenuContext, CursorKind, EditCommand, EngineMsg, HintTarget, HostMsg, KeyEventKind,
+    Modifiers, MouseButton, PROTOCOL_VERSION, PasskeyAssertionPayload, PasskeyCreatedPayload,
+    PasskeyReplyPayload, PointerEventKind, ScrollEdge, SlatId, decode_ndjson_line,
+    encode_ndjson_line,
 };
 pub use socket::{
     DEFAULT_MAX_LINE_BYTES, EngineReader, EngineWriter, HostReader, HostWriter, IpcError,
