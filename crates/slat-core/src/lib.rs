@@ -9,7 +9,10 @@ pub mod layout;
 pub mod model;
 pub mod store;
 
-pub use config::{Config, KeymapOverrides, ThemeMode};
+pub use config::{
+    AccentColor, Config, CornerRadius, KeymapOverrides, SlatGap, ThemeMode, UiFont, UiFontSize,
+    WindowPadding,
+};
 pub use hints::{
     HINT_ALPHABET, HintEntry, HintSession, HintStep, HintTarget, generate_hint_labels,
 };

@@ -2,9 +2,7 @@
 
 use crate::state::{OmnibarMode, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input,
-};
+use rune::{Color, El, Family, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text, text_input};
 
 #[derive(Debug, Clone)]
 pub enum OmnibarEntry {
@@ -171,8 +169,8 @@ fn handle_key(app: &mut SlatApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
-    let sub_style = TextStyle::new(11.5, 400.0).family(Family::Mono);
+    let body_style = palette.text_style(13.5, 450.0, Family::Sans);
+    let sub_style = palette.text_style(11.5, 400.0, Family::Mono);
 
     let placeholder = match state.omnibar.mode {
         OmnibarMode::NavigateCurrent => "Enter URL, search, or :command...",

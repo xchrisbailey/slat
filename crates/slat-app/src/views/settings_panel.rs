@@ -3,26 +3,32 @@
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
-    text_input,
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
 };
-use slat_core::ThemeMode;
+use slat_core::{AccentColor, CornerRadius, SlatGap, ThemeMode, UiFont, UiFontSize, WindowPadding};
 use slat_deadbolt::VaultStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
     General,
+    Appearance,
     Privacy,
     Deadbolt,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 3] = [Self::General, Self::Privacy, Self::Deadbolt];
+    pub const ALL: [Self; 4] = [
+        Self::General,
+        Self::Appearance,
+        Self::Privacy,
+        Self::Deadbolt,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Privacy => "Privacy",
             Self::Deadbolt => "Deadbolt",
         }
@@ -52,7 +58,7 @@ const NEW_SLAT_PRESETS: [(&str, &str); 2] = [
 ];
 
 fn section_heading(title: &str, palette: &ThemePalette) -> El {
-    let heading_style = TextStyle::new(11.5, 600.0).family(Family::Sans);
+    let heading_style = palette.text_style(11.5, 600.0, Family::Sans);
     el().w_full().min_w(0.0).clip_x().child(
         text(title)
             .font(heading_style)
@@ -80,7 +86,7 @@ fn choice_chip(
     palette: &ThemePalette,
     on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
 ) -> El {
-    let badge_style = TextStyle::new(11.0, 550.0).family(Family::Mono);
+    let badge_style = palette.text_style(11.0, 550.0, Family::Mono);
     el().key(key_name)
         .role("button")
         .px(8.0)
@@ -108,6 +114,51 @@ fn choice_chip(
         }))
 }
 
+fn swatch_chip(
+    key_name: &str,
+    label: &str,
+    swatch: Color,
+    active: bool,
+    palette: &ThemePalette,
+    on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
+) -> El {
+    let badge_style = palette.text_style(11.0, 550.0, Family::Mono);
+    row()
+        .key(key_name)
+        .role("button")
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(5.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(if active {
+            palette.surface_active
+        } else {
+            palette.surface
+        })
+        .border(
+            1.0,
+            if active {
+                palette.accent
+            } else {
+                palette.border
+            },
+        )
+        .on_press(on_press)
+        .child(
+            el().size(10.0, 10.0)
+                .radius(5.0)
+                .shrink_by(0.0)
+                .fill(swatch),
+        )
+        .child(text(label).font(badge_style).color(if active {
+            palette.fg
+        } else {
+            palette.fg_muted
+        }))
+}
+
 fn action_button(
     key_name: &str,
     label: &str,
@@ -115,7 +166,7 @@ fn action_button(
     palette: &ThemePalette,
     on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
 ) -> El {
-    let btn_style = TextStyle::new(11.0, 600.0).family(Family::Mono);
+    let btn_style = palette.text_style(11.0, 600.0, Family::Mono);
     el().key(key_name)
         .role("button")
         .px(9.0)
@@ -137,7 +188,7 @@ fn action_button(
         )
         .on_press(on_press)
         .child(text(label).font(btn_style).color(if primary {
-            palette.hint_fg
+            palette.accent_fg
         } else {
             palette.fg_muted
         }))
@@ -152,7 +203,7 @@ fn single_line_field(
     accessor: fn(&mut SlatApp) -> &mut TextEdit,
     on_submit: fn(&mut SlatApp),
 ) -> El {
-    let input_style = TextStyle::new(11.5, 450.0).family(Family::Mono);
+    let input_style = palette.text_style(11.5, 450.0, Family::Mono);
     text_input(value, input_style)
         .key(key_name)
         .label(label)
@@ -181,44 +232,7 @@ fn single_line_field(
 }
 
 fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(11.5, 450.0).family(Family::Sans);
-
-    let theme_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(choice_chip(
-            "settings-theme-system",
-            "System",
-            state.config.theme == ThemeMode::System,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::System),
-        ))
-        .child(choice_chip(
-            "settings-theme-light",
-            "Light",
-            state.config.theme == ThemeMode::Light,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::Light),
-        ))
-        .child(choice_chip(
-            "settings-theme-dark",
-            "Dark",
-            state.config.theme == ThemeMode::Dark,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::Dark),
-        ));
-
-    let appearance_card = setting_card("Appearance", palette)
-        .child(
-            text("Choose Slat's interface appearance across Spaces and overlays.")
-                .font(body_style)
-                .color(palette.fg_muted)
-                .w_full()
-                .wrap(),
-        )
-        .child(theme_row);
+    let body_style = palette.text_style(11.5, 450.0, Family::Sans);
 
     let mut search_presets_top = row().w_full().min_w(0.0).gap(6.0).center_y();
     let mut search_presets_bot = row().w_full().min_w(0.0).gap(6.0).center_y();
@@ -330,14 +344,253 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .w_full()
         .min_w(0.0)
         .gap(10.0)
-        .child(appearance_card)
         .child(search_card)
         .child(new_slat_card)
 }
 
+fn font_key(font: UiFont) -> &'static str {
+    match font {
+        UiFont::OpenMono => "settings-font-openmono",
+        UiFont::Katagami => "settings-font-katagami",
+        UiFont::Geist => "settings-font-geist",
+        UiFont::GeistMono => "settings-font-geist-mono",
+        UiFont::PaperMono => "settings-font-paper-mono",
+    }
+}
+
+fn font_size_key(size: UiFontSize) -> &'static str {
+    match size {
+        UiFontSize::Small => "settings-fontsize-small",
+        UiFontSize::Regular => "settings-fontsize-regular",
+        UiFontSize::Large => "settings-fontsize-large",
+    }
+}
+
+fn accent_key(accent: AccentColor) -> &'static str {
+    match accent {
+        AccentColor::Blue => "settings-accent-blue",
+        AccentColor::Indigo => "settings-accent-indigo",
+        AccentColor::Emerald => "settings-accent-emerald",
+        AccentColor::Amber => "settings-accent-amber",
+        AccentColor::Rose => "settings-accent-rose",
+        AccentColor::Graphite => "settings-accent-graphite",
+    }
+}
+
+fn padding_key(padding: WindowPadding) -> &'static str {
+    match padding {
+        WindowPadding::None => "settings-padding-none",
+        WindowPadding::Subtle => "settings-padding-subtle",
+        WindowPadding::Cozy => "settings-padding-cozy",
+    }
+}
+
+fn gap_key(gap: SlatGap) -> &'static str {
+    match gap {
+        SlatGap::Tight => "settings-gap-tight",
+        SlatGap::Default => "settings-gap-default",
+        SlatGap::Wide => "settings-gap-wide",
+    }
+}
+
+fn radius_key(radius: CornerRadius) -> &'static str {
+    match radius {
+        CornerRadius::Sharp => "settings-radius-sharp",
+        CornerRadius::Rounded => "settings-radius-rounded",
+        CornerRadius::Soft => "settings-radius-soft",
+    }
+}
+
+fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
+    let body_style = palette.text_style(11.5, 450.0, Family::Sans);
+    let sub_style = palette.text_style(11.0, 500.0, Family::Mono);
+
+    let theme_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(choice_chip(
+            "settings-theme-system",
+            "System",
+            state.config.theme == ThemeMode::System,
+            palette,
+            |app, _tx| app.set_theme_mode(ThemeMode::System),
+        ))
+        .child(choice_chip(
+            "settings-theme-light",
+            "Light",
+            state.config.theme == ThemeMode::Light,
+            palette,
+            |app, _tx| app.set_theme_mode(ThemeMode::Light),
+        ))
+        .child(choice_chip(
+            "settings-theme-dark",
+            "Dark",
+            state.config.theme == ThemeMode::Dark,
+            palette,
+            |app, _tx| app.set_theme_mode(ThemeMode::Dark),
+        ));
+
+    let theme_card = setting_card("Theme", palette)
+        .child(
+            text("Choose Slat's interface appearance across Spaces and overlays.")
+                .font(body_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(theme_row);
+
+    let mut accent_top = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut accent_bot = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for (idx, accent) in AccentColor::ALL.into_iter().enumerate() {
+        let chip = swatch_chip(
+            accent_key(accent),
+            accent.label(),
+            ThemePalette::accent_swatch(accent, palette.is_dark),
+            state.config.accent_color == accent,
+            palette,
+            move |app, _tx| app.set_accent_color(accent),
+        );
+        if idx < 3 {
+            accent_top = accent_top.child(chip);
+        } else {
+            accent_bot = accent_bot.child(chip);
+        }
+    }
+
+    let accent_card = setting_card("Accent Color", palette)
+        .child(
+            text("Highlight color for focused Slats, active pills, and primary actions.")
+                .font(body_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(accent_top)
+        .child(accent_bot);
+
+    let mut fonts_top = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut fonts_bot = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for (idx, font) in UiFont::ALL.into_iter().enumerate() {
+        let chip = choice_chip(
+            font_key(font),
+            font.label(),
+            state.config.ui_font == font,
+            palette,
+            move |app, tx| app.set_ui_font(font, Some(tx)),
+        );
+        if idx < 3 {
+            fonts_top = fonts_top.child(chip);
+        } else {
+            fonts_bot = fonts_bot.child(chip);
+        }
+    }
+
+    let mut size_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for size in UiFontSize::ALL {
+        size_row = size_row.child(choice_chip(
+            font_size_key(size),
+            size.label(),
+            state.config.font_size == size,
+            palette,
+            move |app, _tx| app.set_font_size(size),
+        ));
+    }
+
+    let typography_card = setting_card("Typography", palette)
+        .child(
+            text("UI typeface")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(fonts_top)
+        .child(fonts_bot)
+        .child(
+            text("Text size")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(size_row);
+
+    let mut padding_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for pad in WindowPadding::ALL {
+        padding_row = padding_row.child(choice_chip(
+            padding_key(pad),
+            pad.label(),
+            state.config.window_padding == pad,
+            palette,
+            move |app, _tx| app.set_window_padding(pad),
+        ));
+    }
+
+    let mut gap_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for gap in SlatGap::ALL {
+        gap_row = gap_row.child(choice_chip(
+            gap_key(gap),
+            gap.label(),
+            state.config.slat_gap == gap,
+            palette,
+            move |app, _tx| app.set_slat_gap(gap),
+        ));
+    }
+
+    let mut radius_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for radius in CornerRadius::ALL {
+        radius_row = radius_row.child(choice_chip(
+            radius_key(radius),
+            radius.label(),
+            state.config.corner_radius == radius,
+            palette,
+            move |app, _tx| app.set_corner_radius(radius),
+        ));
+    }
+
+    let spacing_card = setting_card("Workspace Layout & Corners", palette)
+        .child(
+            text("Window padding (breathing room around Slats)")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(padding_row)
+        .child(
+            text("Gap between Slats")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(gap_row)
+        .child(
+            text("Slat corner radius")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(radius_row);
+
+    col()
+        .key("settings-pane-appearance")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(theme_card)
+        .child(accent_card)
+        .child(typography_card)
+        .child(spacing_card)
+}
+
 fn render_privacy_tab(state: &SlatApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(11.5, 450.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let body_style = palette.text_style(11.5, 450.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
 
     let auto_update_label = if state.config.auto_update_filters {
         "Auto-update filters: On"
@@ -493,8 +746,8 @@ fn render_privacy_tab(state: &SlatApp, palette: &ThemePalette) -> El {
 }
 
 fn render_deadbolt_tab(state: &SlatApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(11.5, 450.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let body_style = palette.text_style(11.5, 450.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
 
     let (status_label, status_color) = match &state.vault_status {
         VaultStatus::Ready => ("Vault status: Ready", palette.success),
@@ -586,9 +839,9 @@ fn render_deadbolt_tab(state: &SlatApp, palette: &ThemePalette) -> El {
 }
 
 pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
-    let title_style = TextStyle::new(14.0, 600.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
-    let nav_style = TextStyle::new(12.0, 550.0).family(Family::Sans);
+    let title_style = palette.text_style(14.0, 600.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 450.0, Family::Mono);
+    let nav_style = palette.text_style(12.0, 550.0, Family::Sans);
 
     let dialog_w = (win_w - 48.0).clamp(320.0, 680.0);
     let dialog_max_h = (win_h - 96.0).clamp(260.0, 560.0);
@@ -629,6 +882,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
 
     let tab_content = match state.settings.tab {
         SettingsTab::General => render_general_tab(state, palette),
+        SettingsTab::Appearance => render_appearance_tab(state, palette),
         SettingsTab::Privacy => render_privacy_tab(state, palette),
         SettingsTab::Deadbolt => render_deadbolt_tab(state, palette),
     };
@@ -733,7 +987,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
             "Reset Defaults",
             false,
             palette,
-            |app, _tx| app.reset_settings_to_defaults(),
+            |app, tx| app.reset_settings_to_defaults(Some(tx)),
         ));
 
     let dialog = col()

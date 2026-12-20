@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, Tx, col, el, row, text};
 use slat_core::InputMode;
 use slat_deadbolt::{LoginSummary, VaultStatus};
 
@@ -31,9 +31,9 @@ pub struct SaveLoginBanner {
 }
 
 pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
-    let title_style = TextStyle::new(13.5, 600.0).family(Family::Sans);
-    let body_style = TextStyle::new(12.5, 450.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let title_style = palette.text_style(13.5, 600.0, Family::Sans);
+    let body_style = palette.text_style(12.5, 450.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
 
     let picker = &state.deadbolt_picker;
     let header = row()
@@ -313,7 +313,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             .child(
                                 text(btn_label)
                                     .font(title_style)
-                                    .color(palette.hint_fg),
+                                    .color(palette.accent_fg),
                             ),
                     ),
             );
@@ -373,8 +373,8 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
 
 /// Non-blocking top banner rendered inside a Slat when `LoginSubmitted` finds a new/changed credential.
 pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> El {
-    let title_style = TextStyle::new(12.0, 600.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
+    let title_style = palette.text_style(12.0, 600.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 450.0, Family::Mono);
     let action_label = if banner.existing_login_ref.is_some() {
         "Update password in Deadbolt?"
     } else {
@@ -433,7 +433,7 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
                         "Save"
                     })
                     .font(mono_style)
-                    .color(palette.hint_fg),
+                    .color(palette.accent_fg),
                 ),
         )
         .child(

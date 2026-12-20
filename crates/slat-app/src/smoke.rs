@@ -713,6 +713,7 @@ pub fn run_all() -> Result<(), String> {
             return Err("expected Settings panel open after Cmd+,".to_string());
         }
         for tab in [
+            SettingsTab::Appearance,
             SettingsTab::Privacy,
             SettingsTab::Deadbolt,
             SettingsTab::General,

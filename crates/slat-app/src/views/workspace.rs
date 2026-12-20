@@ -5,8 +5,8 @@ use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
 use crate::views::{deadbolt_ui, hint_overlay};
 use rune::{
-    Align, Color, Drag, El, Family, MagnifyEvent, Mods, Phase, PointerEvent, SurfaceFit, TextStyle,
-    Tx, WheelEvent, col, el, row, text,
+    Align, Color, Drag, El, Family, MagnifyEvent, Mods, Phase, PointerEvent, SurfaceFit, Tx,
+    WheelEvent, col, el, row, text,
 };
 use slat_core::{Action, InputMode, LayoutMode, SlatId, SlatRect};
 use slat_ipc::HostMsg;
@@ -15,8 +15,8 @@ use slat_ipc::protocol::{MouseButton, PointerEventKind};
 pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
     let (rects, pagination_pill) = state.active_layout_rects(vw, vh);
     let space = state.workspace.active_space();
-    let title_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
-    let badge_style = TextStyle::new(10.5, 600.0).family(Family::Mono);
+    let title_style = palette.text_style(12.0, 500.0, Family::Sans);
+    let badge_style = palette.text_style(10.5, 600.0, Family::Mono);
 
     let mut canvas = el()
         .key("workspace-canvas")
@@ -173,8 +173,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             .key(format!("slat-card-{}", sid.0))
             .pin(Some(rect.x), Some(rect.y), None, None)
             .size(rect.width.max(1.0), rect.height.max(1.0))
-            .radius(6.0)
-            .clip_rounded(6.0)
+            .radius(palette.slat_radius)
+            .clip_rounded(palette.slat_radius)
             .fill(palette.surface)
             .border(
                 if rect.focused { 1.5 } else { 1.0 },
@@ -233,7 +233,7 @@ fn build_surface_view(
         .clip_soft(0.0);
 
     if crashed {
-        let msg_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
+        let msg_style = palette.text_style(13.0, 500.0, Family::Sans);
         return body.center().fill(palette.well).child(
             text("Slat renderer crashed — reloading...")
                 .font(msg_style)

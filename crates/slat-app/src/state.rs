@@ -11,8 +11,9 @@ use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
-    Action, Config, HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, LayoutMode,
-    Modifiers, ResolvedInput, RouteOutcome, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode,
+    AccentColor, Action, Config, CornerRadius, HintSession, HintStep, HistoryHit, InputMode,
+    KeyRouter, KeyStroke, LayoutMode, Modifiers, ResolvedInput, RouteOutcome, SlatGap, SlatId,
+    SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize, WindowPadding,
     WorkspaceState, compute_strip_layout, compute_tile_layout, ensure_focused_visible,
     resolve_omnibar_input,
 };
@@ -174,6 +175,7 @@ pub struct SlatApp {
     pub active_passkey_task: Option<(u64, tokio::task::JoinHandle<()>)>,
     pub help_open: bool,
     pub settings: SettingsPanelState,
+    pub pending_font_sync: bool,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
     pub target_strip_scroll_x: f32,
@@ -236,6 +238,7 @@ impl SlatApp {
             active_passkey_task: None,
             help_open: false,
             settings: SettingsPanelState::default(),
+            pending_font_sync: true,
             save_banner: None,
             login_forms: HashMap::new(),
             target_strip_scroll_x,
@@ -378,16 +381,27 @@ impl SlatApp {
 
     pub fn active_layout_rects(&self, vw: f32, vh: f32) -> (Vec<SlatRect>, Option<String>) {
         let space = self.workspace.active_space();
-        match space.layout_mode {
+        let pad = self.config.window_padding.pts();
+        let gap = self.config.slat_gap.pts();
+        let inner_w = (vw - pad * 2.0).max(1.0);
+        let inner_h = (vh - pad * 2.0).max(1.0);
+        let (mut rects, pill) = match space.layout_mode {
             LayoutMode::Strip => {
-                let layout = compute_strip_layout(space, vw, vh, WORKSPACE_GAP);
+                let layout = compute_strip_layout(space, inner_w, inner_h, gap);
                 (layout.rects, None)
             }
             LayoutMode::Tile => {
-                let layout = compute_tile_layout(space, vw, vh, WORKSPACE_GAP);
+                let layout = compute_tile_layout(space, inner_w, inner_h, gap);
                 (layout.rects, layout.pagination.pill_text())
             }
+        };
+        if pad > 0.0 {
+            for r in &mut rects {
+                r.x += pad;
+                r.y += pad;
+            }
         }
+        (rects, pill)
     }
 
     /// Syncs `HostMsg::SetVisibility` for active space Slats and hides Slats in inactive spaces.
@@ -437,9 +451,12 @@ impl SlatApp {
 
     pub fn reframe_strip_to_focused(&mut self) {
         let (vw, _, _) = self.last_viewport;
+        let pad = self.config.window_padding.pts();
+        let gap = self.config.slat_gap.pts();
+        let inner_w = (vw - pad * 2.0).max(1.0);
         let space = self.workspace.active_space();
         if space.layout_mode == LayoutMode::Strip {
-            self.target_strip_scroll_x = ensure_focused_visible(space, vw, WORKSPACE_GAP);
+            self.target_strip_scroll_x = ensure_focused_visible(space, inner_w, gap);
         }
     }
 
@@ -477,11 +494,15 @@ impl SlatApp {
 
     pub fn pan_strip_horizontal(&mut self, dx: f32) {
         let (vw, vh, _) = self.last_viewport;
+        let pad = self.config.window_padding.pts();
+        let gap = self.config.slat_gap.pts();
+        let inner_w = (vw - pad * 2.0).max(1.0);
+        let inner_h = (vh - pad * 2.0).max(1.0);
         let space = self.workspace.active_space_mut();
         if space.layout_mode != LayoutMode::Strip {
             return;
         }
-        let layout = compute_strip_layout(space, vw, vh, WORKSPACE_GAP);
+        let layout = compute_strip_layout(space, inner_w, inner_h, gap);
         let next = (space.strip_scroll_x - dx).clamp(0.0, layout.max_scroll_x);
         space.strip_scroll_x = next;
         self.target_strip_scroll_x = next;
@@ -1882,6 +1903,61 @@ impl SlatApp {
         self.persist_config(&msg);
     }
 
+    pub fn set_ui_font(&mut self, font: UiFont, tx: Option<&mut Tx>) {
+        self.config.ui_font = font;
+        let (sans, mono) = font.families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+            self.pending_font_sync = false;
+        } else {
+            self.pending_font_sync = true;
+        }
+        let msg = format!("Font: {}", font.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_font_size(&mut self, size: UiFontSize) {
+        self.config.font_size = size;
+        let msg = format!("Font size: {}", size.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_accent_color(&mut self, accent: AccentColor) {
+        self.config.accent_color = accent;
+        let msg = format!("Accent: {}", accent.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_window_padding(&mut self, padding: WindowPadding) {
+        self.config.window_padding = padding;
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        let msg = format!("Window padding: {}", padding.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_slat_gap(&mut self, gap: SlatGap) {
+        self.config.slat_gap = gap;
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        let msg = format!("Slat gap: {}", gap.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_corner_radius(&mut self, radius: CornerRadius) {
+        self.config.corner_radius = radius;
+        let msg = format!("Corner radius: {}", radius.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
     pub fn set_search_engine_url(&mut self, url: &str) {
         let trimmed = url.trim();
         if trimmed.is_empty() {
@@ -1948,9 +2024,15 @@ impl SlatApp {
         self.persist_config("Cleared Widevine CDM path");
     }
 
-    pub fn reset_settings_to_defaults(&mut self) {
+    pub fn reset_settings_to_defaults(&mut self, tx: Option<&mut Tx>) {
         let defaults = Config::default();
         self.config.theme = defaults.theme;
+        self.config.ui_font = defaults.ui_font;
+        self.config.font_size = defaults.font_size;
+        self.config.accent_color = defaults.accent_color;
+        self.config.window_padding = defaults.window_padding;
+        self.config.slat_gap = defaults.slat_gap;
+        self.config.corner_radius = defaults.corner_radius;
         self.config.search_engine_url = defaults.search_engine_url;
         self.config.default_new_slat_url = defaults.default_new_slat_url;
         self.config.auto_update_filters = defaults.auto_update_filters;
@@ -1958,6 +2040,16 @@ impl SlatApp {
         if let Some(ref handle) = self.app_handle {
             handle.set_color_scheme(color_scheme_of(self.config.theme));
         }
+        let (sans, mono) = self.config.ui_font.families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+            self.pending_font_sync = false;
+        } else {
+            self.pending_font_sync = true;
+        }
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
         self.sync_settings_inputs();
         self.persist_config("Reset settings to defaults");
     }
@@ -2796,6 +2888,12 @@ fn setup(app: &mut SlatApp, waker: Waker) {
 
 fn poll(app: &mut SlatApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_engine_events();
+    if app.pending_font_sync {
+        app.pending_font_sync = false;
+        let (sans, mono) = app.config.ui_font.families();
+        tx.set_font_families(sans, mono);
+        changed = true;
+    }
     if app.drain_deadbolt_events(Some(tx)) {
         changed = true;
     }
@@ -2819,7 +2917,13 @@ fn on_key(app: &mut SlatApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     cx.keyboard_focus_only();
     cx.no_focus_rescue();
-    let palette = ThemePalette::for_mode(state.config.theme, cx.system_dark());
+    let palette = ThemePalette::for_appearance(
+        state.config.theme,
+        state.config.accent_color,
+        state.config.font_size,
+        state.config.corner_radius,
+        cx.system_dark(),
+    );
     cx.foreground(palette.fg);
 
     let (win_w, win_h) = cx.window_size();
@@ -2884,6 +2988,11 @@ static UI_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/OpenMono-Medium.ttf"),
     include_bytes!("../assets/fonts/OpenMono-SemiBold.ttf"),
     include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/KatagamiSans[wght].ttf"),
+    include_bytes!("../assets/fonts/KatagamiMono[wght].ttf"),
+    include_bytes!("../assets/fonts/Geist[wght].ttf"),
+    include_bytes!("../assets/fonts/GeistMono[wght].ttf"),
+    include_bytes!("../assets/fonts/PaperMono[wght].ttf"),
 ];
 
 /// Builds the Rune [`AppSpec`] for `SlatApp`.
@@ -3585,7 +3694,7 @@ mod tests {
     fn app_spec_bundles_openmono_ui_font() {
         let spec = app_spec(|| unreachable!());
         assert_eq!(spec.families, ("OpenMono", "OpenMono"));
-        assert_eq!(spec.fonts.len(), 4);
+        assert_eq!(spec.fonts.len(), 9);
         for font in spec.fonts {
             assert!(!font.is_empty());
             assert_eq!(&font[..4], &[0x00, 0x01, 0x00, 0x00]);
@@ -3731,7 +3840,6 @@ mod tests {
 
             // Update settings on General tab and verify persistence.
             rt.update(|app, _tx| {
-                app.set_theme_mode(ThemeMode::Dark);
                 app.set_search_engine_url("https://kagi.com/search?q={query}");
                 app.set_default_new_slat_url("about:blank");
             });
@@ -3741,6 +3849,48 @@ mod tests {
                 "settings General save overflow at {size:?}: {:?}",
                 rt.overflow_warnings()
             );
+
+            // Switch to Appearance tab, verify font, font size (Large), accent, padding, gap, and radius.
+            rt.update(|app, tx| {
+                app.set_settings_tab(SettingsTab::Appearance);
+                app.set_theme_mode(ThemeMode::Dark);
+                app.set_accent_color(AccentColor::Emerald);
+                app.set_ui_font(UiFont::Katagami, Some(tx));
+                app.set_font_size(UiFontSize::Large);
+                app.set_window_padding(WindowPadding::Cozy);
+                app.set_slat_gap(SlatGap::Wide);
+                app.set_corner_radius(CornerRadius::Soft);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.settings.tab, SettingsTab::Appearance);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings Appearance tab overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            let (vw, vh, _) = rt.state.last_viewport;
+            let (rects, _) = rt.state.active_layout_rects(vw, vh);
+            assert_eq!(rects.len(), 1);
+            assert_eq!(rects[0].x, 12.0);
+            assert_eq!(rects[0].y, 12.0);
+
+            for font in [
+                UiFont::Geist,
+                UiFont::GeistMono,
+                UiFont::PaperMono,
+                UiFont::OpenMono,
+            ] {
+                rt.update(|app, tx| {
+                    app.set_ui_font(font, Some(tx));
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    rt.overflow_warnings().is_empty(),
+                    "settings Appearance overflow with {font:?} + Large at {size:?}: {:?}",
+                    rt.overflow_warnings()
+                );
+            }
 
             // Switch to Privacy tab, toggle auto_update_filters & Widevine path.
             rt.update(|app, _tx| {
@@ -3771,6 +3921,12 @@ mod tests {
 
             let saved = Config::load_or_default(&cfg_path);
             assert_eq!(saved.theme, ThemeMode::Dark);
+            assert_eq!(saved.ui_font, UiFont::OpenMono);
+            assert_eq!(saved.font_size, UiFontSize::Large);
+            assert_eq!(saved.accent_color, AccentColor::Emerald);
+            assert_eq!(saved.window_padding, WindowPadding::Cozy);
+            assert_eq!(saved.slat_gap, SlatGap::Wide);
+            assert_eq!(saved.corner_radius, CornerRadius::Soft);
             assert_eq!(saved.search_engine_url, "https://kagi.com/search?q={query}");
             assert_eq!(saved.default_new_slat_url, "about:blank");
             assert!(saved.auto_update_filters);
@@ -3780,12 +3936,15 @@ mod tests {
             );
 
             // Reset defaults persists cleanly and Escape closes.
-            rt.update(|app, _tx| {
-                app.reset_settings_to_defaults();
+            rt.update(|app, tx| {
+                app.reset_settings_to_defaults(Some(tx));
             });
             rt.frame(1.0 / 60.0);
             let reset = Config::load_or_default(&cfg_path);
             assert_eq!(reset, Config::default());
+            let (rects_reset, _) = rt.state.active_layout_rects(vw, vh);
+            assert_eq!(rects_reset[0].x, 0.0);
+            assert_eq!(rects_reset[0].y, 0.0);
 
             rt.key(KeyEvent {
                 key: Key::Escape,
@@ -3830,14 +3989,40 @@ mod tests {
         assert!(rt.state.settings.open);
         assert_eq!(rt.state.input_mode, InputMode::Settings);
 
-        rt.click("settings-theme-dark");
-        assert_eq!(rt.state.config.theme, ThemeMode::Dark);
-
         rt.click("settings-search-kagi");
         assert_eq!(
             rt.state.config.search_engine_url,
             "https://kagi.com/search?q={query}"
         );
+
+        rt.click("settings-tab-appearance");
+        assert_eq!(rt.state.settings.tab, SettingsTab::Appearance);
+
+        rt.click("settings-theme-dark");
+        assert_eq!(rt.state.config.theme, ThemeMode::Dark);
+
+        rt.click("settings-accent-emerald");
+        assert_eq!(rt.state.config.accent_color, AccentColor::Emerald);
+
+        rt.click("settings-font-paper-mono");
+        assert_eq!(rt.state.config.ui_font, UiFont::PaperMono);
+
+        rt.click("settings-fontsize-large");
+        assert_eq!(rt.state.config.font_size, UiFontSize::Large);
+
+        let (sx, sy) = rt.find("settings-content-scroll").unwrap();
+        rt.set_wheel_glide(false);
+        rt.wheel(sx, sy, -240.0);
+        rt.frame(1.0 / 60.0);
+
+        rt.click("settings-padding-cozy");
+        assert_eq!(rt.state.config.window_padding, WindowPadding::Cozy);
+
+        rt.click("settings-gap-wide");
+        assert_eq!(rt.state.config.slat_gap, SlatGap::Wide);
+
+        rt.click("settings-radius-soft");
+        assert_eq!(rt.state.config.corner_radius, CornerRadius::Soft);
 
         rt.click("settings-tab-privacy");
         assert_eq!(rt.state.settings.tab, SettingsTab::Privacy);

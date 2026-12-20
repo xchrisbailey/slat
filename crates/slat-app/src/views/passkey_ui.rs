@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, Tx, col, el, row, text};
 use slat_deadbolt::{PasskeySummary, PasskeyVerify, VaultStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,9 +76,9 @@ pub struct PendingConditionalPasskey {
 }
 
 pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
-    let title_style = TextStyle::new(13.5, 600.0).family(Family::Sans);
-    let body_style = TextStyle::new(12.5, 450.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let title_style = palette.text_style(13.5, 600.0, Family::Sans);
+    let body_style = palette.text_style(12.5, 450.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
 
     let prompt = &state.passkey_prompt;
     let dialog_w = (win_w - 48.0).clamp(320.0, 460.0);
@@ -235,7 +235,11 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.confirm_passkey_prompt();
                                 })
-                                .child(text(primary_label).font(body_style).color(palette.hint_fg)),
+                                .child(
+                                    text(primary_label)
+                                        .font(body_style)
+                                        .color(palette.accent_fg),
+                                ),
                         )
                         .child(
                             el().key("passkey-fallback-btn")
@@ -443,7 +447,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.trigger_deadbolt_unlock();
                                 })
-                                .child(text(btn_label).font(body_style).color(palette.hint_fg)),
+                                .child(text(btn_label).font(body_style).color(palette.accent_fg)),
                         )
                         .child(
                             el().key("passkey-locked-cancel-btn")

@@ -2,13 +2,13 @@
 
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, TextStyle, Tx, el, row, text};
+use rune::{Color, El, Family, Tx, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode};
 use slat_deadbolt::VaultStatus;
 
 pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El {
-    let label_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
-    let badge_style = TextStyle::new(10.5, 600.0).family(Family::Mono);
+    let label_style = palette.text_style(12.0, 500.0, Family::Sans);
+    let badge_style = palette.text_style(10.5, 600.0, Family::Mono);
 
     let mut spaces_row = row()
         .key("space-pills")

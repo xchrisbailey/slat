@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{El, Family, Key, KeyEvent, TextStyle, Tx, el, row, text, text_input};
+use rune::{El, Family, Key, KeyEvent, Tx, el, row, text, text_input};
 use slat_ipc::HostMsg;
 
 fn send_find(app: &mut SlatApp, forward: bool) {
@@ -32,8 +32,8 @@ fn close_find(app: &mut SlatApp) {
 }
 
 pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(12.5, 450.0).family(Family::Sans);
-    let badge_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let body_style = palette.text_style(12.5, 450.0, Family::Sans);
+    let badge_style = palette.text_style(11.0, 500.0, Family::Mono);
 
     let input = text_input(&state.find_bar.query, body_style)
         .key("find-input")

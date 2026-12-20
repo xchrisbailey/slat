@@ -2,11 +2,11 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{El, Family, TextStyle, Tx, col, el, row, text};
+use rune::{El, Family, Tx, col, el, row, text};
 
 pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
-    let title_style = TextStyle::new(12.0, 550.0).family(Family::Sans);
-    let sub_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
+    let title_style = palette.text_style(12.0, 550.0, Family::Sans);
+    let sub_style = palette.text_style(11.0, 450.0, Family::Mono);
 
     let mut stack = col()
         .key("downloads-toast-stack")

@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, Tx, col, el, row, text};
 
 struct BindingSection {
     title: &'static str,
@@ -69,9 +69,9 @@ const OMNIBAR_COMMANDS: BindingSection = BindingSection {
 };
 
 fn render_section(section: &BindingSection, palette: &ThemePalette) -> El {
-    let section_style = TextStyle::new(11.5, 600.0).family(Family::Sans);
-    let key_style = TextStyle::new(11.0, 550.0).family(Family::Mono);
-    let desc_style = TextStyle::new(11.5, 450.0).family(Family::Sans);
+    let section_style = palette.text_style(11.5, 600.0, Family::Sans);
+    let key_style = palette.text_style(11.0, 550.0, Family::Mono);
+    let desc_style = palette.text_style(11.5, 450.0, Family::Sans);
 
     let mut box_col = col().w_full().min_w(0.0).gap(5.0);
     box_col = box_col.child(
@@ -116,9 +116,9 @@ fn render_section(section: &BindingSection, palette: &ThemePalette) -> El {
 }
 
 pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
-    let title_style = TextStyle::new(14.0, 600.0).family(Family::Sans);
-    let mono_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
-    let footer_style = TextStyle::new(11.0, 450.0).family(Family::Sans);
+    let title_style = palette.text_style(14.0, 600.0, Family::Sans);
+    let mono_style = palette.text_style(11.0, 450.0, Family::Mono);
+    let footer_style = palette.text_style(11.0, 450.0, Family::Sans);
 
     let dialog_w = (win_w - 48.0).clamp(320.0, 680.0);
     let dialog_max_h = (win_h - 96.0).clamp(240.0, 560.0);

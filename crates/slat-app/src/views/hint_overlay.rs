@@ -2,7 +2,7 @@
 
 use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{El, Family, TextStyle, el, row, text};
+use rune::{El, Family, el, row, text};
 use slat_core::SlatRect;
 
 /// Renders matched and candidate home-row hint badges clamped within the focused Slat's bounds.
@@ -11,7 +11,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
         return el().key("hint-overlay-empty");
     };
 
-    let hint_style = TextStyle::new(11.0, 700.0).family(Family::Mono);
+    let hint_style = palette.text_style(11.0, 700.0, Family::Mono);
     let surface_top = focused_rect.y + SLAT_HEADER_HEIGHT;
     let surface_h = (focused_rect.height - SLAT_HEADER_HEIGHT).max(24.0);
     let surface_w = focused_rect.width.max(32.0);
