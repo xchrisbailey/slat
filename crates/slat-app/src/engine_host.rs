@@ -122,28 +122,89 @@ pub fn escape_key_host_msg(slat_id: SlatId) -> HostMsg {
     }
 }
 
+/// Maps an ASCII character to its macOS Carbon hardware virtual-key (`kVK_*`) code.
+pub fn char_to_macos_vk(ch: char) -> u32 {
+    match ch.to_ascii_lowercase() {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' | '!' => 18,
+        '2' | '@' => 19,
+        '3' | '#' => 20,
+        '4' | '$' => 21,
+        '6' | '^' => 22,
+        '5' | '%' => 23,
+        '=' | '+' => 24,
+        '9' | '(' => 25,
+        '7' | '&' => 26,
+        '-' | '_' => 27,
+        '8' | '*' => 28,
+        '0' | ')' => 29,
+        ']' | '}' => 30,
+        'o' => 31,
+        'u' => 32,
+        '[' | '{' => 33,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        '\'' | '"' => 39,
+        'k' => 40,
+        ';' | ':' => 41,
+        '\\' | '|' => 42,
+        ',' | '<' => 43,
+        '/' | '?' => 44,
+        'n' => 45,
+        'm' => 46,
+        '.' | '>' => 47,
+        ' ' => 49,
+        '`' | '~' => 50,
+        _ => 0,
+    }
+}
+
 /// Translates a Rune `KeyEvent` into a `HostMsg::KeyEvent` for Pass-through / WebInput forwarding.
 pub fn key_event_to_host_msg(slat_id: SlatId, ev: &KeyEvent) -> HostMsg {
-    let (key_name, text, key_code) = match &ev.key {
+    let (key_name, text, key_code, native_key_code) = match &ev.key {
         Key::Text(s) => {
-            let code = s.chars().next().map(char_to_windows_vk).unwrap_or(0);
-            (s.clone(), Some(s.clone()), code)
+            let vk = s.chars().next().map(char_to_windows_vk).unwrap_or(0);
+            let native = s.chars().next().map(char_to_macos_vk).unwrap_or(0);
+            (s.clone(), Some(s.clone()), vk, native)
         }
-        Key::Command(c) => (c.to_string(), None, char_to_windows_vk(*c)),
-        Key::Enter => ("Enter".to_string(), Some("\r".to_string()), 0x0D),
-        Key::Backspace => ("Backspace".to_string(), None, 0x08),
-        Key::Delete => ("Delete".to_string(), None, 0x2E),
-        Key::Tab => ("Tab".to_string(), Some("\t".to_string()), 0x09),
-        Key::Escape => ("Escape".to_string(), None, 0x1B),
-        Key::Left => ("ArrowLeft".to_string(), None, 0x25),
-        Key::Up => ("ArrowUp".to_string(), None, 0x26),
-        Key::Right => ("ArrowRight".to_string(), None, 0x27),
-        Key::Down => ("ArrowDown".to_string(), None, 0x28),
-        Key::Home => ("Home".to_string(), None, 0x24),
-        Key::End => ("End".to_string(), None, 0x23),
-        Key::PageUp => ("PageUp".to_string(), None, 0x21),
-        Key::PageDown => ("PageDown".to_string(), None, 0x22),
-        other => (format!("{other:?}"), None, 0),
+        Key::Command(c) => (
+            c.to_string(),
+            None,
+            char_to_windows_vk(*c),
+            char_to_macos_vk(*c),
+        ),
+        Key::Enter => ("Enter".to_string(), Some("\r".to_string()), 0x0D, 36),
+        Key::Backspace => ("Backspace".to_string(), None, 0x08, 51),
+        Key::Delete => ("Delete".to_string(), None, 0x2E, 117),
+        Key::Tab => ("Tab".to_string(), None, 0x09, 48),
+        Key::Escape => ("Escape".to_string(), None, 0x1B, 53),
+        Key::Left => ("ArrowLeft".to_string(), None, 0x25, 123),
+        Key::Right => ("ArrowRight".to_string(), None, 0x27, 124),
+        Key::Down => ("ArrowDown".to_string(), None, 0x28, 125),
+        Key::Up => ("ArrowUp".to_string(), None, 0x26, 126),
+        Key::Home => ("Home".to_string(), None, 0x24, 115),
+        Key::End => ("End".to_string(), None, 0x23, 119),
+        Key::PageUp => ("PageUp".to_string(), None, 0x21, 116),
+        Key::PageDown => ("PageDown".to_string(), None, 0x22, 121),
+        other => (format!("{other:?}"), None, 0, 0),
     };
     HostMsg::KeyEvent {
         slat_id,
@@ -151,7 +212,7 @@ pub fn key_event_to_host_msg(slat_id: SlatId, ev: &KeyEvent) -> HostMsg {
         key: key_name,
         text,
         key_code,
-        native_key_code: key_code,
+        native_key_code,
         modifiers: rune_mods_to_ipc(ev.mods),
         is_repeat: false,
     }
@@ -941,5 +1002,47 @@ mod tests {
         );
 
         host.shutdown();
+    }
+
+    #[test]
+    fn key_event_maps_macos_native_vk_for_backspace_delete_and_navigation() {
+        let cases = [
+            (Key::Backspace, 0x08_u32, 51_u32),
+            (Key::Delete, 0x2E, 117),
+            (Key::Enter, 0x0D, 36),
+            (Key::Tab, 0x09, 48),
+            (Key::Escape, 0x1B, 53),
+            (Key::Left, 0x25, 123),
+            (Key::Right, 0x27, 124),
+            (Key::Down, 0x28, 125),
+            (Key::Up, 0x26, 126),
+            (Key::Home, 0x24, 115),
+            (Key::End, 0x23, 119),
+            (Key::PageUp, 0x21, 116),
+            (Key::PageDown, 0x22, 121),
+        ];
+        for (key, exp_vk, exp_native) in cases {
+            let msg = key_event_to_host_msg(
+                SlatId(1),
+                &KeyEvent {
+                    key: key.clone(),
+                    mods: Mods::NONE,
+                },
+            );
+            match msg {
+                HostMsg::KeyEvent {
+                    key_code,
+                    native_key_code,
+                    ..
+                } => {
+                    assert_eq!(key_code, exp_vk, "key_code mismatch for {key:?}");
+                    assert_eq!(
+                        native_key_code, exp_native,
+                        "native_key_code mismatch for {key:?}"
+                    );
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
     }
 }

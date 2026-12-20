@@ -114,6 +114,26 @@ pub fn parse_binding_payload(
     }
 }
 
+/// Builds a CDP `Page.enable` JSON command.
+pub fn cdp_page_enable_command(id: i32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "id": id,
+        "method": "Page.enable",
+        "params": {}
+    }))
+    .unwrap_or_default()
+}
+
+/// Builds a CDP `Page.getFrameTree` JSON command so we can discover Chromium's CDP frame IDs.
+pub fn cdp_get_frame_tree_command(id: i32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "id": id,
+        "method": "Page.getFrameTree",
+        "params": {}
+    }))
+    .unwrap_or_default()
+}
+
 /// Builds a CDP `Runtime.enable` JSON command so `Runtime.bindingCalled` events are delivered.
 pub fn cdp_runtime_enable_command(id: i32) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
@@ -185,15 +205,24 @@ pub fn js_fill_credentials(username: &str, password: &str, otp: Option<&str>) ->
     format!("globalThis.__slatBridge && globalThis.__slatBridge.fillCredentials({encoded});")
 }
 
-/// Tracks pending CDP `Page.createIsolatedWorld` message IDs -> `(SlatId, frame_id, cosmetic_css)`.
+/// Tracks pending CDP requests -> `(SlatId, cdp_frame_id, executionContextId, frame_urls)`.
 #[derive(Debug, Default)]
 pub struct BridgeState {
     next_cdp_id: i32,
+    pending_frame_trees: HashMap<i32, PendingFrameTree>,
     pending_worlds: HashMap<i32, PendingWorldSetup>,
-    /// `(slat_id, frame_id) -> executionContextId`
+    /// `(slat_id, cdp_frame_id) -> executionContextId`
     frame_contexts: HashMap<(SlatId, String), i64>,
-    /// `slat_id -> main frame id`
+    /// `(slat_id, cdp_frame_id) -> frame URL` from Chromium's `Page.getFrameTree`
+    frame_urls: HashMap<(SlatId, String), String>,
+    /// `slat_id -> main CDP frame id`
     main_frames: HashMap<SlatId, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFrameTree {
+    pub slat_id: SlatId,
+    pub cosmetic_css: String,
 }
 
 #[derive(Debug, Clone)]
@@ -210,12 +239,30 @@ impl BridgeState {
         self.next_cdp_id
     }
 
+    pub fn register_pending_frame_tree(&mut self, cdp_id: i32, pending: PendingFrameTree) {
+        self.pending_frame_trees.insert(cdp_id, pending);
+    }
+
+    pub fn take_pending_frame_tree(&mut self, cdp_id: i32) -> Option<PendingFrameTree> {
+        self.pending_frame_trees.remove(&cdp_id)
+    }
+
     pub fn register_pending_world(&mut self, cdp_id: i32, setup: PendingWorldSetup) {
         self.pending_worlds.insert(cdp_id, setup);
     }
 
     pub fn take_pending_world(&mut self, cdp_id: i32) -> Option<PendingWorldSetup> {
         self.pending_worlds.remove(&cdp_id)
+    }
+
+    pub fn set_frame_url(&mut self, slat_id: SlatId, frame_id: String, url: String) {
+        self.frame_urls.insert((slat_id, frame_id), url);
+    }
+
+    pub fn frame_url(&self, slat_id: SlatId, frame_id: &str) -> Option<&str> {
+        self.frame_urls
+            .get(&(slat_id, frame_id.to_string()))
+            .map(String::as_str)
     }
 
     pub fn set_context(&mut self, slat_id: SlatId, frame_id: String, is_main: bool, ctx_id: i64) {
@@ -239,47 +286,55 @@ impl BridgeState {
     pub fn remove_slat(&mut self, slat_id: SlatId) {
         self.main_frames.remove(&slat_id);
         self.frame_contexts.retain(|(sid, _), _| *sid != slat_id);
+        self.frame_urls.retain(|(sid, _), _| *sid != slat_id);
         self.pending_worlds.retain(|_, v| v.slat_id != slat_id);
+        self.pending_frame_trees.retain(|_, v| v.slat_id != slat_id);
     }
 }
 
-/// Dispatches CDP setup for a committed frame (adds binding + creates isolated world).
+/// Dispatches CDP setup for a committed frame (enables Page/Runtime, adds binding, queries `Page.getFrameTree`).
 pub fn install_isolated_world_for_frame(
     browser: &Browser,
     slat_id: SlatId,
-    frame_id: &str,
+    _frame_id: &str,
     is_main: bool,
     cosmetic_css: String,
     state: &Arc<Mutex<BridgeState>>,
 ) {
+    if !is_main {
+        // Root `on_load_end` triggers `Page.getFrameTree` covering the whole frame tree;
+        // still allow subframes to refresh `Page.getFrameTree` cleanly if loaded later.
+    }
     let Some(host) = browser.host() else {
         return;
     };
-    let (enable_id, bind_id, world_id) = {
+    let (page_enable_id, runtime_enable_id, bind_id, tree_id) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        let enable_id = guard.alloc_cdp_id();
+        let page_enable_id = guard.alloc_cdp_id();
+        let runtime_enable_id = guard.alloc_cdp_id();
         let bind_id = guard.alloc_cdp_id();
-        let world_id = guard.alloc_cdp_id();
-        guard.register_pending_world(
-            world_id,
-            PendingWorldSetup {
+        let tree_id = guard.alloc_cdp_id();
+        guard.register_pending_frame_tree(
+            tree_id,
+            PendingFrameTree {
                 slat_id,
-                frame_id: frame_id.to_string(),
-                is_main,
                 cosmetic_css,
             },
         );
-        (enable_id, bind_id, world_id)
+        (page_enable_id, runtime_enable_id, bind_id, tree_id)
     };
 
-    let enable_runtime = cdp_runtime_enable_command(enable_id);
+    let enable_page = cdp_page_enable_command(page_enable_id);
+    let _ = host.send_dev_tools_message(Some(&enable_page));
+
+    let enable_runtime = cdp_runtime_enable_command(runtime_enable_id);
     let _ = host.send_dev_tools_message(Some(&enable_runtime));
 
     let add_binding = cdp_add_binding_command(bind_id, BRIDGE_BINDING_NAME);
     let _ = host.send_dev_tools_message(Some(&add_binding));
 
-    let create_world = cdp_create_isolated_world_command(world_id, frame_id);
-    let _ = host.send_dev_tools_message(Some(&create_world));
+    let get_tree = cdp_get_frame_tree_command(tree_id);
+    let _ = host.send_dev_tools_message(Some(&get_tree));
 }
 
 /// Evaluates an expression inside the cached isolated world for `slat_id` (or specific `frame_id`).
@@ -296,7 +351,9 @@ pub fn eval_in_isolated_world(
     let (cdp_id, ctx_id) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let ctx_id = match frame_id {
-            Some(fid) => guard.context_for_frame(slat_id, fid),
+            Some(fid) => guard
+                .context_for_frame(slat_id, fid)
+                .or_else(|| guard.main_context_for_slat(slat_id)),
             None => guard.main_context_for_slat(slat_id),
         };
         let Some(ctx_id) = ctx_id else {
@@ -306,6 +363,35 @@ pub fn eval_in_isolated_world(
     };
     let cmd = cdp_eval_in_context_command(cdp_id, ctx_id, expression);
     host.send_dev_tools_message(Some(&cmd)) != 0
+}
+
+#[derive(Debug, Deserialize)]
+struct CdpFrameInfo {
+    id: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CdpFrameTree {
+    frame: CdpFrameInfo,
+    #[serde(default, rename = "childFrames")]
+    child_frames: Option<Vec<CdpFrameTree>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetFrameTreeResult {
+    #[serde(rename = "frameTree")]
+    frame_tree: CdpFrameTree,
+}
+
+fn flatten_frame_tree(node: &CdpFrameTree, is_main: bool, out: &mut Vec<(String, String, bool)>) {
+    out.push((node.frame.id.clone(), node.frame.url.clone(), is_main));
+    if let Some(ref children) = node.child_frames {
+        for child in children {
+            flatten_frame_tree(child, false, out);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,6 +427,57 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
+            let pending_tree = {
+                let mut guard = self.bridge_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take_pending_frame_tree(message_id)
+            };
+            if let Some(tree_req) = pending_tree {
+                if success == 0 {
+                    return;
+                }
+                let Some(bytes) = result else {
+                    return;
+                };
+                let Ok(parsed) = serde_json::from_slice::<GetFrameTreeResult>(bytes) else {
+                    return;
+                };
+                let mut frames = Vec::new();
+                flatten_frame_tree(&parsed.frame_tree, true, &mut frames);
+
+                let mut world_commands = Vec::new();
+                {
+                    let mut guard = self.bridge_state.lock().unwrap_or_else(|e| e.into_inner());
+                    for (fid, furl, is_main) in frames {
+                        guard.set_frame_url(tree_req.slat_id, fid.clone(), furl.clone());
+                        if is_main || furl.starts_with("http") || furl.starts_with("data:") {
+                            let world_id = guard.alloc_cdp_id();
+                            guard.register_pending_world(
+                                world_id,
+                                PendingWorldSetup {
+                                    slat_id: tree_req.slat_id,
+                                    frame_id: fid.clone(),
+                                    is_main,
+                                    cosmetic_css: if is_main {
+                                        tree_req.cosmetic_css.clone()
+                                    } else {
+                                        String::new()
+                                    },
+                                },
+                            );
+                            world_commands.push(cdp_create_isolated_world_command(world_id, &fid));
+                        }
+                    }
+                }
+                if let Some(browser) = browser
+                    && let Some(host) = browser.host()
+                {
+                    for cmd in world_commands {
+                        let _ = host.send_dev_tools_message(Some(&cmd));
+                    }
+                }
+                return;
+            }
+
             if success == 0 {
                 let mut guard = self.bridge_state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.take_pending_world(message_id);
@@ -406,32 +543,29 @@ wrap_dev_tools_message_observer! {
                 return;
             }
 
-            let matched_frame_id = {
+            let (matched_frame_id, cached_url) = {
                 let guard = self.bridge_state.lock().unwrap_or_else(|e| e.into_inner());
-                event.execution_context_id.and_then(|ctx_id| {
+                let matched = event.execution_context_id.and_then(|ctx_id| {
                     guard
                         .frame_contexts
                         .iter()
                         .find(|((sid, _), cid)| *sid == self.slat_id && **cid == ctx_id)
                         .map(|((_, fid), _)| fid.clone())
-                })
+                });
+                let cached = matched
+                    .as_deref()
+                    .and_then(|fid| guard.frame_url(self.slat_id, fid).map(str::to_string));
+                (matched, cached)
             };
 
-            let (frame_id, frame_url) = if let Some(browser) = browser {
-                let frame = matched_frame_id
-                    .as_deref()
-                    .and_then(|fid| browser.frame_by_identifier(Some(&CefString::from(fid))))
-                    .or_else(|| browser.main_frame());
-                if let Some(frame) = frame {
-                    let fid = CefString::from(&frame.identifier()).to_string();
-                    let furl = CefString::from(&frame.url()).to_string();
-                    (fid, furl)
-                } else {
-                    (matched_frame_id.unwrap_or_default(), String::new())
-                }
-            } else {
-                (matched_frame_id.unwrap_or_default(), String::new())
-            };
+            let fallback_main_url = browser
+                .and_then(|b| b.main_frame())
+                .map(|f| CefString::from(&f.url()).to_string())
+                .unwrap_or_default();
+            let frame_id = matched_frame_id.unwrap_or_default();
+            let frame_url = cached_url
+                .filter(|u| !u.is_empty())
+                .unwrap_or(fallback_main_url);
 
             if let Some(msg) =
                 parse_binding_payload(&event.payload, self.slat_id, &frame_id, &frame_url)
@@ -520,15 +654,27 @@ mod tests {
 
     #[test]
     fn cdp_command_builders_produce_valid_json() {
+        let page_en =
+            serde_json::from_slice::<serde_json::Value>(&cdp_page_enable_command(1)).unwrap();
+        assert_eq!(page_en["method"], "Page.enable");
+
+        let rt_en =
+            serde_json::from_slice::<serde_json::Value>(&cdp_runtime_enable_command(2)).unwrap();
+        assert_eq!(rt_en["method"], "Runtime.enable");
+
+        let tree =
+            serde_json::from_slice::<serde_json::Value>(&cdp_get_frame_tree_command(3)).unwrap();
+        assert_eq!(tree["method"], "Page.getFrameTree");
+
         let add = serde_json::from_slice::<serde_json::Value>(&cdp_add_binding_command(
-            1,
+            4,
             BRIDGE_BINDING_NAME,
         ))
         .unwrap();
         assert_eq!(add["method"], "Runtime.addBinding");
 
         let world = serde_json::from_slice::<serde_json::Value>(
-            &cdp_create_isolated_world_command(2, "F-1"),
+            &cdp_create_isolated_world_command(5, "F-1"),
         )
         .unwrap();
         assert_eq!(world["method"], "Page.createIsolatedWorld");

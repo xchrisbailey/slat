@@ -472,13 +472,49 @@ impl EngineRuntime {
             HostMsg::KeyEvent {
                 slat_id,
                 kind,
-                key: _,
+                key,
                 text,
                 key_code,
                 native_key_code,
                 modifiers,
                 is_repeat,
             } => {
+                if matches!(kind, KeyEventKind::KeyDown | KeyEventKind::RawKeyDown)
+                    && modifiers.cmd
+                    && !modifiers.ctrl
+                    && !modifiers.opt
+                    && let Some(browser) = self.browser(slat_id)
+                    && let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame())
+                {
+                    let lower = key.to_ascii_lowercase();
+                    match (lower.as_str(), modifiers.shift) {
+                        ("a", false) => {
+                            frame.select_all();
+                            return true;
+                        }
+                        ("c", false) => {
+                            frame.copy();
+                            return true;
+                        }
+                        ("v", false) => {
+                            frame.paste();
+                            return true;
+                        }
+                        ("x", false) => {
+                            frame.cut();
+                            return true;
+                        }
+                        ("z", false) => {
+                            frame.undo();
+                            return true;
+                        }
+                        ("z", true) => {
+                            frame.redo();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
                     let ch = text
                         .as_deref()

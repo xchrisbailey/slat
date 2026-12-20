@@ -135,23 +135,45 @@
     style.textContent = cssText;
   }
 
+  function isInputUsable(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    const t = (el.getAttribute("type") || "text").toLowerCase();
+    if (["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image"].includes(t)) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden";
+  }
+
+  function collectInputs(root, out) {
+    for (const el of root.querySelectorAll("input")) {
+      if (isInputUsable(el)) out.push(el);
+    }
+    for (const host of root.querySelectorAll("*")) {
+      if (host.shadowRoot) {
+        collectInputs(host.shadowRoot, out);
+      }
+    }
+  }
+
   function findFormInputs(scope) {
-    const inputs = Array.from(scope.querySelectorAll("input"));
+    const inputs = [];
+    collectInputs(scope, inputs);
     const username = inputs.find((el) => {
       const t = (el.type || "text").toLowerCase();
       const ac = (el.autocomplete || "").toLowerCase();
-      const name = (el.name || el.id || "").toLowerCase();
+      const name = (el.name || el.id || el.placeholder || el.getAttribute("aria-label") || "").toLowerCase();
       return (
         t === "email" ||
         ac === "username" ||
         ac === "email" ||
-        (t === "text" && /(user|email|login|account)/.test(name))
+        (t === "text" && /(user|email|login|account|handle)/.test(name))
       );
-    }) || inputs.find((el) => (el.type || "text").toLowerCase() === "text");
+    }) || inputs.find((el) => (el.type || "text").toLowerCase() === "text" || (el.type || "").toLowerCase() === "email");
     const passwords = inputs.filter((el) => (el.type || "").toLowerCase() === "password");
     const otp = inputs.find((el) => {
       const ac = (el.autocomplete || "").toLowerCase();
-      const name = (el.name || el.id || "").toLowerCase();
+      const name = (el.name || el.id || el.placeholder || "").toLowerCase();
       return ac === "one-time-code" || /(otp|totp|2fa|mfa|code)/.test(name);
     });
     const isNew = passwords.some(
@@ -179,6 +201,7 @@
 
   function setNativeValue(el, value) {
     if (!el || value == null) return;
+    if (typeof el.focus === "function") el.focus();
     const proto = el.tagName === "TEXTAREA"
       ? HTMLTextAreaElement.prototype
       : HTMLInputElement.prototype;
@@ -194,16 +217,49 @@
 
   function fillCredentials(creds) {
     const active = deepActiveElement();
-    const scope = (active && active.form) || document;
-    const found = findFormInputs(scope);
-    if (creds.username && found.username) {
-      setNativeValue(found.username, creds.username);
+    const candidates = [];
+    if (active && active.form) candidates.push(active.form);
+    for (const form of document.forms) {
+      if (!candidates.includes(form)) candidates.push(form);
     }
-    if (creds.password && found.password) {
-      setNativeValue(found.password, creds.password);
+    candidates.push(document);
+
+    let chosen = null;
+    for (const scope of candidates) {
+      const found = findFormInputs(scope);
+      const matchesPassword = Boolean(creds.password && found.password);
+      const matchesUser = Boolean(creds.username && found.username);
+      const matchesOtp = Boolean(creds.otp && found.otp);
+      if (matchesPassword || (matchesUser && !creds.password) || (matchesOtp && !creds.password)) {
+        chosen = found;
+        break;
+      }
+      if (!chosen && (found.username || found.password || found.otp)) {
+        chosen = found;
+      }
     }
-    if (creds.otp && found.otp) {
-      setNativeValue(found.otp, creds.otp);
+
+    let filledAny = false;
+    if (chosen) {
+      if (creds.username && chosen.username) {
+        setNativeValue(chosen.username, creds.username);
+        filledAny = true;
+      }
+      if (creds.password && chosen.password) {
+        setNativeValue(chosen.password, creds.password);
+        filledAny = true;
+      }
+      if (creds.otp && chosen.otp) {
+        setNativeValue(chosen.otp, creds.otp);
+        filledAny = true;
+      }
+    }
+
+    if (!filledAny && isEditableElement(active)) {
+      const fallbackVal = creds.password || creds.username || creds.otp;
+      if (fallbackVal) {
+        setNativeValue(active, fallbackVal);
+      }
     }
   }
 
