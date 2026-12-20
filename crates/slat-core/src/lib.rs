@@ -10,8 +10,8 @@ pub mod model;
 pub mod store;
 
 pub use config::{
-    AccentColor, Config, CornerRadius, KeymapOverrides, SlatGap, ThemeMode, UiFont, UiFontSize,
-    WindowPadding,
+    AccentColor, Config, CornerRadius, KEYBINDING_SPECS, KeybindingCategory, KeybindingSpec,
+    KeymapOverrides, SlatGap, ThemeMode, UiFont, UiFontSize, WindowPadding,
 };
 pub use hints::{
     HINT_ALPHABET, HintEntry, HintSession, HintStep, HintTarget, generate_hint_labels,

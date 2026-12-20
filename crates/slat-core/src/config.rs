@@ -1,4 +1,4 @@
-use crate::keymap::Action;
+use crate::keymap::{Action, KeyStroke, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -210,32 +210,543 @@ impl CornerRadius {
     }
 }
 
-/// Optional bare-key binding overrides loaded from `config.toml`.
+/// Grouping category for editable shortcuts in Settings -> Keybindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeybindingCategory {
+    Navigation,
+    SpacesAndSlats,
+    ModesAndPrivacy,
+}
+
+impl KeybindingCategory {
+    pub const ALL: [Self; 3] = [
+        Self::Navigation,
+        Self::SpacesAndSlats,
+        Self::ModesAndPrivacy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Navigation => "Navigation & Scrolling",
+            Self::SpacesAndSlats => "Spaces & Slats",
+            Self::ModesAndPrivacy => "Modes, Privacy & Deadbolt",
+        }
+    }
+}
+
+/// Static specification of a customizable Slat shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeybindingSpec {
+    pub id: &'static str,
+    pub category: KeybindingCategory,
+    pub label: &'static str,
+    pub default_key: &'static str,
+    pub is_cmd: bool,
+}
+
+/// All customizable Dual-Layer keybindings shown in Settings -> Keybindings.
+pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
+    // Navigation & Scrolling
+    KeybindingSpec {
+        id: "open_omnibar",
+        category: KeybindingCategory::Navigation,
+        label: "Open Omnibar (current Slat)",
+        default_key: "o",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "open_omnibar_cmd",
+        category: KeybindingCategory::Navigation,
+        label: "Open Omnibar (Cmd)",
+        default_key: "cmd+l",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "open_omnibar_new_slat",
+        category: KeybindingCategory::Navigation,
+        label: "Open Omnibar (new Slat)",
+        default_key: "O",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "go_back",
+        category: KeybindingCategory::Navigation,
+        label: "Back",
+        default_key: "H",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "go_forward",
+        category: KeybindingCategory::Navigation,
+        label: "Forward",
+        default_key: "L",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "reload",
+        category: KeybindingCategory::Navigation,
+        label: "Reload page",
+        default_key: "cmd+r",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "scroll_down",
+        category: KeybindingCategory::Navigation,
+        label: "Scroll down",
+        default_key: "j",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_up",
+        category: KeybindingCategory::Navigation,
+        label: "Scroll up",
+        default_key: "k",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_left",
+        category: KeybindingCategory::Navigation,
+        label: "Scroll left",
+        default_key: "h",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_right",
+        category: KeybindingCategory::Navigation,
+        label: "Scroll right",
+        default_key: "l",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_half_down",
+        category: KeybindingCategory::Navigation,
+        label: "Half-page down",
+        default_key: "d",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_half_up",
+        category: KeybindingCategory::Navigation,
+        label: "Half-page up",
+        default_key: "u",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "scroll_bottom",
+        category: KeybindingCategory::Navigation,
+        label: "Scroll to bottom",
+        default_key: "G",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "open_find",
+        category: KeybindingCategory::Navigation,
+        label: "Find in page",
+        default_key: "cmd+f",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "zoom_in",
+        category: KeybindingCategory::Navigation,
+        label: "Zoom in",
+        default_key: "cmd+=",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "zoom_out",
+        category: KeybindingCategory::Navigation,
+        label: "Zoom out",
+        default_key: "cmd+-",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "zoom_reset",
+        category: KeybindingCategory::Navigation,
+        label: "Reset zoom",
+        default_key: "cmd+0",
+        is_cmd: true,
+    },
+    // Spaces & Slats
+    KeybindingSpec {
+        id: "focus_prev_slat",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Focus previous Slat",
+        default_key: "[",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "focus_next_slat",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Focus next Slat",
+        default_key: "]",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "move_slat_left",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Move Slat left",
+        default_key: "{",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "move_slat_right",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Move Slat right",
+        default_key: "}",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "toggle_layout_mode",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Toggle Strip / Tile mode",
+        default_key: "t",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "cycle_width_preset",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Cycle Strip width preset",
+        default_key: "r",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "new_slat",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Open new Slat",
+        default_key: "cmd+t",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "close_slat",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Close focused Slat",
+        default_key: "x",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "close_slat_cmd",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Close focused Slat (Cmd)",
+        default_key: "cmd+w",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "reopen_closed_slat",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Reopen closed Slat",
+        default_key: "X",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "reopen_closed_slat_cmd",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Reopen closed Slat (Cmd)",
+        default_key: "cmd+shift+t",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "open_space_switcher",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Space & Slat switcher",
+        default_key: "cmd+k",
+        is_cmd: true,
+    },
+    // Modes, Privacy & Deadbolt
+    KeybindingSpec {
+        id: "enter_hint_mode",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Hint mode (current Slat)",
+        default_key: "f",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "enter_hint_mode_new_slat",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Hint mode (new Slat)",
+        default_key: "F",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "enter_pass_through",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Enter Pass-through mode",
+        default_key: "i",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "open_deadbolt_picker",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Deadbolt autofill picker",
+        default_key: "cmd+shift+p",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "toggle_shield",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Toggle site shield",
+        default_key: "",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "toggle_settings",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Open / toggle Settings",
+        default_key: "cmd+,",
+        is_cmd: true,
+    },
+    KeybindingSpec {
+        id: "toggle_help",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Toggle keybinding cheatsheet",
+        default_key: "?",
+        is_cmd: false,
+    },
+];
+
+/// Optional bare-key & Cmd-chord binding overrides loaded from `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KeymapOverrides {
     #[serde(default)]
     pub bare: HashMap<String, String>,
+    #[serde(default)]
+    pub cmd: HashMap<String, String>,
 }
 
 impl KeymapOverrides {
-    pub fn lookup_bare(&self, key: &str) -> Option<Action> {
-        let name = self.bare.get(key)?;
-        match name.as_str() {
-            "open_omnibar" => Some(Action::OpenOmnibar),
+    pub fn action_from_id(name: &str) -> Option<Action> {
+        match name {
+            "open_omnibar" | "open_omnibar_cmd" => Some(Action::OpenOmnibar),
             "open_omnibar_new_slat" => Some(Action::OpenOmnibarNewSlat),
+            "open_space_switcher" => Some(Action::OpenSpaceSwitcher),
+            "focus_prev_slat" => Some(Action::FocusSlatDelta(-1)),
+            "focus_next_slat" => Some(Action::FocusSlatDelta(1)),
+            "move_slat_left" => Some(Action::MoveSlatDelta(-1)),
+            "move_slat_right" => Some(Action::MoveSlatDelta(1)),
             "toggle_layout_mode" => Some(Action::ToggleLayoutMode),
             "cycle_width_preset" => Some(Action::CycleWidthPreset),
-            "close_slat" => Some(Action::CloseSlat),
-            "reopen_closed_slat" => Some(Action::ReopenClosedSlat),
+            "new_slat" => Some(Action::NewSlat),
+            "close_slat" | "close_slat_cmd" => Some(Action::CloseSlat),
+            "reopen_closed_slat" | "reopen_closed_slat_cmd" => Some(Action::ReopenClosedSlat),
+            "reload" => Some(Action::Reload),
+            "go_back" => Some(Action::GoBack),
+            "go_forward" => Some(Action::GoForward),
+            "scroll_down" => Some(Action::ScrollBy { dx: 0, dy: 80 }),
+            "scroll_up" => Some(Action::ScrollBy { dx: 0, dy: -80 }),
+            "scroll_left" => Some(Action::ScrollBy { dx: -80, dy: 0 }),
+            "scroll_right" => Some(Action::ScrollBy { dx: 80, dy: 0 }),
+            "scroll_half_down" => Some(Action::ScrollBy { dx: 0, dy: 320 }),
+            "scroll_half_up" => Some(Action::ScrollBy { dx: 0, dy: -320 }),
+            "scroll_bottom" => Some(Action::ScrollBottom),
+            "open_find" => Some(Action::OpenFind),
+            "zoom_in" => Some(Action::ZoomIn),
+            "zoom_out" => Some(Action::ZoomOut),
+            "zoom_reset" => Some(Action::ZoomReset),
             "enter_hint_mode" => Some(Action::EnterHintMode { new_slat: false }),
             "enter_hint_mode_new_slat" => Some(Action::EnterHintMode { new_slat: true }),
             "enter_pass_through" => Some(Action::EnterPassThrough),
-            "reload" => Some(Action::Reload),
+            "open_deadbolt_picker" => Some(Action::OpenDeadboltPicker),
             "toggle_shield" => Some(Action::ToggleShield),
             "toggle_help" => Some(Action::ToggleHelp),
             "toggle_settings" => Some(Action::ToggleSettings),
             _ => None,
         }
+    }
+
+    pub fn spec_by_id(action_id: &str) -> Option<&'static KeybindingSpec> {
+        KEYBINDING_SPECS.iter().find(|s| s.id == action_id)
+    }
+
+    pub fn normalize_cmd_key(key: &str, shift: bool) -> String {
+        let lower = key.trim().to_ascii_lowercase();
+        if shift {
+            format!("cmd+shift+{lower}")
+        } else {
+            format!("cmd+{lower}")
+        }
+    }
+
+    pub fn format_chord(raw: &str) -> String {
+        if raw.is_empty() {
+            return "Unbound".to_string();
+        }
+        if !raw.starts_with("cmd+") {
+            return raw.to_string();
+        }
+        let mut parts = Vec::new();
+        for seg in raw.split('+') {
+            match seg {
+                "cmd" => parts.push("Cmd".to_string()),
+                "shift" => parts.push("Shift".to_string()),
+                other if other.len() == 1 => parts.push(other.to_ascii_uppercase()),
+                other => parts.push(other.to_string()),
+            }
+        }
+        parts.join("+")
+    }
+
+    pub fn lookup_bare(&self, key: &str) -> Option<Action> {
+        let name = self.bare.get(key)?;
+        Self::action_from_id(name)
+    }
+
+    pub fn lookup_cmd(&self, key: &str, mods: Modifiers) -> Option<Action> {
+        if !mods.cmd {
+            return None;
+        }
+        let normalized = Self::normalize_cmd_key(key, mods.shift);
+        let name = self.cmd.get(&normalized)?;
+        Self::action_from_id(name)
+    }
+
+    pub fn has_override_for(&self, action_id: &str) -> bool {
+        self.bare.values().any(|v| v == action_id) || self.cmd.values().any(|v| v == action_id)
+    }
+
+    pub fn is_action_rebound(&self, action_id: &str) -> bool {
+        if self.has_override_for(action_id) {
+            return true;
+        }
+        let Some(spec) = Self::spec_by_id(action_id) else {
+            return false;
+        };
+        if spec.default_key.is_empty() {
+            return false;
+        }
+        if spec.default_key.starts_with("cmd+") {
+            self.cmd
+                .get(spec.default_key)
+                .is_some_and(|v| v != action_id)
+        } else {
+            self.bare
+                .get(spec.default_key)
+                .is_some_and(|v| v != action_id)
+        }
+    }
+
+    pub fn effective_key_for(&self, action_id: &str) -> String {
+        if let Some((k, _)) = self.cmd.iter().find(|(_, v)| v.as_str() == action_id) {
+            return k.clone();
+        }
+        if let Some((k, _)) = self.bare.iter().find(|(_, v)| v.as_str() == action_id) {
+            return k.clone();
+        }
+        let Some(spec) = Self::spec_by_id(action_id) else {
+            return String::new();
+        };
+        if spec.default_key.is_empty() {
+            return String::new();
+        }
+        let shadowed = if spec.default_key.starts_with("cmd+") {
+            self.cmd.contains_key(spec.default_key)
+        } else {
+            self.bare.contains_key(spec.default_key)
+        };
+        if shadowed {
+            String::new()
+        } else {
+            spec.default_key.to_string()
+        }
+    }
+
+    /// Validates a captured [`KeyStroke`] against reserved Spaceman WM / modal guardrails
+    /// and returns the canonical key string (`"cmd+..."` or bare key).
+    pub fn validate_stroke(stroke: &KeyStroke) -> Result<String, &'static str> {
+        let key = stroke.key.as_str();
+        if stroke.modifiers.opt {
+            return Err("Option chords are reserved for Spaceman WM");
+        }
+        if matches!(
+            key,
+            "" | "Shift" | "Control" | "Meta" | "Alt" | "Super" | "CapsLock"
+        ) {
+            return Err("Press a key (not a lone modifier)");
+        }
+        if stroke.modifiers.cmd {
+            let canonical = Self::normalize_cmd_key(key, stroke.modifiers.shift);
+            if canonical == "cmd+q" {
+                return Err("Cmd+Q is reserved to quit Slat");
+            }
+            if canonical == "cmd+escape" {
+                return Err("Cmd+Esc is reserved");
+            }
+            return Ok(canonical);
+        }
+        if stroke.modifiers.ctrl {
+            return Err("Ctrl chords are reserved for half-page scrolling");
+        }
+        if matches!(key, "Escape" | "Tab") {
+            return Err("Escape and Tab are reserved navigation keys");
+        }
+        Ok(key.to_string())
+    }
+
+    /// Assigns `canonical_key` to `action_id`, resolving any conflict cleanly and returning
+    /// the label of any previously bound action that lost its key.
+    pub fn set_binding(
+        &mut self,
+        action_id: &str,
+        canonical_key: &str,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let Some(spec) = Self::spec_by_id(action_id) else {
+            return Err("Unknown action identifier");
+        };
+        if canonical_key.is_empty() {
+            return Err("Key cannot be empty");
+        }
+
+        self.bare.retain(|_, v| v != action_id);
+        self.cmd.retain(|_, v| v != action_id);
+
+        let mut replaced_label: Option<&'static str> = None;
+        if let Some(prev_id) = if canonical_key.starts_with("cmd+") {
+            self.cmd.remove(canonical_key)
+        } else {
+            self.bare.remove(canonical_key)
+        } && prev_id != action_id
+        {
+            replaced_label = Self::spec_by_id(&prev_id).map(|s| s.label);
+        }
+
+        if replaced_label.is_none()
+            && let Some(owner) = KEYBINDING_SPECS.iter().find(|other| {
+                other.id != action_id
+                    && !other.default_key.is_empty()
+                    && self.effective_key_for(other.id) == canonical_key
+            })
+        {
+            replaced_label = Some(owner.label);
+        }
+
+        if canonical_key != spec.default_key {
+            if canonical_key.starts_with("cmd+") {
+                self.cmd
+                    .insert(canonical_key.to_string(), action_id.to_string());
+            } else {
+                self.bare
+                    .insert(canonical_key.to_string(), action_id.to_string());
+            }
+        }
+
+        Ok(replaced_label)
+    }
+
+    pub fn reset_binding(&mut self, action_id: &str) {
+        self.bare.retain(|_, v| v != action_id);
+        self.cmd.retain(|_, v| v != action_id);
+        if let Some(spec) = Self::spec_by_id(action_id)
+            && !spec.default_key.is_empty()
+        {
+            if spec.default_key.starts_with("cmd+") {
+                self.cmd.remove(spec.default_key);
+            } else {
+                self.bare.remove(spec.default_key);
+            }
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        self.bare.clear();
+        self.cmd.clear();
     }
 }
 
@@ -366,9 +877,71 @@ widevine_cdm_path = "/tmp/widevine"
         cfg.keybindings
             .bare
             .insert("S".to_string(), "toggle_settings".to_string());
+        cfg.keybindings
+            .cmd
+            .insert("cmd+shift+r".to_string(), "reload".to_string());
 
         cfg.save(&path).expect("save config.toml");
         let loaded = Config::load_or_default(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn keymap_overrides_validate_spaceman_guard_conflicts_and_reset() {
+        assert_eq!(
+            KeymapOverrides::validate_stroke(&KeyStroke {
+                key: "1".into(),
+                modifiers: Modifiers {
+                    opt: true,
+                    ..Modifiers::default()
+                },
+            }),
+            Err("Option chords are reserved for Spaceman WM")
+        );
+        assert_eq!(
+            KeymapOverrides::validate_stroke(&KeyStroke {
+                key: "h".into(),
+                modifiers: Modifiers {
+                    opt: true,
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            }),
+            Err("Option chords are reserved for Spaceman WM")
+        );
+        assert_eq!(
+            KeymapOverrides::validate_stroke(&KeyStroke::cmd("q")),
+            Err("Cmd+Q is reserved to quit Slat")
+        );
+        assert_eq!(
+            KeymapOverrides::validate_stroke(&KeyStroke::bare("Escape")),
+            Err("Escape and Tab are reserved navigation keys")
+        );
+        assert_eq!(
+            KeymapOverrides::validate_stroke(&KeyStroke::cmd_shift("r")),
+            Ok("cmd+shift+r".to_string())
+        );
+
+        let mut km = KeymapOverrides::default();
+        assert_eq!(km.effective_key_for("reload"), "cmd+r");
+        let replaced = km.set_binding("reload", "cmd+shift+r").unwrap();
+        assert_eq!(replaced, None);
+        assert_eq!(km.effective_key_for("reload"), "cmd+shift+r");
+        assert!(km.is_action_rebound("reload"));
+
+        // Reassigning "cmd+r" now works without conflicting because reload left it; stealing "o" from open_omnibar reports conflict.
+        let conflict = km.set_binding("toggle_shield", "o").unwrap();
+        assert_eq!(conflict, Some("Open Omnibar (current Slat)"));
+        assert_eq!(km.effective_key_for("toggle_shield"), "o");
+        assert_eq!(km.effective_key_for("open_omnibar"), "");
+        assert!(km.is_action_rebound("open_omnibar"));
+
+        km.reset_binding("open_omnibar");
+        assert_eq!(km.effective_key_for("open_omnibar"), "o");
+        assert_eq!(km.effective_key_for("toggle_shield"), "");
+
+        km.reset_all();
+        assert_eq!(km.effective_key_for("reload"), "cmd+r");
+        assert!(!km.has_override_for("reload"));
     }
 }

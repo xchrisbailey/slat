@@ -4,72 +4,163 @@ use crate::state::SlatApp;
 use crate::theme::ThemePalette;
 use crate::views::chrome;
 use rune::{El, Family, ScrollSpec, Tx, col, el, row, text};
+use slat_core::KeymapOverrides;
 
 struct BindingSection {
     title: &'static str,
-    entries: &'static [(&'static str, &'static str)],
+    entries: Vec<(String, &'static str)>,
 }
 
-const SPACES_AND_SLATS: BindingSection = BindingSection {
-    title: "Spaces & Slats",
-    entries: &[
-        ("[ / ]", "Focus previous / next Slat"),
-        ("{ / }", "Move Slat left / right"),
-        ("t", "Toggle Strip / Tile mode"),
-        ("r", "Cycle Strip width preset"),
-        ("Cmd+T", "Open new Slat"),
-        ("x / Cmd+W", "Close focused Slat"),
-        ("X / Cmd+Shift+T", "Reopen closed Slat"),
-        ("Cmd+1..9", "Switch Space by number"),
-        ("Cmd+K", "Space & Slat switcher"),
-    ],
-};
+fn fmt_one(overrides: &KeymapOverrides, id: &str) -> String {
+    KeymapOverrides::format_chord(&overrides.effective_key_for(id))
+}
 
-const MODES_AND_DEADBOLT: BindingSection = BindingSection {
-    title: "Modes, Hints & Deadbolt",
-    entries: &[
-        ("f / F", "Hint mode (current / new Slat)"),
-        ("i", "Pass-through mode (Esc exits)"),
-        ("Esc", "Exit mode / blur web input"),
-        ("Cmd+Shift+P", "Deadbolt autofill picker"),
-        ("Cmd+,", "Toggle Settings panel"),
-        ("? / Cmd+?", "Toggle keybinding cheatsheet"),
-        ("Cmd+Q", "Quit Slat"),
-    ],
-};
+fn fmt_pair(overrides: &KeymapOverrides, a: &str, b: &str) -> String {
+    format!("{} / {}", fmt_one(overrides, a), fmt_one(overrides, b))
+}
 
-const NAVIGATION_AND_SCROLL: BindingSection = BindingSection {
-    title: "Navigation & Scrolling",
-    entries: &[
-        ("o / Cmd+L", "Omnibar (current Slat)"),
-        ("O", "Omnibar (new Slat)"),
-        ("j k h l", "Scroll down / up / left / right"),
-        ("d / u", "Half-page down / up (Ctrl+D/U)"),
-        ("gg / G", "Scroll to top / bottom"),
-        ("H / L", "Back / Forward"),
-        ("Cmd+R", "Reload page"),
-        ("yy", "Copy current URL"),
-        ("Cmd+F", "Find in page"),
-        ("Cmd++ / - / 0", "Zoom in / out / reset"),
-    ],
-};
+fn build_spaces_and_slats(overrides: &KeymapOverrides) -> BindingSection {
+    BindingSection {
+        title: "Spaces & Slats",
+        entries: vec![
+            (
+                fmt_pair(overrides, "focus_prev_slat", "focus_next_slat"),
+                "Focus previous / next Slat",
+            ),
+            (
+                fmt_pair(overrides, "move_slat_left", "move_slat_right"),
+                "Move Slat left / right",
+            ),
+            (
+                fmt_one(overrides, "toggle_layout_mode"),
+                "Toggle Strip / Tile mode",
+            ),
+            (
+                fmt_one(overrides, "cycle_width_preset"),
+                "Cycle Strip width preset",
+            ),
+            (fmt_one(overrides, "new_slat"), "Open new Slat"),
+            (
+                fmt_pair(overrides, "close_slat", "close_slat_cmd"),
+                "Close focused Slat",
+            ),
+            (
+                fmt_pair(overrides, "reopen_closed_slat", "reopen_closed_slat_cmd"),
+                "Reopen closed Slat",
+            ),
+            ("Cmd+1..9".to_string(), "Switch Space by number"),
+            (
+                fmt_one(overrides, "open_space_switcher"),
+                "Space & Slat switcher",
+            ),
+        ],
+    }
+}
 
-const OMNIBAR_COMMANDS: BindingSection = BindingSection {
-    title: "Omnibar :commands",
-    entries: &[
-        (":space new <name>", "Create a new Space"),
-        (":space rename <name>", "Rename active Space"),
-        (":space delete", "Delete active Space"),
-        (":space container <shared|name>", "Set cookie container"),
-        (":spaces", "Open Space management panel"),
-        (":tile / :strip", "Switch layout mode"),
-        (":shield", "Toggle adblock & farbling shield"),
-        (":update-filters", "Reload local filter lists"),
-        (":theme <system|light|dark>", "Set UI theme"),
-        (":settings", "Open settings panel"),
-        (":help", "Open this cheatsheet"),
-    ],
-};
+fn build_modes_and_deadbolt(overrides: &KeymapOverrides) -> BindingSection {
+    BindingSection {
+        title: "Modes, Hints & Deadbolt",
+        entries: vec![
+            (
+                fmt_pair(overrides, "enter_hint_mode", "enter_hint_mode_new_slat"),
+                "Hint mode (current / new Slat)",
+            ),
+            (
+                fmt_one(overrides, "enter_pass_through"),
+                "Pass-through mode (Esc exits)",
+            ),
+            ("Esc".to_string(), "Exit mode / blur web input"),
+            (
+                fmt_one(overrides, "open_deadbolt_picker"),
+                "Deadbolt autofill picker",
+            ),
+            (
+                fmt_one(overrides, "toggle_settings"),
+                "Toggle Settings panel",
+            ),
+            (
+                format!("{} / Cmd+?", fmt_one(overrides, "toggle_help")),
+                "Toggle keybinding cheatsheet",
+            ),
+            ("Cmd+Q".to_string(), "Quit Slat"),
+        ],
+    }
+}
+
+fn build_navigation_and_scroll(overrides: &KeymapOverrides) -> BindingSection {
+    BindingSection {
+        title: "Navigation & Scrolling",
+        entries: vec![
+            (
+                fmt_pair(overrides, "open_omnibar", "open_omnibar_cmd"),
+                "Omnibar (current Slat)",
+            ),
+            (
+                fmt_one(overrides, "open_omnibar_new_slat"),
+                "Omnibar (new Slat)",
+            ),
+            (
+                format!(
+                    "{} {} {} {}",
+                    fmt_one(overrides, "scroll_down"),
+                    fmt_one(overrides, "scroll_up"),
+                    fmt_one(overrides, "scroll_left"),
+                    fmt_one(overrides, "scroll_right")
+                ),
+                "Scroll down / up / left / right",
+            ),
+            (
+                format!(
+                    "{} (Ctrl+D/U)",
+                    fmt_pair(overrides, "scroll_half_down", "scroll_half_up")
+                ),
+                "Half-page down / up",
+            ),
+            (
+                format!("gg / {}", fmt_one(overrides, "scroll_bottom")),
+                "Scroll to top / bottom",
+            ),
+            (
+                fmt_pair(overrides, "go_back", "go_forward"),
+                "Back / Forward",
+            ),
+            (fmt_one(overrides, "reload"), "Reload page"),
+            ("yy".to_string(), "Copy current URL"),
+            (fmt_one(overrides, "open_find"), "Find in page"),
+            (
+                format!(
+                    "{} / {} / {}",
+                    fmt_one(overrides, "zoom_in"),
+                    fmt_one(overrides, "zoom_out"),
+                    fmt_one(overrides, "zoom_reset")
+                ),
+                "Zoom in / out / reset",
+            ),
+        ],
+    }
+}
+
+fn omnibar_commands_section() -> BindingSection {
+    BindingSection {
+        title: "Omnibar :commands",
+        entries: vec![
+            (":space new <name>".to_string(), "Create a new Space"),
+            (":space rename <name>".to_string(), "Rename active Space"),
+            (":space delete".to_string(), "Delete active Space"),
+            (
+                ":space container <shared|name>".to_string(),
+                "Set cookie container",
+            ),
+            (":spaces".to_string(), "Open Space management panel"),
+            (":tile / :strip".to_string(), "Switch layout mode"),
+            (":shield".to_string(), "Toggle adblock & farbling shield"),
+            (":update-filters".to_string(), "Reload local filter lists"),
+            (":theme <system|light|dark>".to_string(), "Set UI theme"),
+            (":settings".to_string(), "Open settings panel"),
+            (":help".to_string(), "Open this cheatsheet"),
+        ],
+    }
+}
 
 fn render_section(section: &BindingSection, palette: &ThemePalette) -> El {
     let section_style = palette.text_style(12.0, 600.0, Family::Sans);
@@ -93,7 +184,7 @@ fn render_section(section: &BindingSection, palette: &ThemePalette) -> El {
             ),
         );
 
-    for (keys, desc) in section.entries {
+    for (keys, desc) in &section.entries {
         let key_badge = chrome::kbd_pill(keys, palette);
         let desc_box = el().grow(1.0).min_w(0.0).clip_x().child(
             text(*desc)
@@ -117,13 +208,18 @@ fn render_section(section: &BindingSection, palette: &ThemePalette) -> El {
     card
 }
 
-pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
+pub fn view(overrides: &KeymapOverrides, palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
     let title_style = palette.title_style(15.0);
     let footer_style = palette.text_style(11.0, 450.0, Family::Sans);
 
     let dialog_w = (win_w - 48.0).clamp(320.0, 700.0);
     let dialog_max_h = (win_h - 88.0).clamp(240.0, 580.0);
     let scroll_max_h = (dialog_max_h - 108.0).max(120.0);
+
+    let spaces_sec = build_spaces_and_slats(overrides);
+    let modes_sec = build_modes_and_deadbolt(overrides);
+    let nav_sec = build_navigation_and_scroll(overrides);
+    let cmds_sec = omnibar_commands_section();
 
     let header = row()
         .w_full()
@@ -164,14 +260,14 @@ pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
             .grow(1.0)
             .min_w(0.0)
             .gap(12.0)
-            .child(render_section(&SPACES_AND_SLATS, palette))
-            .child(render_section(&MODES_AND_DEADBOLT, palette));
+            .child(render_section(&spaces_sec, palette))
+            .child(render_section(&modes_sec, palette));
         let right_col = col()
             .grow(1.0)
             .min_w(0.0)
             .gap(12.0)
-            .child(render_section(&NAVIGATION_AND_SCROLL, palette))
-            .child(render_section(&OMNIBAR_COMMANDS, palette));
+            .child(render_section(&nav_sec, palette))
+            .child(render_section(&cmds_sec, palette));
         body = body.child(
             row()
                 .w_full()
@@ -183,10 +279,10 @@ pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
         );
     } else {
         body = body
-            .child(render_section(&SPACES_AND_SLATS, palette))
-            .child(render_section(&NAVIGATION_AND_SCROLL, palette))
-            .child(render_section(&MODES_AND_DEADBOLT, palette))
-            .child(render_section(&OMNIBAR_COMMANDS, palette));
+            .child(render_section(&spaces_sec, palette))
+            .child(render_section(&nav_sec, palette))
+            .child(render_section(&modes_sec, palette))
+            .child(render_section(&cmds_sec, palette));
     }
 
     let footer = row().w_full().min_w(0.0).px(18.0).py(10.0).child(

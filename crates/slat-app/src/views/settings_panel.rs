@@ -6,7 +6,10 @@ use crate::views::chrome;
 use rune::{
     Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
 };
-use slat_core::{AccentColor, CornerRadius, SlatGap, ThemeMode, UiFont, UiFontSize, WindowPadding};
+use slat_core::{
+    AccentColor, CornerRadius, KEYBINDING_SPECS, KeybindingCategory, KeymapOverrides, SlatGap,
+    ThemeMode, UiFont, UiFontSize, WindowPadding,
+};
 use slat_deadbolt::VaultStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,14 +17,16 @@ pub enum SettingsTab {
     #[default]
     General,
     Appearance,
+    Keybindings,
     Privacy,
     Deadbolt,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::General,
         Self::Appearance,
+        Self::Keybindings,
         Self::Privacy,
         Self::Deadbolt,
     ];
@@ -30,6 +35,7 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Keybindings => "Keybindings",
             Self::Privacy => "Privacy",
             Self::Deadbolt => "Deadbolt",
         }
@@ -43,6 +49,7 @@ pub struct SettingsPanelState {
     pub search_engine_input: TextEdit,
     pub new_slat_url_input: TextEdit,
     pub widevine_path_input: TextEdit,
+    pub recording_action: Option<&'static str>,
     pub feedback: Option<String>,
 }
 
@@ -656,6 +663,155 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(spacing_card)
 }
 
+fn render_keybindings_tab(state: &SlatApp, palette: &ThemePalette) -> El {
+    let body_style = palette.text_style(11.5, 450.0, Family::Sans);
+    let label_style = palette.text_style(12.0, 500.0, Family::Sans);
+    let keycap_style = palette.text_style(11.0, 600.0, Family::Mono);
+
+    let intro_card = setting_card("Keyboard Shortcuts & Guardrails", palette)
+        .key("settings-card-kb-intro")
+        .child(
+            text(
+                "Click a shortcut button to record a new key or Cmd chord. Press Esc to cancel. \
+                 Option / Option+Shift chords are reserved for Spaceman WM.",
+            )
+            .font(body_style)
+            .color(palette.fg_muted)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(action_button(
+                    "settings-kb-reset-all",
+                    "Reset All Shortcuts",
+                    false,
+                    palette,
+                    |app, _tx| app.reset_all_keybindings(),
+                )),
+        );
+
+    let mut pane = col()
+        .key("settings-pane-keybindings")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(intro_card);
+
+    let has_any_custom =
+        !state.config.keybindings.bare.is_empty() || !state.config.keybindings.cmd.is_empty();
+    let _ = has_any_custom;
+
+    for category in KeybindingCategory::ALL {
+        let cat_key = match category {
+            KeybindingCategory::Navigation => "settings-kb-cat-nav",
+            KeybindingCategory::SpacesAndSlats => "settings-kb-cat-spaces",
+            KeybindingCategory::ModesAndPrivacy => "settings-kb-cat-modes",
+        };
+        let mut cat_card = setting_card(category.label(), palette).key(cat_key);
+
+        for spec in KEYBINDING_SPECS.iter().filter(|s| s.category == category) {
+            let is_recording = state.settings.recording_action == Some(spec.id);
+            let effective = state.config.keybindings.effective_key_for(spec.id);
+            let customized = state.config.keybindings.is_action_rebound(spec.id);
+            let key_label = if is_recording {
+                "Press key...".to_string()
+            } else {
+                KeymapOverrides::format_chord(&effective)
+            };
+
+            let action_id = spec.id;
+            let mut record_btn = el()
+                .key(format!("settings-kb-record-{}", spec.id))
+                .role("button")
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .continuous_corners()
+                .shrink_by(0.0)
+                .press_scale(0.96)
+                .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                    app.start_recording_keybinding(action_id);
+                });
+
+            if is_recording {
+                record_btn = record_btn
+                    .fill(palette.accent)
+                    .border(1.0, palette.accent)
+                    .child(text(key_label).font(keycap_style).color(palette.accent_fg));
+            } else if customized {
+                record_btn = record_btn
+                    .fill(palette.surface_active)
+                    .border(1.0, palette.border_focus)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .child(text(key_label).font(keycap_style).color(palette.fg));
+            } else {
+                record_btn = record_btn
+                    .fill(palette.surface)
+                    .border(1.0, palette.border_subtle)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .child(
+                        text(key_label)
+                            .font(keycap_style)
+                            .color(if effective.is_empty() {
+                                palette.fg_subtle
+                            } else {
+                                palette.fg_muted
+                            }),
+                    );
+            }
+
+            let mut row_el = row()
+                .key(format!("settings-kb-row-{}", spec.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(spec.label)
+                            .font(label_style)
+                            .color(palette.fg)
+                            .truncate(),
+                    ),
+                )
+                .child(record_btn);
+
+            if customized {
+                row_el = row_el.child(
+                    el().key(format!("settings-kb-reset-{}", spec.id))
+                        .role("button")
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .continuous_corners()
+                        .shrink_by(0.0)
+                        .fill(Color::TRANSPARENT)
+                        .hover_fill(palette.surface_hover)
+                        .press_fill(palette.surface_press)
+                        .press_scale(0.95)
+                        .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                            app.reset_keybinding(action_id);
+                        })
+                        .child(text("Reset").font(body_style).color(palette.fg_subtle)),
+                );
+            }
+
+            cat_card = cat_card.child(row_el);
+        }
+
+        pane = pane.child(cat_card);
+    }
+
+    pane
+}
+
 fn render_privacy_tab(state: &SlatApp, palette: &ThemePalette) -> El {
     let body_style = palette.text_style(11.5, 450.0, Family::Sans);
     let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
@@ -958,6 +1114,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
     let tab_content = match state.settings.tab {
         SettingsTab::General => render_general_tab(state, palette),
         SettingsTab::Appearance => render_appearance_tab(state, palette),
+        SettingsTab::Keybindings => render_keybindings_tab(state, palette),
         SettingsTab::Privacy => render_privacy_tab(state, palette),
         SettingsTab::Deadbolt => render_deadbolt_tab(state, palette),
     };
@@ -1051,6 +1208,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
                 row()
                     .w_full()
                     .min_w(0.0)
+                    .scroll(ScrollSpec::default())
                     .child(finish_segmented_track(tabs_track, palette)),
             )
             .child(content_scroll)

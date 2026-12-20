@@ -16,10 +16,10 @@ use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, 
 use slat_core::store::Store;
 use slat_core::{
     AccentColor, Action, Config, CornerRadius, HintSession, HintStep, HistoryHit, InputMode,
-    KeyRouter, KeyStroke, LayoutMode, Modifiers, ResolvedInput, RouteOutcome, SlatGap, SlatId,
-    SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize, WindowPadding,
-    WorkspaceState, compute_strip_layout, compute_tile_layout, ensure_focused_visible,
-    resolve_omnibar_input,
+    KeyRouter, KeyStroke, KeymapOverrides, LayoutMode, Modifiers, ResolvedInput, RouteOutcome,
+    SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize,
+    WindowPadding, WorkspaceState, compute_strip_layout, compute_tile_layout,
+    ensure_focused_visible, resolve_omnibar_input,
 };
 use slat_deadbolt::{
     DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
@@ -1883,6 +1883,7 @@ impl SlatApp {
 
     pub fn close_settings(&mut self) {
         self.settings.open = false;
+        self.settings.recording_action = None;
         if self.input_mode == InputMode::Settings {
             self.input_mode = InputMode::Normal;
         }
@@ -1898,9 +1899,80 @@ impl SlatApp {
 
     pub fn set_settings_tab(&mut self, tab: SettingsTab) {
         self.settings.tab = tab;
+        self.settings.recording_action = None;
         if tab == SettingsTab::Deadbolt {
             self.vault_status = self.deadbolt.status();
         }
+    }
+
+    pub fn start_recording_keybinding(&mut self, action_id: &'static str) {
+        if self.settings.recording_action == Some(action_id) {
+            self.cancel_recording_keybinding();
+            return;
+        }
+        self.settings.recording_action = Some(action_id);
+        let label = KeymapOverrides::spec_by_id(action_id)
+            .map(|s| s.label)
+            .unwrap_or(action_id);
+        self.settings.feedback = Some(format!("Press a key for \"{label}\" (Esc to cancel)"));
+    }
+
+    pub fn cancel_recording_keybinding(&mut self) {
+        self.settings.recording_action = None;
+        self.settings.feedback = Some("Keybinding recording cancelled".to_string());
+    }
+
+    pub fn record_keybinding_event(&mut self, ev: &KeyEvent) -> bool {
+        let Some(action_id) = self.settings.recording_action else {
+            return false;
+        };
+        if matches!(ev.key, Key::Escape) && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl {
+            self.cancel_recording_keybinding();
+            return true;
+        }
+        let stroke = rune_key_to_stroke(ev);
+        let canonical = match KeymapOverrides::validate_stroke(&stroke) {
+            Ok(key) => key,
+            Err(reason) => {
+                self.settings.recording_action = None;
+                self.settings.feedback = Some(reason.to_string());
+                return true;
+            }
+        };
+        match self.config.keybindings.set_binding(action_id, &canonical) {
+            Ok(replaced) => {
+                self.settings.recording_action = None;
+                self.key_router
+                    .set_overrides(self.config.keybindings.clone());
+                let display = KeymapOverrides::format_chord(&canonical);
+                let msg = match replaced {
+                    Some(prev) => format!("Bound {display} (reassigned from {prev})"),
+                    None => format!("Bound {display}"),
+                };
+                self.persist_config(&msg);
+            }
+            Err(err) => {
+                self.settings.recording_action = None;
+                self.settings.feedback = Some(err.to_string());
+            }
+        }
+        true
+    }
+
+    pub fn reset_keybinding(&mut self, action_id: &'static str) {
+        self.settings.recording_action = None;
+        self.config.keybindings.reset_binding(action_id);
+        self.key_router
+            .set_overrides(self.config.keybindings.clone());
+        self.persist_config("Reset shortcut to default");
+    }
+
+    pub fn reset_all_keybindings(&mut self) {
+        self.settings.recording_action = None;
+        self.config.keybindings.reset_all();
+        self.key_router
+            .set_overrides(self.config.keybindings.clone());
+        self.persist_config("Reset all shortcuts to defaults");
     }
 
     pub fn sync_space_manager_inputs(&mut self) {
@@ -2490,6 +2562,10 @@ impl SlatApp {
         self.config.default_new_slat_url = defaults.default_new_slat_url;
         self.config.auto_update_filters = defaults.auto_update_filters;
         self.config.widevine_cdm_path = defaults.widevine_cdm_path;
+        self.config.keybindings = defaults.keybindings;
+        self.settings.recording_action = None;
+        self.key_router
+            .set_overrides(self.config.keybindings.clone());
         if let Some(ref handle) = self.app_handle {
             handle.set_color_scheme(color_scheme_of(self.config.theme));
         }
@@ -3296,6 +3372,9 @@ impl SlatApp {
     }
 
     pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.settings.open && self.settings.recording_action.is_some() {
+            return self.record_keybinding_event(ev);
+        }
         let stroke = rune_key_to_stroke(ev);
         let page_focused = self
             .workspace
@@ -3486,7 +3565,12 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
         root = root.child(views::downloads_toast::view(state, &palette));
     }
     if state.help_open {
-        root = root.child(views::help_overlay::view(&palette, win_w, win_h));
+        root = root.child(views::help_overlay::view(
+            &state.config.keybindings,
+            &palette,
+            win_w,
+            win_h,
+        ));
     }
     if state.settings.open {
         root = root.child(views::settings_panel::view(state, &palette, win_w, win_h));
@@ -4910,6 +4994,114 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.state.deadbolt_picker.open);
             assert_eq!(rt.state.input_mode, InputMode::DeadboltPicker);
+        }
+    }
+
+    #[test]
+    fn headless_settings_keybinding_editor_record_conflict_spaceman_guard_and_persist() {
+        for size in [(1280.0_f32, 800.0_f32), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-kb.db");
+            let cfg_path = tmp.path().join("config.toml");
+            let mut app = make_test_app(&db_path);
+            app.set_config_path(Some(cfg_path.clone()));
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            rt.click("settings-pill");
+            rt.click("settings-tab-keybindings");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.settings.tab, SettingsTab::Keybindings);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings Keybindings tab overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Scroll to Modes, Privacy & Deadbolt and start recording for `toggle_shield`.
+            let (sx, sy) = rt.find("settings-content-scroll").unwrap();
+            rt.set_wheel_glide(false);
+            rt.wheel(sx, sy, -1050.0);
+            rt.frame(1.0 / 60.0);
+
+            rt.click("settings-kb-record-toggle_shield");
+            assert_eq!(rt.state.settings.recording_action, Some("toggle_shield"));
+
+            // Spaceman WM guardrail: Option chords are rejected cleanly.
+            rt.key(KeyEvent {
+                key: Key::Text("s".into()),
+                mods: Mods {
+                    alt: true,
+                    ..Mods::NONE
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.settings.recording_action, None);
+            assert!(
+                rt.state
+                    .settings
+                    .feedback
+                    .as_deref()
+                    .is_some_and(|f| f.contains("Spaceman"))
+            );
+
+            // Record valid key `s` for `toggle_shield` and persist.
+            rt.click("settings-kb-record-toggle_shield");
+            rt.key(KeyEvent {
+                key: Key::Text("s".into()),
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state
+                    .config
+                    .keybindings
+                    .effective_key_for("toggle_shield"),
+                "s"
+            );
+            assert_eq!(
+                Config::load_or_default(&cfg_path)
+                    .keybindings
+                    .effective_key_for("toggle_shield"),
+                "s"
+            );
+
+            // Verify `KeyRouter` dispatches `s` as `Action::ToggleShield` once Settings closes.
+            rt.click("settings-close-btn");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state
+                    .key_router
+                    .route(InputMode::Normal, false, &KeyStroke::bare("s")),
+                RouteOutcome::Action(Action::ToggleShield)
+            );
+
+            // Re-open Keybindings and reset individual & all shortcuts.
+            rt.click("settings-pill");
+            rt.click("settings-tab-keybindings");
+            let (sx, sy) = rt.find("settings-content-scroll").unwrap();
+            rt.wheel(sx, sy, -1050.0);
+            rt.frame(1.0 / 60.0);
+            rt.click("settings-kb-reset-toggle_shield");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state
+                    .config
+                    .keybindings
+                    .effective_key_for("toggle_shield"),
+                ""
+            );
+
+            let (sx, sy) = rt.find("settings-content-scroll").unwrap();
+            rt.wheel(sx, sy, 1200.0);
+            rt.frame(1.0 / 60.0);
+            rt.click("settings-kb-reset-all");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.config.keybindings.bare.is_empty());
+            assert!(rt.state.config.keybindings.cmd.is_empty());
         }
     }
 }

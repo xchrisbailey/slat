@@ -149,6 +149,10 @@ impl KeyRouter {
         self.pending_prefix = None;
     }
 
+    pub fn set_overrides(&mut self, overrides: KeymapOverrides) {
+        self.overrides = overrides;
+    }
+
     /// Routes a keystroke according to Dual-Layer precedence:
     /// 1. `Option` / `Option+Shift` chords (without `Cmd`) are NEVER intercepted (Spaceman WM).
     /// 2. `Cmd` chords ALWAYS belong to `slat` (regardless of `WebInput` / `PassThrough`).
@@ -254,66 +258,88 @@ impl KeyRouter {
                 self.pending_prefix = Some('y');
                 RouteOutcome::PendingChord
             }
-            "G" => RouteOutcome::Action(Action::ScrollBottom),
-            "j" => RouteOutcome::Action(Action::ScrollBy { dx: 0, dy: 80 }),
-            "k" => RouteOutcome::Action(Action::ScrollBy { dx: 0, dy: -80 }),
-            "h" => RouteOutcome::Action(Action::ScrollBy { dx: -80, dy: 0 }),
-            "l" => RouteOutcome::Action(Action::ScrollBy { dx: 80, dy: 0 }),
-            "d" => RouteOutcome::Action(Action::ScrollBy { dx: 0, dy: 320 }),
-            "u" => RouteOutcome::Action(Action::ScrollBy { dx: 0, dy: -320 }),
-            "H" => RouteOutcome::Action(Action::GoBack),
-            "L" => RouteOutcome::Action(Action::GoForward),
-            "[" => RouteOutcome::Action(Action::FocusSlatDelta(-1)),
-            "]" => RouteOutcome::Action(Action::FocusSlatDelta(1)),
-            "{" => RouteOutcome::Action(Action::MoveSlatDelta(-1)),
-            "}" => RouteOutcome::Action(Action::MoveSlatDelta(1)),
-            "t" => RouteOutcome::Action(Action::ToggleLayoutMode),
-            "r" => RouteOutcome::Action(Action::CycleWidthPreset),
-            "o" => RouteOutcome::Action(Action::OpenOmnibar),
-            "O" => RouteOutcome::Action(Action::OpenOmnibarNewSlat),
-            "x" => RouteOutcome::Action(Action::CloseSlat),
-            "X" => RouteOutcome::Action(Action::ReopenClosedSlat),
-            "f" => RouteOutcome::Action(Action::EnterHintMode { new_slat: false }),
-            "F" => RouteOutcome::Action(Action::EnterHintMode { new_slat: true }),
-            "i" => RouteOutcome::Action(Action::EnterPassThrough),
-            "?" => RouteOutcome::Action(Action::ToggleHelp),
-            "Escape" => RouteOutcome::Action(Action::ExitToNormal),
-            _ => RouteOutcome::ForwardToPage,
+            _ => {
+                let default_bare = match key {
+                    "G" => Some(("scroll_bottom", Action::ScrollBottom)),
+                    "j" => Some(("scroll_down", Action::ScrollBy { dx: 0, dy: 80 })),
+                    "k" => Some(("scroll_up", Action::ScrollBy { dx: 0, dy: -80 })),
+                    "h" => Some(("scroll_left", Action::ScrollBy { dx: -80, dy: 0 })),
+                    "l" => Some(("scroll_right", Action::ScrollBy { dx: 80, dy: 0 })),
+                    "d" => Some(("scroll_half_down", Action::ScrollBy { dx: 0, dy: 320 })),
+                    "u" => Some(("scroll_half_up", Action::ScrollBy { dx: 0, dy: -320 })),
+                    "H" => Some(("go_back", Action::GoBack)),
+                    "L" => Some(("go_forward", Action::GoForward)),
+                    "[" => Some(("focus_prev_slat", Action::FocusSlatDelta(-1))),
+                    "]" => Some(("focus_next_slat", Action::FocusSlatDelta(1))),
+                    "{" => Some(("move_slat_left", Action::MoveSlatDelta(-1))),
+                    "}" => Some(("move_slat_right", Action::MoveSlatDelta(1))),
+                    "t" => Some(("toggle_layout_mode", Action::ToggleLayoutMode)),
+                    "r" => Some(("cycle_width_preset", Action::CycleWidthPreset)),
+                    "o" => Some(("open_omnibar", Action::OpenOmnibar)),
+                    "O" => Some(("open_omnibar_new_slat", Action::OpenOmnibarNewSlat)),
+                    "x" => Some(("close_slat", Action::CloseSlat)),
+                    "X" => Some(("reopen_closed_slat", Action::ReopenClosedSlat)),
+                    "f" => Some(("enter_hint_mode", Action::EnterHintMode { new_slat: false })),
+                    "F" => Some((
+                        "enter_hint_mode_new_slat",
+                        Action::EnterHintMode { new_slat: true },
+                    )),
+                    "i" => Some(("enter_pass_through", Action::EnterPassThrough)),
+                    "?" => Some(("toggle_help", Action::ToggleHelp)),
+                    "Escape" => return RouteOutcome::Action(Action::ExitToNormal),
+                    _ => None,
+                };
+                if let Some((action_id, action)) = default_bare
+                    && !self.overrides.is_action_rebound(action_id)
+                {
+                    RouteOutcome::Action(action)
+                } else {
+                    RouteOutcome::ForwardToPage
+                }
+            }
         }
     }
 
     fn route_cmd(&self, key: &str, mods: Modifiers) -> Option<Action> {
+        if let Some(action) = self.overrides.lookup_cmd(key, mods) {
+            return Some(action);
+        }
         let lower = key.to_ascii_lowercase();
-        match (lower.as_str(), mods.shift) {
-            ("escape", _) => Some(Action::ExitToNormal),
-            ("l", false) => Some(Action::OpenOmnibar),
-            ("k", false) => Some(Action::OpenSpaceSwitcher),
-            ("t", false) => Some(Action::NewSlat),
-            ("t", true) => Some(Action::ReopenClosedSlat),
-            ("w", false) => Some(Action::CloseSlat),
-            ("r", false) => Some(Action::Reload),
-            ("f", false) => Some(Action::OpenFind),
-            ("p", true) => Some(Action::OpenDeadboltPicker),
-            ("?", _) | ("/", true) => Some(Action::ToggleHelp),
-            (",", false) => Some(Action::ToggleSettings),
-            ("[", false) => Some(Action::FocusSlatDelta(-1)),
-            ("]", false) => Some(Action::FocusSlatDelta(1)),
-            ("{", true) | ("[", true) => Some(Action::MoveSlatDelta(-1)),
-            ("}", true) | ("]", true) => Some(Action::MoveSlatDelta(1)),
-            ("=", _) | ("+", _) => Some(Action::ZoomIn),
-            ("-", false) => Some(Action::ZoomOut),
-            ("0", false) => Some(Action::ZoomReset),
-            ("q", false) => Some(Action::Quit),
-            ("1", false) => Some(Action::SwitchSpace(1)),
-            ("2", false) => Some(Action::SwitchSpace(2)),
-            ("3", false) => Some(Action::SwitchSpace(3)),
-            ("4", false) => Some(Action::SwitchSpace(4)),
-            ("5", false) => Some(Action::SwitchSpace(5)),
-            ("6", false) => Some(Action::SwitchSpace(6)),
-            ("7", false) => Some(Action::SwitchSpace(7)),
-            ("8", false) => Some(Action::SwitchSpace(8)),
-            ("9", false) => Some(Action::SwitchSpace(9)),
-            _ => None,
+        let (action_id, action) = match (lower.as_str(), mods.shift) {
+            ("escape", _) => return Some(Action::ExitToNormal),
+            ("l", false) => ("open_omnibar_cmd", Action::OpenOmnibar),
+            ("k", false) => ("open_space_switcher", Action::OpenSpaceSwitcher),
+            ("t", false) => ("new_slat", Action::NewSlat),
+            ("t", true) => ("reopen_closed_slat_cmd", Action::ReopenClosedSlat),
+            ("w", false) => ("close_slat_cmd", Action::CloseSlat),
+            ("r", false) => ("reload", Action::Reload),
+            ("f", false) => ("open_find", Action::OpenFind),
+            ("p", true) => ("open_deadbolt_picker", Action::OpenDeadboltPicker),
+            ("?", _) | ("/", true) => ("toggle_help", Action::ToggleHelp),
+            (",", false) => ("toggle_settings", Action::ToggleSettings),
+            ("[", false) => return Some(Action::FocusSlatDelta(-1)),
+            ("]", false) => return Some(Action::FocusSlatDelta(1)),
+            ("{", true) | ("[", true) => return Some(Action::MoveSlatDelta(-1)),
+            ("}", true) | ("]", true) => return Some(Action::MoveSlatDelta(1)),
+            ("=", _) | ("+", _) => ("zoom_in", Action::ZoomIn),
+            ("-", false) => ("zoom_out", Action::ZoomOut),
+            ("0", false) => ("zoom_reset", Action::ZoomReset),
+            ("q", false) => return Some(Action::Quit),
+            ("1", false) => return Some(Action::SwitchSpace(1)),
+            ("2", false) => return Some(Action::SwitchSpace(2)),
+            ("3", false) => return Some(Action::SwitchSpace(3)),
+            ("4", false) => return Some(Action::SwitchSpace(4)),
+            ("5", false) => return Some(Action::SwitchSpace(5)),
+            ("6", false) => return Some(Action::SwitchSpace(6)),
+            ("7", false) => return Some(Action::SwitchSpace(7)),
+            ("8", false) => return Some(Action::SwitchSpace(8)),
+            ("9", false) => return Some(Action::SwitchSpace(9)),
+            _ => return None,
+        };
+        if self.overrides.is_action_rebound(action_id) {
+            None
+        } else {
+            Some(action)
         }
     }
 }
@@ -497,6 +523,37 @@ mod tests {
         assert_eq!(
             router.route(InputMode::SpaceManager, false, &KeyStroke::cmd("1")),
             RouteOutcome::Action(Action::SwitchSpace(1))
+        );
+    }
+
+    #[test]
+    fn rebinding_suppresses_old_default_and_activates_new_key() {
+        let mut overrides = KeymapOverrides::default();
+        overrides.set_binding("reload", "cmd+shift+r").unwrap();
+        overrides.set_binding("toggle_shield", "s").unwrap();
+
+        let mut router = KeyRouter::new(overrides);
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::cmd("r")),
+            RouteOutcome::ForwardToPage
+        );
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::cmd_shift("r")),
+            RouteOutcome::Action(Action::Reload)
+        );
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::bare("s")),
+            RouteOutcome::Action(Action::ToggleShield)
+        );
+
+        router.set_overrides(KeymapOverrides::default());
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::cmd("r")),
+            RouteOutcome::Action(Action::Reload)
+        );
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::bare("s")),
+            RouteOutcome::ForwardToPage
         );
     }
 }

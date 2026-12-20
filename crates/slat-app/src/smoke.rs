@@ -714,6 +714,7 @@ pub fn run_all() -> Result<(), String> {
         }
         for tab in [
             SettingsTab::Appearance,
+            SettingsTab::Keybindings,
             SettingsTab::Privacy,
             SettingsTab::Deadbolt,
             SettingsTab::General,
