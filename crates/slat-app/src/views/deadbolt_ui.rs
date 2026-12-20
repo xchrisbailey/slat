@@ -358,10 +358,10 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(header)
         .child(content);
 
-    el().key("deadbolt-picker-backdrop")
+    col()
+        .key("deadbolt-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(68.0)
-        .items_center()
+        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,

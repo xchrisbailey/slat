@@ -221,10 +221,10 @@ pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
         .child(body)
         .child(footer);
 
-    el().key("help-overlay-backdrop")
+    col()
+        .key("help-overlay-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(48.0)
-        .items_center()
+        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,

@@ -2967,6 +2967,11 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
             assert!(rt.state.omnibar.open);
+            let (ox, _oy) = rt.find("omnibar-dialog").expect("omnibar-dialog laid out");
+            assert!(
+                (ox - 1280.0 * 0.5).abs() < 2.0,
+                "omnibar should be horizontally centered at 640.0, got {ox}"
+            );
             assert!(rt.overflow_warnings().is_empty());
 
             rt.update(|app, _tx| {
@@ -3113,6 +3118,13 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.deadbolt_picker.open);
+        let (dx, dy) = rt
+            .find("deadbolt-picker-dialog")
+            .expect("deadbolt-picker-dialog laid out");
+        assert!(
+            (dx - 1280.0 * 0.5).abs() < 2.0 && (dy - 800.0 * 0.5).abs() < 2.0,
+            "deadbolt picker should be centered at (640, 400), got ({dx}, {dy})"
+        );
         assert!(matches!(
             rt.state.vault_status,
             VaultStatus::Locked {
@@ -3196,6 +3208,14 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.state.help_open);
             assert_eq!(rt.state.input_mode, InputMode::Help);
+            let (hx, hy) = rt
+                .find("help-overlay-dialog")
+                .expect("help-overlay-dialog laid out");
+            assert!(
+                (hx - size.0 * 0.5).abs() < 2.0 && (hy - size.1 * 0.5).abs() < 2.0,
+                "help overlay should be centered at {:?}, got ({hx}, {hy})",
+                (size.0 * 0.5, size.1 * 0.5)
+            );
             assert!(
                 rt.overflow_warnings().is_empty(),
                 "help overlay overflow at {size:?}: {:?}",
@@ -3219,6 +3239,14 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.state.help_open);
             assert_eq!(rt.state.input_mode, InputMode::Help);
+            let (hx, hy) = rt
+                .find("help-overlay-dialog")
+                .expect("help-overlay-dialog laid out");
+            assert!(
+                (hx - size.0 * 0.5).abs() < 2.0 && (hy - size.1 * 0.5).abs() < 2.0,
+                "help overlay should be centered at {:?}, got ({hx}, {hy})",
+                (size.0 * 0.5, size.1 * 0.5)
+            );
             assert!(
                 rt.overflow_warnings().is_empty(),
                 "help overlay via :help overflow at {size:?}: {:?}",
@@ -3338,6 +3366,14 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.state.passkey_prompt.open);
             assert_eq!(rt.state.input_mode, InputMode::PasskeyPrompt);
+            let (px, py) = rt
+                .find("passkey-prompt-dialog")
+                .expect("passkey-prompt-dialog laid out");
+            assert!(
+                (px - size.0 * 0.5).abs() < 2.0 && (py - size.1 * 0.5).abs() < 2.0,
+                "passkey prompt should be centered at {:?}, got ({px}, {py})",
+                (size.0 * 0.5, size.1 * 0.5)
+            );
             assert!(
                 rt.overflow_warnings().is_empty(),
                 "locked passkey prompt overflow at {size:?}: {:?}",
@@ -3671,6 +3707,14 @@ mod tests {
             assert!(rt.state.settings.open);
             assert_eq!(rt.state.input_mode, InputMode::Settings);
             assert_eq!(rt.state.settings.tab, SettingsTab::General);
+            let (sx, sy) = rt
+                .find("settings-dialog")
+                .expect("settings-dialog laid out");
+            assert!(
+                (sx - size.0 * 0.5).abs() < 2.0 && (sy - size.1 * 0.5).abs() < 2.0,
+                "settings dialog should be centered at {:?}, got ({sx}, {sy})",
+                (size.0 * 0.5, size.1 * 0.5)
+            );
             assert!(
                 rt.overflow_warnings().is_empty(),
                 "settings General tab overflow at {size:?}: {:?}",

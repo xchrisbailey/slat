@@ -755,10 +755,10 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
         .child(body)
         .child(footer);
 
-    el().key("settings-backdrop")
+    col()
+        .key("settings-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(48.0)
-        .items_center()
+        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,

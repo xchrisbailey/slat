@@ -510,10 +510,10 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
         .child(header)
         .child(content);
 
-    el().key("passkey-prompt-backdrop")
+    col()
+        .key("passkey-prompt-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(68.0)
-        .items_center()
+        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,

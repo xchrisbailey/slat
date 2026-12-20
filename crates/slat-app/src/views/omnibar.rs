@@ -307,7 +307,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(input)
         .child(list);
 
-    el().key("omnibar-backdrop")
+    col()
+        .key("omnibar-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .pt(68.0)
         .items_center()
