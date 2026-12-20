@@ -11,6 +11,57 @@ APP_DIR="$OUT_DIR/$APP_NAME"
 VERSION="158.0.7"
 BUNDLE_ID="dev.slat.engine"
 
+RELEASE_ENV="$ROOT_DIR/scripts/cef-release.env"
+
+resolve_custom_release_framework() {
+  if [[ "${SLAT_CEF_SKIP_DOWNLOAD:-0}" == "1" || ! -f "$RELEASE_ENV" ]]; then
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
+    return 1
+  fi
+  # shellcheck source=cef-release.env
+  source "$RELEASE_ENV"
+  local cache_root="$HOME/Library/Caches/slat/cef/$SLAT_CEF_RELEASE_TAG"
+  local fw_dir="$cache_root/Chromium Embedded Framework.framework"
+  local stamp_file="$cache_root/.sha256"
+
+  if [[ -d "$fw_dir" && -f "$stamp_file" ]] && [[ "$(cat "$stamp_file")" == "$SLAT_CEF_SHA256" ]]; then
+    echo "$fw_dir"
+    return 0
+  fi
+
+  local tmp_dir="$cache_root/.tmp-$$"
+  rm -rf "$tmp_dir"
+  mkdir -p "$cache_root" "$tmp_dir"
+  local archive="$tmp_dir/$SLAT_CEF_TARBALL_NAME"
+  echo "Downloading pinned slat-chromium framework ($SLAT_CEF_RELEASE_TAG)..." >&2
+  if ! curl -fsSL "$SLAT_CEF_TARBALL_URL" -o "$archive"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  local actual_sha
+  actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  if [[ "$actual_sha" != "$SLAT_CEF_SHA256" ]]; then
+    echo "error: SHA256 mismatch for $SLAT_CEF_TARBALL_NAME (expected $SLAT_CEF_SHA256, got $actual_sha)" >&2
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  rm -rf "$fw_dir"
+  if ! zstd -dc "$archive" | tar -C "$tmp_dir" -xf - || [[ ! -d "$tmp_dir/Chromium Embedded Framework.framework" ]]; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  mv "$tmp_dir/Chromium Embedded Framework.framework" "$fw_dir"
+  printf '%s\n' "$SLAT_CEF_SHA256" >"$stamp_file"
+  rm -rf "$tmp_dir"
+  echo "$fw_dir"
+  return 0
+}
+
 resolve_cef_framework() {
   if [[ -n "${CEF_PATH:-}" ]]; then
     if [[ -d "$CEF_PATH/Chromium Embedded Framework.framework" ]]; then
@@ -21,6 +72,10 @@ resolve_cef_framework() {
       echo "$CEF_PATH/Release/Chromium Embedded Framework.framework"
       return 0
     fi
+  fi
+
+  if resolve_custom_release_framework; then
+    return 0
   fi
 
   local cached="$HOME/Library/Application Support/co.anomaly.opencode/browser-engine/cef/158.0.7/Chromium Embedded Framework.framework"
@@ -129,10 +184,16 @@ FRAMEWORK_DST="$APP_DIR/Contents/Frameworks/Chromium Embedded Framework.framewor
 cp -R "$FRAMEWORK_SRC" "$FRAMEWORK_DST"
 
 # Trim optional SwiftShader fallback and non-English locales to keep bundle lean.
-rm -f "$FRAMEWORK_DST/Libraries/libvk_swiftshader.dylib" "$FRAMEWORK_DST/Libraries/vk_swiftshader_icd.json"
-if [[ -d "$FRAMEWORK_DST/Resources" ]]; then
-  find "$FRAMEWORK_DST/Resources" -maxdepth 1 -type d -name "*.lproj" ! -name "en.lproj" ! -name "en_US.lproj" -exec rm -rf {} +
-fi
+for lib_dir in "$FRAMEWORK_DST/Libraries" "$FRAMEWORK_DST/Versions/A/Libraries"; do
+  if [[ -d "$lib_dir" && ! -L "$lib_dir" ]]; then
+    rm -f "$lib_dir/libvk_swiftshader.dylib" "$lib_dir/vk_swiftshader_icd.json"
+  fi
+done
+for res_dir in "$FRAMEWORK_DST/Resources" "$FRAMEWORK_DST/Versions/A/Resources"; do
+  if [[ -d "$res_dir" && ! -L "$res_dir" ]]; then
+    find "$res_dir" -maxdepth 1 -type d -name "*.lproj" ! -name "en.lproj" ! -name "en_US.lproj" -exec rm -rf {} +
+  fi
+done
 
 HELPERS=(
   "Helper"
