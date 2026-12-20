@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, Mods, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use slat_deadbolt::{PasskeySummary, PasskeyVerify, VaultStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +131,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                 .py(2.0)
                 .radius(4.0)
                 .shrink_by(0.0)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.cancel_passkey_prompt();
                 })
                 .child(text("×").font(title_style).color(palette.fg_subtle)),
@@ -232,7 +232,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .radius(6.0)
                                 .shrink_by(0.0)
                                 .fill(palette.accent)
-                                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.confirm_passkey_prompt();
                                 })
                                 .child(text(primary_label).font(body_style).color(palette.hint_fg)),
@@ -246,7 +246,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .shrink_by(0.0)
                                 .fill(palette.well)
                                 .border(1.0, palette.border)
-                                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.fallback_passkey_prompt();
                                 })
                                 .child(text("Browser").font(mono_style).color(palette.fg_muted)),
@@ -260,7 +260,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .shrink_by(0.0)
                                 .fill(palette.well)
                                 .border(1.0, palette.border)
-                                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.cancel_passkey_prompt();
                                 })
                                 .child(text("Cancel (Esc)").font(mono_style).color(palette.fg)),
@@ -297,12 +297,9 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                             .shrink_by(0.0)
                                             .fill(palette.well)
                                             .border(1.0, palette.border)
-                                            .on_press_with(
-                                                Mods::NONE,
-                                                |app: &mut SlatApp, _tx: &mut Tx| {
-                                                    app.fallback_passkey_prompt();
-                                                },
-                                            )
+                                            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                                                app.fallback_passkey_prompt();
+                                            })
                                             .child(
                                                 text("Use Browser WebAuthn")
                                                     .font(mono_style)
@@ -318,12 +315,9 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                             .shrink_by(0.0)
                                             .fill(palette.well)
                                             .border(1.0, palette.border)
-                                            .on_press_with(
-                                                Mods::NONE,
-                                                |app: &mut SlatApp, _tx: &mut Tx| {
-                                                    app.cancel_passkey_prompt();
-                                                },
-                                            )
+                                            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                                                app.cancel_passkey_prompt();
+                                            })
                                             .child(
                                                 text("Cancel (Esc)")
                                                     .font(mono_style)
@@ -371,13 +365,10 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                     } else {
                                         Color::TRANSPARENT
                                     })
-                                    .on_press_with(
-                                        Mods::NONE,
-                                        move |app: &mut SlatApp, _tx: &mut Tx| {
-                                            app.passkey_prompt.selected = idx;
-                                            app.trigger_passkey_get_ref(&pk_ref);
-                                        },
-                                    )
+                                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                                        app.passkey_prompt.selected = idx;
+                                        app.trigger_passkey_get_ref(&pk_ref);
+                                    })
                                     .child(
                                         col()
                                             .grow(1.0)
@@ -449,7 +440,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .radius(6.0)
                                 .shrink_by(0.0)
                                 .fill(palette.accent)
-                                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.trigger_deadbolt_unlock();
                                 })
                                 .child(text(btn_label).font(body_style).color(palette.hint_fg)),
@@ -463,7 +454,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 .shrink_by(0.0)
                                 .fill(palette.well)
                                 .border(1.0, palette.border)
-                                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.cancel_passkey_prompt();
                                 })
                                 .child(text("Cancel (Esc)").font(mono_style).color(palette.fg)),

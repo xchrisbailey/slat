@@ -3804,4 +3804,52 @@ mod tests {
             assert_eq!(rt.state.input_mode, InputMode::Normal);
         }
     }
+
+    #[test]
+    fn headless_ui_pointer_clicks_work_in_settings_and_space_rail() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slat-clicks.db");
+        let cfg_path = tmp.path().join("config.toml");
+        let mut app = make_test_app(&db_path);
+        app.set_config_path(Some(cfg_path.clone()));
+
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+
+        rt.click("settings-pill");
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.input_mode, InputMode::Settings);
+
+        rt.click("settings-theme-dark");
+        assert_eq!(rt.state.config.theme, ThemeMode::Dark);
+
+        rt.click("settings-search-kagi");
+        assert_eq!(
+            rt.state.config.search_engine_url,
+            "https://kagi.com/search?q={query}"
+        );
+
+        rt.click("settings-tab-privacy");
+        assert_eq!(rt.state.settings.tab, SettingsTab::Privacy);
+
+        rt.click("settings-auto-filters-toggle");
+        assert!(rt.state.config.auto_update_filters);
+
+        rt.click("settings-tab-deadbolt");
+        assert_eq!(rt.state.settings.tab, SettingsTab::Deadbolt);
+
+        rt.click("settings-close-btn");
+        assert!(!rt.state.settings.open);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        rt.click("help-pill");
+        assert!(rt.state.help_open);
+        assert_eq!(rt.state.input_mode, InputMode::Help);
+
+        rt.click("help-close-btn");
+        assert!(!rt.state.help_open);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+    }
 }

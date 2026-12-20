@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, Mods, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 struct BindingSection {
     title: &'static str,
@@ -151,7 +151,7 @@ pub fn view(palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
                 .shrink_by(0.0)
                 .fill(palette.well)
                 .border(1.0, palette.border)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.close_help();
                 })
                 .child(text("×").font(mono_style).color(palette.fg_muted)),

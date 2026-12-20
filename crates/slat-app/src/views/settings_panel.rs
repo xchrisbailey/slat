@@ -3,8 +3,8 @@
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
 use rune::{
-    Color, El, Family, Key, KeyEvent, Mods, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
-    text, text_input,
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
 };
 use slat_core::ThemeMode;
 use slat_deadbolt::VaultStatus;
@@ -100,7 +100,7 @@ fn choice_chip(
                 palette.border
             },
         )
-        .on_press_with(Mods::NONE, on_press)
+        .on_press(on_press)
         .child(text(label).font(badge_style).color(if active {
             palette.fg
         } else {
@@ -135,7 +135,7 @@ fn action_button(
                 palette.border
             },
         )
-        .on_press_with(Mods::NONE, on_press)
+        .on_press(on_press)
         .child(text(label).font(btn_style).color(if primary {
             palette.hint_fg
         } else {
@@ -621,7 +621,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
                 .shrink_by(0.0)
                 .fill(palette.well)
                 .border(1.0, palette.border)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.close_settings();
                 })
                 .child(text("×").font(mono_style).color(palette.fg_muted)),
@@ -666,7 +666,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
                             Color::TRANSPARENT
                         },
                     )
-                    .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                         app.set_settings_tab(tab);
                     })
                     .child(text(tab.label()).font(nav_style).color(if active {

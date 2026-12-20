@@ -75,7 +75,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                 palette.rail_bg
             })
             .border_sides([0.0, 0.0, 1.0, 0.0], palette.border)
-            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                 app.focus_slat(sid);
             })
             .child(
@@ -148,7 +148,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     .radius(4.0)
                     .shrink_by(0.0)
                     .fill(palette.well)
-                    .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                         app.focus_slat(sid);
                         app.dispatch_action(Action::OpenDeadboltPicker);
                     })
@@ -161,7 +161,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     .py(1.0)
                     .radius(4.0)
                     .shrink_by(0.0)
-                    .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                         app.close_slat_by_id(sid);
                     })
                     .child(text("×").font(title_style).color(palette.fg_subtle)),

@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{El, Family, Mods, TextStyle, Tx, col, el, row, text};
+use rune::{El, Family, TextStyle, Tx, col, el, row, text};
 
 pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
     let title_style = TextStyle::new(12.0, 550.0).family(Family::Sans);
@@ -75,7 +75,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
                         .px(5.0)
                         .py(2.0)
                         .shrink_by(0.0)
-                        .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                        .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                             app.downloads.retain(|d| d.download_id != id);
                         })
                         .child(text("×").font(title_style).color(palette.fg_subtle)),

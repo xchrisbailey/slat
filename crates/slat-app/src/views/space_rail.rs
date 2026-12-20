@@ -2,7 +2,7 @@
 
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, Mods, TextStyle, Tx, el, row, text};
+use rune::{Color, El, Family, TextStyle, Tx, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode};
 use slat_deadbolt::VaultStatus;
 
@@ -43,7 +43,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                     palette.border
                 },
             )
-            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                 app.switch_space_id(sid);
             })
             .child(
@@ -89,7 +89,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .shrink_by(0.0)
         .fill(palette.surface)
         .border(1.0, palette.border)
-        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.dispatch_action(Action::ToggleLayoutMode);
         })
         .child(text(layout_label).font(badge_style).color(palette.fg));
@@ -116,7 +116,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .shrink_by(0.0)
         .fill(palette.surface)
         .border(1.0, palette.border)
-        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.dispatch_action(Action::OpenDeadboltPicker);
         })
         .child(text(vault_text).font(badge_style).color(vault_color));
@@ -163,7 +163,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 palette.border
             },
         )
-        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.toggle_settings();
         })
         .child(
@@ -197,7 +197,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 palette.border
             },
         )
-        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.toggle_help();
         })
         .child(text("?").font(badge_style).color(if state.help_open {

@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{El, Family, Key, KeyEvent, Mods, TextStyle, Tx, el, row, text, text_input};
+use rune::{El, Family, Key, KeyEvent, TextStyle, Tx, el, row, text, text_input};
 use slat_ipc::HostMsg;
 
 fn send_find(app: &mut SlatApp, forward: bool) {
@@ -91,7 +91,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .fill(palette.well)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     send_find(app, false);
                 })
                 .child(text("↑").font(badge_style).color(palette.fg)),
@@ -103,7 +103,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .fill(palette.well)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     send_find(app, true);
                 })
                 .child(text("↓").font(badge_style).color(palette.fg)),
@@ -114,7 +114,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
                 .px(6.0)
                 .py(2.0)
                 .radius(4.0)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     close_find(app);
                 })
                 .child(text("×").font(body_style).color(palette.fg_subtle)),

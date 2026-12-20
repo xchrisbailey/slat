@@ -3,8 +3,7 @@
 use crate::state::{OmnibarMode, SlatApp};
 use crate::theme::ThemePalette;
 use rune::{
-    Color, El, Family, Key, KeyEvent, Mods, ScrollSpec, TextStyle, Tx, col, el, row, text,
-    text_input,
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input,
 };
 
 #[derive(Debug, Clone)]
@@ -246,7 +245,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                     app.omnibar.selected = idx;
                     match &entry_clone {
                         OmnibarEntry::History { url, .. } => app.submit_omnibar(url),

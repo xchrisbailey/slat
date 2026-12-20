@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, Mods, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use slat_core::InputMode;
 use slat_deadbolt::{LoginSummary, VaultStatus};
 
@@ -68,7 +68,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                 .px(6.0)
                 .py(2.0)
                 .radius(4.0)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.close_deadbolt_picker();
                 })
                 .child(text("×").font(title_style).color(palette.fg_subtle)),
@@ -152,7 +152,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             } else {
                                 Color::TRANSPARENT
                             })
-                            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                                 app.deadbolt_picker.selected = idx;
                                 app.trigger_conditional_passkey_fill(&pk_ref);
                             })
@@ -207,7 +207,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             } else {
                                 Color::TRANSPARENT
                             })
-                            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                                 app.deadbolt_picker.selected = row_idx;
                                 app.trigger_deadbolt_fill(&login_ref, false);
                             })
@@ -254,7 +254,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                         .radius(6.0)
                         .fill(palette.well)
                         .border(1.0, palette.border)
-                        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                             app.trigger_deadbolt_generate();
                         })
                         .child(
@@ -271,7 +271,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                         .radius(6.0)
                         .fill(palette.well)
                         .border(1.0, palette.border)
-                        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                             if let Some(login) =
                                 app.deadbolt_picker.logins.get(app.deadbolt_picker.selected)
                             {
@@ -307,7 +307,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             .py(7.0)
                             .radius(6.0)
                             .fill(palette.accent)
-                            .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                 app.trigger_deadbolt_unlock();
                             })
                             .child(
@@ -423,7 +423,7 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
                 .radius(5.0)
                 .shrink_by(0.0)
                 .fill(palette.accent)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.confirm_save_login_banner();
                 })
                 .child(
@@ -444,7 +444,7 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
                 .radius(5.0)
                 .shrink_by(0.0)
                 .fill(palette.well)
-                .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.save_banner = None;
                     if app.input_mode == InputMode::DeadboltPicker && !app.deadbolt_picker.open {
                         app.input_mode = InputMode::Normal;
