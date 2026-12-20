@@ -176,7 +176,7 @@ wrap_client! {
 
 fn apply_pref_entry(ctx: &RequestContext, name: &str, value: PrefValue) {
     let pref_name = CefString::from(name);
-    if ctx.can_set_preference(Some(&pref_name)) == 0 {
+    if ctx.has_preference(Some(&pref_name)) == 0 || ctx.can_set_preference(Some(&pref_name)) == 0 {
         return;
     }
     let Some(mut cef_val) = value_create() else {
@@ -194,7 +194,7 @@ fn apply_pref_entry(ctx: &RequestContext, name: &str, value: PrefValue) {
             let _ = cef_val.set_string(Some(&cef_s));
         }
     }
-    let mut error = CefString::default();
+    let mut error = CefString::from("");
     let ok = ctx.set_preference(Some(&pref_name), Some(&mut cef_val), Some(&mut error));
     if ok == 0 {
         eprintln!("slat-engine: failed setting pref {name}: {error}");
