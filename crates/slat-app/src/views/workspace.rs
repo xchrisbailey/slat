@@ -3,7 +3,7 @@
 use crate::engine_host::{pointer_event_to_host_msg, rune_mods_to_ipc, wheel_event_to_host_msg};
 use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use crate::views::{deadbolt_ui, hint_overlay};
+use crate::views::{chrome, deadbolt_ui, hint_overlay};
 use rune::{
     Align, Color, Drag, El, Family, MagnifyEvent, Mods, Phase, PointerEvent, SurfaceFit, Tx,
     WheelEvent, col, el, row, text,
@@ -16,7 +16,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
     let (rects, pagination_pill) = state.active_layout_rects(vw, vh);
     let space = state.workspace.active_space();
     let title_style = palette.text_style(12.0, 500.0, Family::Sans);
-    let badge_style = palette.text_style(10.5, 600.0, Family::Mono);
+    let compact_style = palette.text_style(11.0, 500.0, Family::Sans);
+    let badge_style = palette.text_style(10.5, 550.0, Family::Mono);
 
     let mut canvas = el()
         .key("workspace-canvas")
@@ -60,13 +61,33 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             slat.title.clone()
         };
 
+        let proto_indicator = if is_https {
+            chrome::status_dot(
+                if rect.focused {
+                    palette.success
+                } else {
+                    palette.fg_subtle
+                },
+                6.0,
+            )
+            .key(format!("slat-proto-{}", sid.0))
+        } else {
+            el().key(format!("slat-proto-{}", sid.0))
+                .px(5.0)
+                .py(1.0)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(palette.warning_soft)
+                .child(text("HTTP").font(badge_style).color(palette.warning))
+        };
+
         let header = row()
             .key(format!("slat-header-{}", sid.0))
             .w_full()
             .h(SLAT_HEADER_HEIGHT)
             .shrink_by(0.0)
-            .px(8.0)
-            .gap(6.0)
+            .px(10.0)
+            .gap(7.0)
             .center_y()
             .clip_soft(0.0)
             .fill(if rect.focused {
@@ -74,36 +95,16 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             } else {
                 palette.rail_bg
             })
-            .border_sides([0.0, 0.0, 1.0, 0.0], palette.border)
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.border_subtle)
             .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                 app.focus_slat(sid);
             })
-            .child(
-                el().key(format!("slat-proto-{}", sid.0))
-                    .px(5.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .shrink_by(0.0)
-                    .fill(if is_https {
-                        palette.accent_soft
-                    } else {
-                        palette.warning_soft
-                    })
-                    .child(
-                        text(if is_https { "HTTPS" } else { "HTTP" })
-                            .font(badge_style)
-                            .color(if is_https {
-                                palette.accent
-                            } else {
-                                palette.warning
-                            }),
-                    ),
-            )
+            .child(proto_indicator)
             .child(
                 row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(6.0)
+                    .gap(5.0)
                     .center_y()
                     .clip_x()
                     .child(
@@ -117,10 +118,18 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                             .truncate(),
                     )
                     .children((!host.is_empty()).then(|| {
-                        text(host)
-                            .font(badge_style)
-                            .color(palette.fg_subtle)
-                            .truncate()
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .min_w(0.0)
+                            .clip_x()
+                            .child(text("·").font(title_style).color(palette.fg_subtle))
+                            .child(
+                                text(host)
+                                    .font(badge_style)
+                                    .color(palette.fg_subtle)
+                                    .truncate(),
+                            )
                     })),
             )
             .children(
@@ -129,38 +138,48 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             )
             .children((slat.blocked_count > 0).then(|| {
                 el().key(format!("slat-shield-{}", sid.0))
-                    .px(5.0)
+                    .px(7.0)
                     .py(1.0)
-                    .radius(4.0)
+                    .radius(999.0)
                     .shrink_by(0.0)
-                    .fill(palette.pill_bg)
+                    .fill(palette.well)
                     .child(
                         text(format!("{} blocked", slat.blocked_count))
                             .font(badge_style)
-                            .color(palette.pill_fg),
+                            .color(palette.fg_muted),
                     )
             }))
             .child(
                 el().key(format!("slat-key-{}", sid.0))
                     .role("button")
-                    .px(5.0)
-                    .py(1.0)
-                    .radius(4.0)
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
                     .shrink_by(0.0)
-                    .fill(palette.well)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .press_scale(0.94)
                     .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                         app.focus_slat(sid);
                         app.dispatch_action(Action::OpenDeadboltPicker);
                     })
-                    .child(text("Key").font(badge_style).color(palette.fg_muted)),
+                    .child(text("Key").font(compact_style).color(palette.fg_muted)),
             )
             .child(
                 el().key(format!("slat-close-{}", sid.0))
                     .role("button")
-                    .px(5.0)
-                    .py(1.0)
-                    .radius(4.0)
+                    .size(22.0, 22.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
                     .shrink_by(0.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .press_scale(0.94)
                     .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                         app.close_slat_by_id(sid);
                     })
@@ -173,15 +192,17 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             .key(format!("slat-card-{}", sid.0))
             .pin(Some(rect.x), Some(rect.y), None, None)
             .size(rect.width.max(1.0), rect.height.max(1.0))
+            .continuous_corners()
             .radius(palette.slat_radius)
             .clip_rounded(palette.slat_radius)
             .fill(palette.surface)
+            .box_shadow(palette.slat_shadow(rect.focused))
             .border(
-                if rect.focused { 1.5 } else { 1.0 },
+                1.0,
                 if rect.focused {
                     palette.border_focus
                 } else {
-                    palette.border
+                    palette.border_subtle
                 },
             )
             .child(header);
@@ -203,16 +224,16 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
     }
 
     if let Some(pill) = pagination_pill {
-        canvas = canvas.child(
+        let pill_el = chrome::apply_floating_surface(
             el().key("tile-pagination-pill")
-                .pin(None, Some(10.0), Some(14.0), None)
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
+                .pin(None, Some(12.0), Some(14.0), None)
+                .px(10.0)
+                .py(5.0)
                 .child(text(pill).font(badge_style).color(palette.fg_muted)),
+            palette,
+            999.0,
         );
+        canvas = canvas.child(pill_el);
     }
 
     canvas

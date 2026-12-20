@@ -2,7 +2,7 @@
 
 use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{El, Family, el, row, text};
+use rune::{El, Family, Shadow, el, oklcha, row, text};
 use slat_core::SlatRect;
 
 /// Renders matched and candidate home-row hint badges clamped within the focused Slat's bounds.
@@ -15,6 +15,14 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
     let surface_top = focused_rect.y + SLAT_HEADER_HEIGHT;
     let surface_h = (focused_rect.height - SLAT_HEADER_HEIGHT).max(24.0);
     let surface_w = focused_rect.width.max(32.0);
+    let badge_shadow = Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 4.0,
+        spread: 0.0,
+        color: oklcha(0.0, 0.0, 0.0, 0.28),
+        inset: false,
+    };
 
     let mut overlay = el()
         .key("hint-overlay")
@@ -37,10 +45,12 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
             .pin(Some(x), Some(y), None, None)
             .h(est_h)
             .px(5.0)
-            .radius(4.0)
+            .radius(5.0)
+            .continuous_corners()
             .center_y()
             .fill(palette.hint_bg)
-            .border(1.0, palette.hint_fg);
+            .border(1.0, palette.hint_fg)
+            .box_shadow(badge_shadow);
 
         if !matched.is_empty() {
             badge = badge.child(

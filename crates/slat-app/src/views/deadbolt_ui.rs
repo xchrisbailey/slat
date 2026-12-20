@@ -2,6 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
+use crate::views::chrome;
 use rune::{Color, El, Family, ScrollSpec, Tx, col, el, row, text};
 use slat_core::InputMode;
 use slat_deadbolt::{LoginSummary, VaultStatus};
@@ -31,15 +32,20 @@ pub struct SaveLoginBanner {
 }
 
 pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
-    let title_style = palette.text_style(13.5, 600.0, Family::Sans);
-    let body_style = palette.text_style(12.5, 450.0, Family::Sans);
+    let title_style = palette.title_style(14.5);
+    let body_style = palette.text_style(12.5, 500.0, Family::Sans);
+    let btn_style = palette.text_style(11.5, 600.0, Family::Sans);
     let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
+    let pill_style = palette.text_style(10.0, 600.0, Family::Sans);
 
     let picker = &state.deadbolt_picker;
     let header = row()
+        .key("deadbolt-picker-header")
         .w_full()
         .min_w(0.0)
-        .justify_between()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
         .center_y()
         .child(
             col()
@@ -62,27 +68,29 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                     .truncate(),
                 ),
         )
-        .child(
-            el().key("deadbolt-picker-close")
-                .role("button")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    app.close_deadbolt_picker();
-                })
-                .child(text("×").font(title_style).color(palette.fg_subtle)),
-        );
+        .child(chrome::close_button(
+            "deadbolt-picker-close",
+            palette,
+            |app, _tx| app.close_deadbolt_picker(),
+        ));
 
-    let mut content = col().w_full().gap(8.0);
+    let mut content = col()
+        .key("deadbolt-picker-content")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0);
 
     match &state.vault_status {
         VaultStatus::Ready => {
             if let Some(ref err) = picker.error {
                 content = content.child(
-                    el().w_full()
-                        .padding(8.0)
-                        .radius(6.0)
+                    el().key("deadbolt-picker-err")
+                        .w_full()
+                        .padding(9.0)
+                        .radius(8.0)
+                        .continuous_corners()
                         .fill(palette.danger_soft)
                         .child(
                             text(err.clone())
@@ -103,15 +111,19 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
 
             if picker.loading {
                 content = content.child(
-                    text("Loading logins...")
-                        .font(body_style)
-                        .color(palette.fg_muted),
+                    el().key("deadbolt-picker-loading").child(
+                        text("Loading logins...")
+                            .font(body_style)
+                            .color(palette.fg_muted),
+                    ),
                 );
             } else if total_entries == 0 {
                 content = content.child(
-                    text("No saved logins for this origin")
-                        .font(body_style)
-                        .color(palette.fg_muted),
+                    el().key("deadbolt-picker-empty").child(
+                        text("No saved logins for this origin")
+                            .font(body_style)
+                            .color(palette.fg_muted),
+                    ),
                 );
             } else {
                 let mut list = col()
@@ -135,50 +147,53 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                         Some(date) => format!("{} · {}", pk.vault, date),
                         None => pk.vault.clone(),
                     };
+                    let mut item = row()
+                        .key(format!("deadbolt-passkey-{idx}"))
+                        .role("option")
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .continuous_corners()
+                        .center_y()
+                        .clip_soft(0.0)
+                        .press_scale(0.99);
+                    if is_sel {
+                        item = item.fill(palette.surface_active);
+                    } else {
+                        item = item
+                            .fill(Color::TRANSPARENT)
+                            .hover_fill(palette.surface_hover)
+                            .press_fill(palette.surface_press);
+                    }
                     list = list.child(
-                        row()
-                            .key(format!("deadbolt-passkey-{idx}"))
-                            .role("option")
-                            .w_full()
-                            .min_w(0.0)
-                            .px(10.0)
-                            .py(7.0)
-                            .gap(8.0)
-                            .radius(6.0)
-                            .center_y()
-                            .clip_soft(0.0)
-                            .fill(if is_sel {
-                                palette.surface_active
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
-                                app.deadbolt_picker.selected = idx;
-                                app.trigger_conditional_passkey_fill(&pk_ref);
-                            })
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(1.0)
-                                    .child(
-                                        text(title).font(body_style).color(palette.fg).truncate(),
-                                    )
-                                    .child(
-                                        text(sub_label)
-                                            .font(mono_style)
-                                            .color(palette.fg_muted)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                el().px(5.0)
-                                    .py(1.0)
-                                    .radius(4.0)
-                                    .shrink_by(0.0)
-                                    .fill(palette.pill_bg)
-                                    .child(text("PASSKEY").font(mono_style).color(palette.pill_fg)),
-                            ),
+                        item.on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                            app.deadbolt_picker.selected = idx;
+                            app.trigger_conditional_passkey_fill(&pk_ref);
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(text(title).font(body_style).color(palette.fg).truncate())
+                                .child(
+                                    text(sub_label)
+                                        .font(mono_style)
+                                        .color(palette.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            el().px(7.0)
+                                .py(2.0)
+                                .radius(999.0)
+                                .shrink_by(0.0)
+                                .fill(palette.pill_bg)
+                                .child(text("PASSKEY").font(pill_style).color(palette.pill_fg)),
+                        ),
                     );
                 }
 
@@ -190,87 +205,101 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                         .username
                         .clone()
                         .unwrap_or_else(|| login.vault.clone());
+                    let mut item = row()
+                        .key(format!("deadbolt-login-{login_idx}"))
+                        .role("option")
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .continuous_corners()
+                        .center_y()
+                        .clip_soft(0.0)
+                        .press_scale(0.99);
+                    if is_sel {
+                        item = item.fill(palette.surface_active);
+                    } else {
+                        item = item
+                            .fill(Color::TRANSPARENT)
+                            .hover_fill(palette.surface_hover)
+                            .press_fill(palette.surface_press);
+                    }
                     list = list.child(
-                        row()
-                            .key(format!("deadbolt-login-{login_idx}"))
-                            .role("option")
-                            .w_full()
-                            .min_w(0.0)
-                            .px(10.0)
-                            .py(7.0)
-                            .gap(8.0)
-                            .radius(6.0)
-                            .center_y()
-                            .clip_soft(0.0)
-                            .fill(if is_sel {
-                                palette.surface_active
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
-                                app.deadbolt_picker.selected = row_idx;
-                                app.trigger_deadbolt_fill(&login_ref, false);
-                            })
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(1.0)
-                                    .child(
-                                        text(login.title.clone())
-                                            .font(body_style)
-                                            .color(palette.fg)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(sub_label)
-                                            .font(mono_style)
-                                            .color(palette.fg_muted)
-                                            .truncate(),
-                                    ),
-                            )
-                            .children(login.has_otp.then(|| {
-                                el().px(5.0)
-                                    .py(1.0)
-                                    .radius(4.0)
-                                    .shrink_by(0.0)
-                                    .fill(palette.pill_bg)
-                                    .child(text("OTP").font(mono_style).color(palette.pill_fg))
-                            })),
+                        item.on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                            app.deadbolt_picker.selected = row_idx;
+                            app.trigger_deadbolt_fill(&login_ref, false);
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(login.title.clone())
+                                        .font(body_style)
+                                        .color(palette.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(sub_label)
+                                        .font(mono_style)
+                                        .color(palette.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .children(login.has_otp.then(|| {
+                            el().px(7.0)
+                                .py(2.0)
+                                .radius(999.0)
+                                .shrink_by(0.0)
+                                .fill(palette.pill_bg)
+                                .child(text("OTP").font(pill_style).color(palette.pill_fg))
+                        })),
                     );
                 }
                 content = content.child(list);
             }
 
             let actions_row = row()
+                .key("deadbolt-actions")
                 .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(
                     el().key("deadbolt-generate-btn")
                         .role("button")
-                        .px(8.0)
-                        .py(5.0)
-                        .radius(6.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .continuous_corners()
                         .fill(palette.well)
-                        .border(1.0, palette.border)
+                        .border(1.0, palette.border_subtle)
+                        .hover_fill(palette.surface_hover)
+                        .press_fill(palette.surface_press)
+                        .press_scale(0.96)
                         .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                             app.trigger_deadbolt_generate();
                         })
                         .child(
                             text("Generate password (g)")
-                                .font(mono_style)
+                                .font(btn_style)
                                 .color(palette.fg),
                         ),
                 )
                 .children((!picker.logins.is_empty()).then(|| {
                     el().key("deadbolt-copy-otp-btn")
                         .role("button")
-                        .px(8.0)
-                        .py(5.0)
-                        .radius(6.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .continuous_corners()
                         .fill(palette.well)
-                        .border(1.0, palette.border)
+                        .border(1.0, palette.border_subtle)
+                        .hover_fill(palette.surface_hover)
+                        .press_fill(palette.surface_press)
+                        .press_scale(0.96)
                         .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                             if let Some(login) =
                                 app.deadbolt_picker.logins.get(app.deadbolt_picker.selected)
@@ -279,7 +308,7 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                                 app.trigger_deadbolt_fill(&lref, true);
                             }
                         })
-                        .child(text("Copy OTP (c)").font(mono_style).color(palette.fg))
+                        .child(text("Copy OTP (c)").font(btn_style).color(palette.fg))
                 }));
             content = content.child(actions_row);
         }
@@ -291,8 +320,9 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
             };
             content = content.child(
                 col()
+                    .key("deadbolt-locked")
                     .w_full()
-                    .gap(8.0)
+                    .gap(10.0)
                     .child(
                         text("Deadbolt vault is locked. Unlock via Deadbolt (passphrases stay in Deadbolt).")
                             .font(body_style)
@@ -305,14 +335,18 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             .role("button")
                             .px(12.0)
                             .py(7.0)
-                            .radius(6.0)
+                            .radius(7.0)
+                            .continuous_corners()
                             .fill(palette.accent)
+                            .hover_brightness(1.06)
+                            .press_brightness(0.94)
+                            .press_scale(0.96)
                             .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                 app.trigger_deadbolt_unlock();
                             })
                             .child(
                                 text(btn_label)
-                                    .font(title_style)
+                                    .font(btn_style)
                                     .color(palette.accent_fg),
                             ),
                     ),
@@ -320,60 +354,58 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
         }
         VaultStatus::NotRunning => {
             content = content.child(
-                text("Deadbolt daemon is not running. Launch Deadbolt to enable autofill.")
-                    .font(body_style)
-                    .color(palette.fg_muted)
-                    .w_full()
-                    .wrap(),
+                el().key("deadbolt-offline").child(
+                    text("Deadbolt daemon is not running. Launch Deadbolt to enable autofill.")
+                        .font(body_style)
+                        .color(palette.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
             );
         }
         VaultStatus::ProtocolMismatch { expected, found } => {
             content = content.child(
-                text(format!(
-                    "Deadbolt protocol mismatch (expected v{expected}, found v{found})."
-                ))
-                .font(body_style)
-                .color(palette.danger)
-                .w_full()
-                .wrap(),
+                el().key("deadbolt-mismatch").child(
+                    text(format!(
+                        "Deadbolt protocol mismatch (expected v{expected}, found v{found})."
+                    ))
+                    .font(body_style)
+                    .color(palette.danger)
+                    .w_full()
+                    .wrap(),
+                ),
             );
         }
     }
 
-    let dialog = col()
-        .key("deadbolt-picker-dialog")
-        .role("dialog")
-        .w(440.0)
-        .max_w(440.0)
-        .max_h(380.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_focus)
-        .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
-            app.close_deadbolt_picker();
-        })
-        .child(header)
-        .child(content);
+    let dialog = chrome::apply_modal_surface(
+        col()
+            .key("deadbolt-picker-dialog")
+            .role("dialog")
+            .w(440.0)
+            .max_w(440.0)
+            .max_h(390.0)
+            .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
+                app.close_deadbolt_picker();
+            })
+            .child(header)
+            .child(chrome::hairline_h(palette))
+            .child(content),
+        palette,
+    );
 
     col()
         .key("deadbolt-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.35,
-        })
+        .fill(palette.scrim)
         .child(dialog)
 }
 
 /// Non-blocking top banner rendered inside a Slat when `LoginSubmitted` finds a new/changed credential.
 pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> El {
     let title_style = palette.text_style(12.0, 600.0, Family::Sans);
+    let btn_style = palette.text_style(11.5, 600.0, Family::Sans);
     let mono_style = palette.text_style(11.0, 450.0, Family::Mono);
     let action_label = if banner.existing_login_ref.is_some() {
         "Update password in Deadbolt?"
@@ -390,13 +422,13 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
         .key(format!("deadbolt-save-banner-{}", banner.slat_id.0))
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(6.0)
+        .px(12.0)
+        .py(7.0)
         .gap(8.0)
         .center_y()
         .clip_soft(0.0)
         .fill(palette.surface_active)
-        .border_sides([0.0, 0.0, 1.0, 0.0], palette.accent)
+        .border_sides([0.0, 0.0, 1.0, 0.0], palette.border_subtle)
         .child(
             col()
                 .grow(1.0)
@@ -418,11 +450,15 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
         .child(
             el().key("deadbolt-save-confirm")
                 .role("button")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .continuous_corners()
                 .shrink_by(0.0)
                 .fill(palette.accent)
+                .hover_brightness(1.06)
+                .press_brightness(0.94)
+                .press_scale(0.96)
                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.confirm_save_login_banner();
                 })
@@ -432,24 +468,29 @@ pub fn render_save_banner(banner: &SaveLoginBanner, palette: &ThemePalette) -> E
                     } else {
                         "Save"
                     })
-                    .font(mono_style)
+                    .font(btn_style)
                     .color(palette.accent_fg),
                 ),
         )
         .child(
             el().key("deadbolt-save-dismiss")
                 .role("button")
-                .px(6.0)
-                .py(4.0)
-                .radius(5.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .continuous_corners()
                 .shrink_by(0.0)
-                .fill(palette.well)
+                .fill(palette.surface)
+                .border(1.0, palette.border_subtle)
+                .hover_fill(palette.surface_hover)
+                .press_fill(palette.surface_press)
+                .press_scale(0.96)
                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.save_banner = None;
                     if app.input_mode == InputMode::DeadboltPicker && !app.deadbolt_picker.open {
                         app.input_mode = InputMode::Normal;
                     }
                 })
-                .child(text("Dismiss").font(mono_style).color(palette.fg_muted)),
+                .child(text("Dismiss").font(btn_style).color(palette.fg_muted)),
         )
 }

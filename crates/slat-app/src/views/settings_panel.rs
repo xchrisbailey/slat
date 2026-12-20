@@ -2,6 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
+use crate::views::chrome;
 use rune::{
     Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
 };
@@ -58,25 +59,74 @@ const NEW_SLAT_PRESETS: [(&str, &str); 2] = [
 ];
 
 fn section_heading(title: &str, palette: &ThemePalette) -> El {
-    let heading_style = palette.text_style(11.5, 600.0, Family::Sans);
-    el().w_full().min_w(0.0).clip_x().child(
-        text(title)
-            .font(heading_style)
-            .color(palette.accent)
-            .truncate(),
-    )
+    let heading_style = palette.text_style(12.5, 600.0, Family::Sans);
+    el().w_full()
+        .min_w(0.0)
+        .clip_x()
+        .child(text(title).font(heading_style).color(palette.fg).truncate())
 }
 
 fn setting_card(title: &str, palette: &ThemePalette) -> El {
     col()
         .w_full()
         .min_w(0.0)
-        .padding(10.0)
-        .gap(8.0)
-        .radius(8.0)
-        .fill(palette.well)
-        .border(1.0, palette.border)
+        .padding(13.0)
+        .gap(9.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
         .child(section_heading(title, palette))
+}
+
+fn segmented_track() -> El {
+    row()
+        .min_w(0.0)
+        .padding(3.0)
+        .gap(3.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+}
+
+fn finish_segmented_track(track: El, palette: &ThemePalette) -> El {
+    track.fill(palette.well).border(1.0, palette.border_subtle)
+}
+
+fn segment_chip(
+    key_name: &str,
+    label: &str,
+    active: bool,
+    palette: &ThemePalette,
+    on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
+) -> El {
+    let chip_style = palette.text_style(11.5, if active { 600.0 } else { 500.0 }, Family::Sans);
+    let mut chip = el()
+        .key(key_name)
+        .role("button")
+        .px(10.0)
+        .py(4.5)
+        .radius(6.0)
+        .continuous_corners()
+        .shrink_by(0.0)
+        .press_scale(0.97)
+        .on_press(on_press);
+    if active {
+        chip = chip
+            .fill(palette.surface)
+            .box_shadow(palette.segment_shadow())
+            .border(1.0, palette.border_subtle);
+    } else {
+        chip = chip
+            .fill(Color::TRANSPARENT)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press);
+    }
+    chip.child(text(label).font(chip_style).color(if active {
+        palette.fg
+    } else {
+        palette.fg_muted
+    }))
 }
 
 fn choice_chip(
@@ -86,32 +136,33 @@ fn choice_chip(
     palette: &ThemePalette,
     on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
 ) -> El {
-    let badge_style = palette.text_style(11.0, 550.0, Family::Mono);
-    el().key(key_name)
+    let chip_style = palette.text_style(11.5, if active { 600.0 } else { 500.0 }, Family::Sans);
+    let mut chip = el()
+        .key(key_name)
         .role("button")
-        .px(8.0)
-        .py(4.0)
-        .radius(5.0)
+        .px(10.0)
+        .py(5.0)
+        .radius(7.0)
+        .continuous_corners()
         .shrink_by(0.0)
-        .fill(if active {
-            palette.surface_active
-        } else {
-            palette.surface
-        })
-        .border(
-            1.0,
-            if active {
-                palette.accent
-            } else {
-                palette.border
-            },
-        )
-        .on_press(on_press)
-        .child(text(label).font(badge_style).color(if active {
-            palette.fg
-        } else {
-            palette.fg_muted
-        }))
+        .press_scale(0.97)
+        .on_press(on_press);
+    if active {
+        chip = chip
+            .fill(palette.surface_active)
+            .border(1.0, palette.border_focus);
+    } else {
+        chip = chip
+            .fill(palette.surface)
+            .border(1.0, palette.border_subtle)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press);
+    }
+    chip.child(text(label).font(chip_style).color(if active {
+        palette.fg
+    } else {
+        palette.fg_muted
+    }))
 }
 
 fn swatch_chip(
@@ -122,41 +173,35 @@ fn swatch_chip(
     palette: &ThemePalette,
     on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
 ) -> El {
-    let badge_style = palette.text_style(11.0, 550.0, Family::Mono);
-    row()
+    let chip_style = palette.text_style(11.5, if active { 600.0 } else { 500.0 }, Family::Sans);
+    let mut chip = row()
         .key(key_name)
         .role("button")
-        .px(8.0)
-        .py(4.0)
+        .px(9.0)
+        .py(5.0)
         .gap(6.0)
-        .radius(5.0)
+        .radius(7.0)
+        .continuous_corners()
         .center_y()
         .shrink_by(0.0)
-        .fill(if active {
-            palette.surface_active
-        } else {
-            palette.surface
-        })
-        .border(
-            1.0,
-            if active {
-                palette.accent
-            } else {
-                palette.border
-            },
-        )
-        .on_press(on_press)
-        .child(
-            el().size(10.0, 10.0)
-                .radius(5.0)
-                .shrink_by(0.0)
-                .fill(swatch),
-        )
-        .child(text(label).font(badge_style).color(if active {
-            palette.fg
-        } else {
-            palette.fg_muted
-        }))
+        .press_scale(0.97)
+        .on_press(on_press);
+    if active {
+        chip = chip
+            .fill(palette.surface_active)
+            .border(1.0, palette.border_focus);
+    } else {
+        chip = chip
+            .fill(palette.surface)
+            .border(1.0, palette.border_subtle)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press);
+    }
+    chip.child(chrome::status_dot(swatch, 11.0)).child(
+        text(label)
+            .font(chip_style)
+            .color(if active { palette.fg } else { palette.fg_muted }),
+    )
 }
 
 fn action_button(
@@ -166,32 +211,34 @@ fn action_button(
     palette: &ThemePalette,
     on_press: impl Fn(&mut SlatApp, &mut Tx) + 'static,
 ) -> El {
-    let btn_style = palette.text_style(11.0, 600.0, Family::Mono);
-    el().key(key_name)
+    let btn_style = palette.text_style(11.5, 600.0, Family::Sans);
+    let mut btn = el()
+        .key(key_name)
         .role("button")
-        .px(9.0)
-        .py(5.0)
-        .radius(5.0)
+        .px(11.0)
+        .py(6.0)
+        .radius(7.0)
+        .continuous_corners()
         .shrink_by(0.0)
-        .fill(if primary {
-            palette.accent
-        } else {
-            palette.surface
-        })
-        .border(
-            1.0,
-            if primary {
-                palette.accent
-            } else {
-                palette.border
-            },
-        )
-        .on_press(on_press)
-        .child(text(label).font(btn_style).color(if primary {
-            palette.accent_fg
-        } else {
-            palette.fg_muted
-        }))
+        .press_scale(0.96)
+        .on_press(on_press);
+    if primary {
+        btn = btn
+            .fill(palette.accent)
+            .hover_brightness(1.06)
+            .press_brightness(0.94);
+    } else {
+        btn = btn
+            .fill(palette.surface)
+            .border(1.0, palette.border)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press);
+    }
+    btn.child(text(label).font(btn_style).color(if primary {
+        palette.accent_fg
+    } else {
+        palette.fg_muted
+    }))
 }
 
 fn single_line_field(
@@ -209,11 +256,13 @@ fn single_line_field(
         .label(label)
         .grow(1.0)
         .min_w(0.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(5.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
+        .px(10.0)
+        .py(6.5)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(palette.well)
+        .border(1.0, palette.border_subtle)
+        .focus_ring(2.0, 0.0, palette.accent_soft)
         .color(palette.fg)
         .placeholder(placeholder, palette.fg_subtle)
         .caret(palette.accent, palette.accent_soft)
@@ -290,9 +339,9 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(search_presets_bot)
         .child(search_input_row);
 
-    let mut new_slat_presets = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut new_slat_track = segmented_track();
     for (idx, (label, url)) in NEW_SLAT_PRESETS.iter().enumerate() {
-        let chip = choice_chip(
+        let chip = segment_chip(
             if idx == 0 {
                 "settings-newslat-ddg"
             } else {
@@ -303,8 +352,12 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
             palette,
             move |app, _tx| app.set_default_new_slat_url(url),
         );
-        new_slat_presets = new_slat_presets.child(chip);
+        new_slat_track = new_slat_track.child(chip);
     }
+    let new_slat_presets = row()
+        .w_full()
+        .min_w(0.0)
+        .child(finish_segmented_track(new_slat_track, palette));
 
     let new_slat_input_row = row()
         .w_full()
@@ -343,7 +396,7 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .key("settings-pane-general")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(search_card)
         .child(new_slat_card)
 }
@@ -403,34 +456,33 @@ fn radius_key(radius: CornerRadius) -> &'static str {
 
 fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
     let body_style = palette.text_style(11.5, 450.0, Family::Sans);
-    let sub_style = palette.text_style(11.0, 500.0, Family::Mono);
+    let sub_style = palette.text_style(11.0, 500.0, Family::Sans);
 
-    let theme_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(choice_chip(
-            "settings-theme-system",
-            "System",
-            state.config.theme == ThemeMode::System,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::System),
-        ))
-        .child(choice_chip(
-            "settings-theme-light",
-            "Light",
-            state.config.theme == ThemeMode::Light,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::Light),
-        ))
-        .child(choice_chip(
-            "settings-theme-dark",
-            "Dark",
-            state.config.theme == ThemeMode::Dark,
-            palette,
-            |app, _tx| app.set_theme_mode(ThemeMode::Dark),
-        ));
+    let theme_track = finish_segmented_track(
+        segmented_track()
+            .child(segment_chip(
+                "settings-theme-system",
+                "System",
+                state.config.theme == ThemeMode::System,
+                palette,
+                |app, _tx| app.set_theme_mode(ThemeMode::System),
+            ))
+            .child(segment_chip(
+                "settings-theme-light",
+                "Light",
+                state.config.theme == ThemeMode::Light,
+                palette,
+                |app, _tx| app.set_theme_mode(ThemeMode::Light),
+            ))
+            .child(segment_chip(
+                "settings-theme-dark",
+                "Dark",
+                state.config.theme == ThemeMode::Dark,
+                palette,
+                |app, _tx| app.set_theme_mode(ThemeMode::Dark),
+            )),
+        palette,
+    );
 
     let theme_card = setting_card("Theme", palette)
         .child(
@@ -440,7 +492,7 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
                 .w_full()
                 .wrap(),
         )
-        .child(theme_row);
+        .child(row().w_full().min_w(0.0).child(theme_track));
 
     let mut accent_top = row().w_full().min_w(0.0).gap(6.0).center_y();
     let mut accent_bot = row().w_full().min_w(0.0).gap(6.0).center_y();
@@ -488,9 +540,9 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         }
     }
 
-    let mut size_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut size_track = segmented_track();
     for size in UiFontSize::ALL {
-        size_row = size_row.child(choice_chip(
+        size_track = size_track.child(segment_chip(
             font_size_key(size),
             size.label(),
             state.config.font_size == size,
@@ -498,6 +550,10 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
             move |app, _tx| app.set_font_size(size),
         ));
     }
+    let size_row = row()
+        .w_full()
+        .min_w(0.0)
+        .child(finish_segmented_track(size_track, palette));
 
     let typography_card = setting_card("Typography", palette)
         .child(
@@ -518,9 +574,9 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         )
         .child(size_row);
 
-    let mut padding_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut padding_track = segmented_track();
     for pad in WindowPadding::ALL {
-        padding_row = padding_row.child(choice_chip(
+        padding_track = padding_track.child(segment_chip(
             padding_key(pad),
             pad.label(),
             state.config.window_padding == pad,
@@ -528,10 +584,14 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
             move |app, _tx| app.set_window_padding(pad),
         ));
     }
+    let padding_row = row()
+        .w_full()
+        .min_w(0.0)
+        .child(finish_segmented_track(padding_track, palette));
 
-    let mut gap_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut gap_track = segmented_track();
     for gap in SlatGap::ALL {
-        gap_row = gap_row.child(choice_chip(
+        gap_track = gap_track.child(segment_chip(
             gap_key(gap),
             gap.label(),
             state.config.slat_gap == gap,
@@ -539,10 +599,14 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
             move |app, _tx| app.set_slat_gap(gap),
         ));
     }
+    let gap_row = row()
+        .w_full()
+        .min_w(0.0)
+        .child(finish_segmented_track(gap_track, palette));
 
-    let mut radius_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut radius_track = segmented_track();
     for radius in CornerRadius::ALL {
-        radius_row = radius_row.child(choice_chip(
+        radius_track = radius_track.child(segment_chip(
             radius_key(radius),
             radius.label(),
             state.config.corner_radius == radius,
@@ -550,6 +614,10 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
             move |app, _tx| app.set_corner_radius(radius),
         ));
     }
+    let radius_row = row()
+        .w_full()
+        .min_w(0.0)
+        .child(finish_segmented_track(radius_track, palette));
 
     let spacing_card = setting_card("Workspace Layout & Corners", palette)
         .child(
@@ -581,7 +649,7 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .key("settings-pane-appearance")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(theme_card)
         .child(accent_card)
         .child(typography_card)
@@ -655,23 +723,35 @@ fn render_privacy_tab(state: &SlatApp, palette: &ThemePalette) -> El {
     let mut site_card = setting_card("Focused Site Shield", palette)
         .key("settings-card-site-shield")
         .child(
-            el().key("settings-site-shield-status")
+            row()
+                .key("settings-site-shield-status")
                 .w_full()
                 .min_w(0.0)
-                .clip_x()
-                .child(
-                    text(site_status_text)
-                        .font(mono_style)
-                        .color(if site_host.is_some() {
-                            if shield_on {
-                                palette.success
-                            } else {
-                                palette.warning
-                            }
+                .gap(7.0)
+                .center_y()
+                .child(chrome::status_dot(
+                    if site_host.is_some() {
+                        if shield_on {
+                            palette.success
                         } else {
-                            palette.fg_subtle
-                        })
-                        .truncate(),
+                            palette.warning
+                        }
+                    } else {
+                        palette.fg_subtle
+                    },
+                    6.5,
+                ))
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(site_status_text)
+                            .font(mono_style)
+                            .color(if site_host.is_some() {
+                                palette.fg
+                            } else {
+                                palette.fg_subtle
+                            })
+                            .truncate(),
+                    ),
                 ),
         );
     if site_host.is_some() {
@@ -739,7 +819,7 @@ fn render_privacy_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .key("settings-pane-privacy")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(filters_card)
         .child(site_card)
         .child(widevine_card)
@@ -768,15 +848,20 @@ fn render_deadbolt_tab(state: &SlatApp, palette: &ThemePalette) -> El {
     let mut vault_card = setting_card("Deadbolt Daemon", palette)
         .key("settings-card-deadbolt-daemon")
         .child(
-            el().key("settings-deadbolt-status")
+            row()
+                .key("settings-deadbolt-status")
                 .w_full()
                 .min_w(0.0)
-                .clip_x()
+                .gap(7.0)
+                .center_y()
+                .child(chrome::status_dot(status_color, 6.5))
                 .child(
-                    text(status_label)
-                        .font(mono_style)
-                        .color(status_color)
-                        .truncate(),
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(status_label)
+                            .font(mono_style)
+                            .color(palette.fg)
+                            .truncate(),
+                    ),
                 ),
         );
 
@@ -833,23 +918,24 @@ fn render_deadbolt_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .key("settings-pane-deadbolt")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(vault_card)
         .child(passkeys_card)
 }
 
 pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
-    let title_style = palette.text_style(14.0, 600.0, Family::Sans);
+    let title_style = palette.title_style(15.0);
     let mono_style = palette.text_style(11.0, 450.0, Family::Mono);
-    let nav_style = palette.text_style(12.0, 550.0, Family::Sans);
 
-    let dialog_w = (win_w - 48.0).clamp(320.0, 680.0);
-    let dialog_max_h = (win_h - 96.0).clamp(260.0, 560.0);
-    let scroll_max_h = (dialog_max_h - 112.0).max(120.0);
+    let dialog_w = (win_w - 48.0).clamp(320.0, 700.0);
+    let dialog_max_h = (win_h - 88.0).clamp(260.0, 580.0);
+    let scroll_max_h = (dialog_max_h - 116.0).max(120.0);
 
     let header = row()
         .w_full()
         .min_w(0.0)
+        .px(18.0)
+        .py(13.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -860,25 +946,14 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
                     .truncate(),
             ),
         )
-        .child(
-            text("Cmd+, / Esc")
-                .font(mono_style)
-                .color(palette.fg_subtle),
-        )
-        .child(
-            el().key("settings-close-btn")
-                .role("button")
-                .px(7.0)
-                .py(2.0)
-                .radius(5.0)
-                .shrink_by(0.0)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    app.close_settings();
-                })
-                .child(text("×").font(mono_style).color(palette.fg_muted)),
-        );
+        .child(chrome::kbd_pill("Cmd+,", palette))
+        .child(chrome::close_button(
+            "settings-close-btn",
+            palette,
+            |app, _tx| {
+                app.close_settings();
+            },
+        ));
 
     let tab_content = match state.settings.tab {
         SettingsTab::General => render_general_tab(state, palette),
@@ -887,62 +962,68 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
         SettingsTab::Deadbolt => render_deadbolt_tab(state, palette),
     };
 
-    let content_scroll = col()
-        .key("settings-content-scroll")
-        .grow(1.0)
-        .min_w(0.0)
-        .max_h(scroll_max_h)
-        .gap(10.0)
-        .scroll(ScrollSpec::default())
-        .child(tab_content);
-
     let body = if dialog_w >= 560.0 {
-        let mut sidebar = col().w(136.0).shrink_by(0.0).gap(4.0);
+        let mut sidebar = col().w(152.0).shrink_by(0.0).px(10.0).py(12.0).gap(3.0);
         for tab in SettingsTab::ALL {
             let active = state.settings.tab == tab;
-            sidebar = sidebar.child(
-                el().key(format!("settings-tab-{}", tab.label().to_ascii_lowercase()))
-                    .role("tab")
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(6.0)
-                    .fill(if active {
-                        palette.surface_active
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .border(
-                        1.0,
-                        if active {
-                            palette.accent
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
-                        app.set_settings_tab(tab);
-                    })
-                    .child(text(tab.label()).font(nav_style).color(if active {
-                        palette.fg
-                    } else {
-                        palette.fg_muted
-                    })),
-            );
+            let nav_style =
+                palette.text_style(12.5, if active { 600.0 } else { 500.0 }, Family::Sans);
+            let mut item = row()
+                .key(format!("settings-tab-{}", tab.label().to_ascii_lowercase()))
+                .role("tab")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(7.0)
+                .continuous_corners()
+                .center_y()
+                .press_scale(0.98)
+                .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                    app.set_settings_tab(tab);
+                });
+            if active {
+                item = item
+                    .fill(palette.surface_active)
+                    .child(el().size(3.0, 14.0).radius(1.5).fill(palette.accent));
+            } else {
+                item = item
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .child(el().size(3.0, 14.0));
+            }
+            item = item.child(text(tab.label()).font(nav_style).color(if active {
+                palette.fg
+            } else {
+                palette.fg_muted
+            }));
+            sidebar = sidebar.child(item);
         }
+
+        let content_scroll = col()
+            .key("settings-content-scroll")
+            .grow(1.0)
+            .min_w(0.0)
+            .max_h(scroll_max_h)
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], palette.border_subtle)
+            .scroll(ScrollSpec::default())
+            .child(tab_content);
 
         row()
             .w_full()
             .min_w(0.0)
-            .gap(14.0)
             .items_start()
             .child(sidebar)
             .child(content_scroll)
     } else {
-        let mut tabs_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+        let mut tabs_track = segmented_track();
         for tab in SettingsTab::ALL {
             let active = state.settings.tab == tab;
-            tabs_row = tabs_row.child(choice_chip(
+            tabs_track = tabs_track.child(segment_chip(
                 &format!("settings-tab-{}", tab.label().to_ascii_lowercase()),
                 tab.label(),
                 active,
@@ -951,11 +1032,27 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
             ));
         }
 
+        let content_scroll = col()
+            .key("settings-content-scroll")
+            .w_full()
+            .min_w(0.0)
+            .max_h(scroll_max_h)
+            .gap(12.0)
+            .scroll(ScrollSpec::default())
+            .child(tab_content);
+
         col()
             .w_full()
             .min_w(0.0)
+            .px(14.0)
+            .py(12.0)
             .gap(10.0)
-            .child(tabs_row)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .child(finish_segmented_track(tabs_track, palette)),
+            )
             .child(content_scroll)
     };
 
@@ -968,6 +1065,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
     let footer = row()
         .w_full()
         .min_w(0.0)
+        .px(18.0)
+        .py(10.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -990,34 +1089,28 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
             |app, tx| app.reset_settings_to_defaults(Some(tx)),
         ));
 
-    let dialog = col()
-        .key("settings-dialog")
-        .role("dialog")
-        .w(dialog_w)
-        .max_w(dialog_w)
-        .max_h(dialog_max_h)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_focus)
-        .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
-            app.close_settings();
-        })
-        .child(header)
-        .child(body)
-        .child(footer);
+    let dialog = chrome::apply_modal_surface(
+        col()
+            .key("settings-dialog")
+            .role("dialog")
+            .w(dialog_w)
+            .max_w(dialog_w)
+            .max_h(dialog_max_h)
+            .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
+                app.close_settings();
+            })
+            .child(header)
+            .child(chrome::hairline_h(palette))
+            .child(body)
+            .child(chrome::hairline_h(palette))
+            .child(footer),
+        palette,
+    );
 
     col()
         .key("settings-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.35,
-        })
+        .fill(palette.scrim)
         .child(dialog)
 }

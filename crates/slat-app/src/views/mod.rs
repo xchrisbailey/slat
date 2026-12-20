@@ -1,3 +1,4 @@
+pub mod chrome;
 pub mod deadbolt_ui;
 pub mod downloads_toast;
 pub mod find_bar;

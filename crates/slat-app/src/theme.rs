@@ -1,10 +1,10 @@
 //! OKLCH theme palette supporting `System | Light | Dark` modes, dynamic accent colors,
-//! font size scaling, and Slat corner radius.
+//! font size scaling, frosted glass surfaces, and elevation shadows.
 
-use rune::{Color, ColorScheme, Family, TextStyle, oklch, oklcha};
+use rune::{Color, ColorScheme, Family, Shadow, TextStyle, oklch, oklcha};
 use slat_core::{AccentColor, CornerRadius, ThemeMode, UiFontSize};
 
-/// Semantic OKLCH color & typography palette for Slat's minimal native chrome.
+/// Semantic OKLCH color, shadow, & typography palette for Slat's native chrome.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -13,11 +13,18 @@ pub struct ThemePalette {
     pub bg: Color,
     pub rail_bg: Color,
     pub surface: Color,
+    pub surface_glass: Color,
+    pub card_bg: Color,
     pub surface_hover: Color,
     pub surface_active: Color,
+    pub surface_press: Color,
     pub well: Color,
     pub border: Color,
+    pub border_subtle: Color,
+    pub border_elevated: Color,
     pub border_focus: Color,
+    pub highlight: Color,
+    pub scrim: Color,
     pub fg: Color,
     pub fg_muted: Color,
     pub fg_subtle: Color,
@@ -58,6 +65,119 @@ impl ThemePalette {
         TextStyle::new(base_size * self.font_scale, weight).family(family)
     }
 
+    pub fn title_style(&self, base_size: f32) -> TextStyle {
+        TextStyle::new(base_size * self.font_scale, 600.0)
+            .family(Family::Sans)
+            .tracking(-0.15)
+    }
+
+    pub fn modal_shadows(&self) -> [Shadow; 3] {
+        let (ambient_a, key_a) = if self.is_dark {
+            (0.48, 0.34)
+        } else {
+            (0.16, 0.10)
+        };
+        [
+            Shadow {
+                x: 0.0,
+                y: 22.0,
+                blur: 56.0,
+                spread: -4.0,
+                color: oklcha(0.05, 0.01, 258.0, ambient_a),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 6.0,
+                blur: 16.0,
+                spread: -2.0,
+                color: oklcha(0.05, 0.01, 258.0, key_a),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: self.highlight,
+                inset: true,
+            },
+        ]
+    }
+
+    pub fn floating_shadows(&self) -> [Shadow; 3] {
+        let (ambient_a, key_a) = if self.is_dark {
+            (0.40, 0.28)
+        } else {
+            (0.12, 0.08)
+        };
+        [
+            Shadow {
+                x: 0.0,
+                y: 10.0,
+                blur: 28.0,
+                spread: -2.0,
+                color: oklcha(0.05, 0.01, 258.0, ambient_a),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 8.0,
+                spread: 0.0,
+                color: oklcha(0.05, 0.01, 258.0, key_a),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: self.highlight,
+                inset: true,
+            },
+        ]
+    }
+
+    pub fn segment_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 3.0,
+            spread: 0.0,
+            color: oklcha(0.05, 0.01, 258.0, if self.is_dark { 0.34 } else { 0.10 }),
+            inset: false,
+        }
+    }
+
+    pub fn slat_shadow(&self, focused: bool) -> Shadow {
+        let alpha = match (self.is_dark, focused) {
+            (true, true) => 0.36,
+            (true, false) => 0.18,
+            (false, true) => 0.10,
+            (false, false) => 0.05,
+        };
+        if focused {
+            Shadow {
+                x: 0.0,
+                y: 4.0,
+                blur: 16.0,
+                spread: 0.0,
+                color: oklcha(0.05, 0.01, 258.0, alpha),
+                inset: false,
+            }
+        } else {
+            Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 4.0,
+                spread: 0.0,
+                color: oklcha(0.05, 0.01, 258.0, alpha),
+                inset: false,
+            }
+        }
+    }
+
     pub fn accent_swatch(accent: AccentColor, dark: bool) -> Color {
         let (l, c, h) = accent_oklch(accent, dark);
         oklch(l, c, h)
@@ -82,19 +202,26 @@ impl ThemePalette {
             is_dark: false,
             font_scale: font_size.scale(),
             slat_radius: radius.pts(),
-            bg: oklch(0.96, 0.006, 250.0),
-            rail_bg: oklch(0.94, 0.007, 250.0),
-            surface: oklch(0.99, 0.003, 250.0),
-            surface_hover: oklch(0.925, 0.008, 250.0),
-            surface_active: oklch(0.90, (c * 0.15).min(0.03), h),
-            well: oklch(0.93, 0.007, 250.0),
-            border: oklch(0.86, 0.008, 250.0),
-            border_focus: accent,
-            fg: oklch(0.20, 0.010, 255.0),
-            fg_muted: oklch(0.45, 0.010, 255.0),
-            fg_subtle: oklch(0.58, 0.009, 255.0),
+            bg: oklch(0.955, 0.005, 252.0),
+            rail_bg: oklch(0.945, 0.006, 252.0),
+            surface: oklch(0.992, 0.002, 252.0),
+            surface_glass: oklcha(0.985, 0.003, 255.0, 0.88),
+            card_bg: oklcha(0.955, 0.004, 255.0, 0.65),
+            surface_hover: oklcha(0.20, 0.008, 255.0, 0.06),
+            surface_active: oklcha(l, (c * 0.45).min(0.06), h, 0.14),
+            surface_press: oklcha(0.20, 0.008, 255.0, 0.11),
+            well: oklch(0.932, 0.006, 252.0),
+            border: oklcha(0.20, 0.008, 255.0, 0.12),
+            border_subtle: oklcha(0.20, 0.008, 255.0, 0.08),
+            border_elevated: oklcha(0.20, 0.008, 255.0, 0.14),
+            border_focus: oklcha(l, c, h, 0.65),
+            highlight: oklcha(1.0, 0.0, 0.0, 0.72),
+            scrim: oklcha(0.10, 0.01, 258.0, 0.24),
+            fg: oklch(0.19, 0.010, 255.0),
+            fg_muted: oklch(0.44, 0.010, 255.0),
+            fg_subtle: oklch(0.57, 0.009, 255.0),
             accent,
-            accent_fg: oklch(0.98, 0.004, 250.0),
+            accent_fg: oklch(0.985, 0.003, 250.0),
             accent_soft: oklcha(l, c, h, 0.14),
             pill_bg: oklcha(l, c, h, 0.12),
             pill_fg: oklch((l - 0.10).max(0.28), c, h),
@@ -128,15 +255,22 @@ impl ThemePalette {
             is_dark: true,
             font_scale: font_size.scale(),
             slat_radius: radius.pts(),
-            bg: oklch(0.14, 0.006, 255.0),
-            rail_bg: oklch(0.165, 0.007, 255.0),
-            surface: oklch(0.20, 0.008, 255.0),
-            surface_hover: oklch(0.24, 0.009, 255.0),
-            surface_active: oklch(0.27, (c * 0.18).min(0.03), h),
-            well: oklch(0.12, 0.006, 255.0),
-            border: oklch(0.27, 0.008, 255.0),
-            border_focus: accent,
-            fg: oklch(0.93, 0.005, 250.0),
+            bg: oklch(0.135, 0.006, 256.0),
+            rail_bg: oklch(0.155, 0.007, 256.0),
+            surface: oklch(0.205, 0.008, 256.0),
+            surface_glass: oklcha(0.185, 0.008, 258.0, 0.86),
+            card_bg: oklcha(0.155, 0.007, 258.0, 0.65),
+            surface_hover: oklcha(0.95, 0.005, 255.0, 0.07),
+            surface_active: oklcha(l, (c * 0.45).min(0.06), h, 0.18),
+            surface_press: oklcha(0.95, 0.005, 255.0, 0.12),
+            well: oklch(0.125, 0.006, 256.0),
+            border: oklcha(0.95, 0.005, 255.0, 0.12),
+            border_subtle: oklcha(0.95, 0.005, 255.0, 0.08),
+            border_elevated: oklcha(0.96, 0.004, 255.0, 0.16),
+            border_focus: oklcha(l, c, h, 0.68),
+            highlight: oklcha(1.0, 0.0, 0.0, 0.09),
+            scrim: oklcha(0.04, 0.01, 258.0, 0.48),
+            fg: oklch(0.935, 0.005, 250.0),
             fg_muted: oklch(0.72, 0.008, 255.0),
             fg_subtle: oklch(0.56, 0.008, 255.0),
             accent,

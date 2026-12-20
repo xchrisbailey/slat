@@ -1,8 +1,9 @@
 //! Compact find-in-page bar (`Cmd+F`).
 
-use crate::state::SlatApp;
+use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
-use rune::{El, Family, Key, KeyEvent, Tx, el, row, text, text_input};
+use crate::views::chrome;
+use rune::{Color, El, Family, Key, KeyEvent, Transition, Tx, el, row, text, text_input};
 use slat_ipc::HostMsg;
 
 fn send_find(app: &mut SlatApp, forward: bool) {
@@ -38,12 +39,14 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
     let input = text_input(&state.find_bar.query, body_style)
         .key("find-input")
         .label("Find in page")
-        .w(200.0)
-        .px(8.0)
-        .py(4.0)
-        .radius(5.0)
+        .w(210.0)
+        .px(9.0)
+        .py(5.0)
+        .radius(6.0)
+        .continuous_corners()
         .fill(palette.well)
-        .border(1.0, palette.border)
+        .border(1.0, palette.border_subtle)
+        .focus_ring(2.0, 0.0, palette.accent_soft)
         .color(palette.fg)
         .placeholder("Find in page...", palette.fg_subtle)
         .caret(palette.accent, palette.accent_soft)
@@ -71,52 +74,59 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
         format!("{}/{}", state.find_bar.active_ordinal, state.find_bar.count)
     };
 
-    row()
-        .key("find-bar")
-        .pin(None, Some(42.0), Some(14.0), None)
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
-        .radius(8.0)
-        .center_y()
-        .clip_soft(0.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_focus)
-        .child(input)
-        .child(text(count_text).font(badge_style).color(palette.fg_muted))
-        .child(
-            el().key("find-prev")
-                .role("button")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(palette.well)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    send_find(app, false);
-                })
-                .child(text("↑").font(badge_style).color(palette.fg)),
-        )
-        .child(
-            el().key("find-next")
-                .role("button")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(palette.well)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    send_find(app, true);
-                })
-                .child(text("↓").font(badge_style).color(palette.fg)),
-        )
-        .child(
-            el().key("find-close")
-                .role("button")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    close_find(app);
-                })
-                .child(text("×").font(body_style).color(palette.fg_subtle)),
-        )
+    chrome::apply_floating_surface(
+        row()
+            .key("find-bar")
+            .pin(None, Some(SPACE_RAIL_HEIGHT + 10.0), Some(14.0), None)
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .clip_soft(0.0)
+            .transition(Transition::offset(0.0, -6.0))
+            .child(input)
+            .child(
+                el().px(4.0)
+                    .child(text(count_text).font(badge_style).color(palette.fg_muted)),
+            )
+            .child(
+                el().key("find-prev")
+                    .role("button")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .press_scale(0.93)
+                    .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                        send_find(app, false);
+                    })
+                    .child(text("↑").font(badge_style).color(palette.fg)),
+            )
+            .child(
+                el().key("find-next")
+                    .role("button")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .press_scale(0.93)
+                    .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                        send_find(app, true);
+                    })
+                    .child(text("↓").font(badge_style).color(palette.fg)),
+            )
+            .child(chrome::close_button("find-close", palette, |app, _tx| {
+                close_find(app);
+            })),
+        palette,
+        10.0,
+    )
 }

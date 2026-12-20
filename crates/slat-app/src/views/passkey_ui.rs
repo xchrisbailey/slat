@@ -2,6 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
+use crate::views::chrome;
 use rune::{Color, El, Family, ScrollSpec, Tx, col, el, row, text};
 use slat_deadbolt::{PasskeySummary, PasskeyVerify, VaultStatus};
 
@@ -76,13 +77,15 @@ pub struct PendingConditionalPasskey {
 }
 
 pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> El {
-    let title_style = palette.text_style(13.5, 600.0, Family::Sans);
-    let body_style = palette.text_style(12.5, 450.0, Family::Sans);
+    let title_style = palette.title_style(14.5);
+    let body_style = palette.text_style(12.5, 500.0, Family::Sans);
+    let btn_style = palette.text_style(11.5, 600.0, Family::Sans);
     let mono_style = palette.text_style(11.0, 500.0, Family::Mono);
+    let pill_style = palette.text_style(10.0, 600.0, Family::Sans);
 
     let prompt = &state.passkey_prompt;
     let dialog_w = (win_w - 48.0).clamp(320.0, 460.0);
-    let dialog_max_h = (win_h - 96.0).clamp(220.0, 420.0);
+    let dialog_max_h = (win_h - 96.0).clamp(220.0, 430.0);
 
     let title_text = match &prompt.kind {
         PasskeyPromptKind::Create { .. } => "Create Passkey in Deadbolt",
@@ -98,8 +101,11 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
     };
 
     let header = row()
+        .key("passkey-prompt-header")
         .w_full()
         .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -124,27 +130,28 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                     ),
                 ),
         )
-        .child(
-            el().key("passkey-prompt-close")
-                .role("button")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .shrink_by(0.0)
-                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-                    app.cancel_passkey_prompt();
-                })
-                .child(text("×").font(title_style).color(palette.fg_subtle)),
-        );
+        .child(chrome::close_button(
+            "passkey-prompt-close",
+            palette,
+            |app, _tx| app.cancel_passkey_prompt(),
+        ));
 
-    let mut content = col().w_full().min_w(0.0).gap(8.0);
+    let mut content = col()
+        .key("passkey-prompt-content")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0);
 
     if let Some(ref err) = prompt.error {
         content = content.child(
-            el().w_full()
+            el().key("passkey-prompt-err")
+                .w_full()
                 .min_w(0.0)
-                .padding(8.0)
-                .radius(6.0)
+                .padding(9.0)
+                .radius(8.0)
+                .continuous_corners()
                 .fill(palette.danger_soft)
                 .child(
                     text(err.clone())
@@ -160,12 +167,13 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
         VaultStatus::Ready => {
             if prompt.verify == PasskeyVerify::Required && !prompt.can_verify && !prompt.loading {
                 content = content.child(
-                    el().w_full()
+                    el().key("passkey-touchid-warn")
+                        .w_full()
                         .min_w(0.0)
-                        .padding(8.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.warning)
+                        .padding(9.0)
+                        .radius(8.0)
+                        .continuous_corners()
+                        .fill(palette.warning_soft)
                         .child(
                             text("This site requires Touch ID verification. Run `deadbolt touchid on` if Touch ID is not yet enabled.")
                                 .font(body_style)
@@ -194,13 +202,15 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                     content =
                         content.child(
                             col()
+                                .key("passkey-create-card")
                                 .w_full()
                                 .min_w(0.0)
-                                .padding(10.0)
+                                .padding(11.0)
                                 .gap(4.0)
-                                .radius(6.0)
-                                .fill(palette.well)
-                                .border(1.0, palette.border)
+                                .radius(9.0)
+                                .continuous_corners()
+                                .fill(palette.card_bg)
+                                .border(1.0, palette.border_subtle)
                                 .child(el().w_full().min_w(0.0).clip_x().child(
                                     text(display).font(body_style).color(palette.fg).truncate(),
                                 ))
@@ -220,6 +230,7 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                     };
 
                     let actions = row()
+                        .key("passkey-create-actions")
                         .w_full()
                         .min_w(0.0)
                         .gap(6.0)
@@ -227,68 +238,83 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                         .child(
                             el().key("passkey-create-confirm-btn")
                                 .role("button")
-                                .px(10.0)
-                                .py(6.0)
-                                .radius(6.0)
+                                .px(11.0)
+                                .py(6.5)
+                                .radius(7.0)
+                                .continuous_corners()
                                 .shrink_by(0.0)
                                 .fill(palette.accent)
+                                .hover_brightness(1.06)
+                                .press_brightness(0.94)
+                                .press_scale(0.96)
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.confirm_passkey_prompt();
                                 })
                                 .child(
-                                    text(primary_label)
-                                        .font(body_style)
-                                        .color(palette.accent_fg),
+                                    text(primary_label).font(btn_style).color(palette.accent_fg),
                                 ),
                         )
                         .child(
                             el().key("passkey-fallback-btn")
                                 .role("button")
-                                .px(8.0)
-                                .py(6.0)
-                                .radius(6.0)
+                                .px(9.0)
+                                .py(6.5)
+                                .radius(7.0)
+                                .continuous_corners()
                                 .shrink_by(0.0)
                                 .fill(palette.well)
-                                .border(1.0, palette.border)
+                                .border(1.0, palette.border_subtle)
+                                .hover_fill(palette.surface_hover)
+                                .press_fill(palette.surface_press)
+                                .press_scale(0.96)
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.fallback_passkey_prompt();
                                 })
-                                .child(text("Browser").font(mono_style).color(palette.fg_muted)),
+                                .child(text("Browser").font(btn_style).color(palette.fg_muted)),
                         )
                         .child(
                             el().key("passkey-cancel-btn")
                                 .role("button")
-                                .px(8.0)
-                                .py(6.0)
-                                .radius(6.0)
+                                .px(9.0)
+                                .py(6.5)
+                                .radius(7.0)
+                                .continuous_corners()
                                 .shrink_by(0.0)
                                 .fill(palette.well)
-                                .border(1.0, palette.border)
+                                .border(1.0, palette.border_subtle)
+                                .hover_fill(palette.surface_hover)
+                                .press_fill(palette.surface_press)
+                                .press_scale(0.96)
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.cancel_passkey_prompt();
                                 })
-                                .child(text("Cancel (Esc)").font(mono_style).color(palette.fg)),
+                                .child(text("Cancel (Esc)").font(btn_style).color(palette.fg)),
                         );
                     content = content.child(actions);
                 }
                 PasskeyPromptKind::Get { passkeys, .. } => {
                     if prompt.loading {
                         content = content.child(
-                            text("Loading passkeys from Deadbolt...")
-                                .font(body_style)
-                                .color(palette.fg_muted),
+                            el().key("passkey-get-loading").child(
+                                text("Loading passkeys from Deadbolt...")
+                                    .font(body_style)
+                                    .color(palette.fg_muted),
+                            ),
                         );
                     } else if passkeys.is_empty() {
                         content = content
                             .child(
-                                text("No matching passkey saved in Deadbolt for this site.")
-                                    .font(body_style)
-                                    .color(palette.fg_muted)
-                                    .w_full()
-                                    .wrap(),
+                                el().key("passkey-get-empty").child(
+                                    text("No matching passkey saved in Deadbolt for this site.")
+                                        .font(body_style)
+                                        .color(palette.fg_muted)
+                                        .w_full()
+                                        .wrap(),
+                                ),
                             )
                             .child(
                                 row()
+                                    .key("passkey-get-empty-actions")
                                     .w_full()
                                     .min_w(0.0)
                                     .gap(6.0)
@@ -296,17 +322,21 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                         el().key("passkey-get-fallback-btn")
                                             .role("button")
                                             .px(10.0)
-                                            .py(6.0)
-                                            .radius(6.0)
+                                            .py(6.5)
+                                            .radius(7.0)
+                                            .continuous_corners()
                                             .shrink_by(0.0)
                                             .fill(palette.well)
-                                            .border(1.0, palette.border)
+                                            .border(1.0, palette.border_subtle)
+                                            .hover_fill(palette.surface_hover)
+                                            .press_fill(palette.surface_press)
+                                            .press_scale(0.96)
                                             .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                                 app.fallback_passkey_prompt();
                                             })
                                             .child(
                                                 text("Use Browser WebAuthn")
-                                                    .font(mono_style)
+                                                    .font(btn_style)
                                                     .color(palette.fg),
                                             ),
                                     )
@@ -314,17 +344,21 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                         el().key("passkey-get-cancel-btn")
                                             .role("button")
                                             .px(10.0)
-                                            .py(6.0)
-                                            .radius(6.0)
+                                            .py(6.5)
+                                            .radius(7.0)
+                                            .continuous_corners()
                                             .shrink_by(0.0)
                                             .fill(palette.well)
-                                            .border(1.0, palette.border)
+                                            .border(1.0, palette.border_subtle)
+                                            .hover_fill(palette.surface_hover)
+                                            .press_fill(palette.surface_press)
+                                            .press_scale(0.96)
                                             .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                                 app.cancel_passkey_prompt();
                                             })
                                             .child(
                                                 text("Cancel (Esc)")
-                                                    .font(mono_style)
+                                                    .font(btn_style)
                                                     .color(palette.fg),
                                             ),
                                     ),
@@ -352,65 +386,70 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
                                 Some(date) => format!("{} · {}", pk.vault, date),
                                 None => pk.vault.clone(),
                             };
+                            let mut item = row()
+                                .key(format!("passkey-row-{idx}"))
+                                .role("option")
+                                .w_full()
+                                .min_w(0.0)
+                                .px(10.0)
+                                .py(8.0)
+                                .gap(8.0)
+                                .radius(8.0)
+                                .continuous_corners()
+                                .center_y()
+                                .clip_soft(0.0)
+                                .press_scale(0.99);
+                            if is_sel {
+                                item = item.fill(palette.surface_active);
+                            } else {
+                                item = item
+                                    .fill(Color::TRANSPARENT)
+                                    .hover_fill(palette.surface_hover)
+                                    .press_fill(palette.surface_press);
+                            }
                             list = list.child(
-                                row()
-                                    .key(format!("passkey-row-{idx}"))
-                                    .role("option")
-                                    .w_full()
-                                    .min_w(0.0)
-                                    .px(10.0)
-                                    .py(7.0)
-                                    .gap(8.0)
-                                    .radius(6.0)
-                                    .center_y()
-                                    .clip_soft(0.0)
-                                    .fill(if is_sel {
-                                        palette.surface_active
-                                    } else {
-                                        Color::TRANSPARENT
-                                    })
-                                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
-                                        app.passkey_prompt.selected = idx;
-                                        app.trigger_passkey_get_ref(&pk_ref);
-                                    })
-                                    .child(
-                                        col()
-                                            .grow(1.0)
-                                            .min_w(0.0)
-                                            .gap(1.0)
-                                            .child(
-                                                text(title)
-                                                    .font(body_style)
-                                                    .color(palette.fg)
-                                                    .truncate(),
-                                            )
-                                            .child(
-                                                text(sub)
-                                                    .font(mono_style)
-                                                    .color(palette.fg_subtle)
-                                                    .truncate(),
-                                            ),
-                                    )
-                                    .child(
-                                        el().px(5.0)
-                                            .py(1.0)
-                                            .radius(4.0)
-                                            .shrink_by(0.0)
-                                            .fill(palette.pill_bg)
-                                            .child(
-                                                text("PASSKEY")
-                                                    .font(mono_style)
-                                                    .color(palette.pill_fg),
-                                            ),
-                                    ),
+                                item.on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                                    app.passkey_prompt.selected = idx;
+                                    app.trigger_passkey_get_ref(&pk_ref);
+                                })
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(1.0)
+                                        .child(
+                                            text(title)
+                                                .font(body_style)
+                                                .color(palette.fg)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(sub)
+                                                .font(mono_style)
+                                                .color(palette.fg_subtle)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    el().px(7.0)
+                                        .py(2.0)
+                                        .radius(999.0)
+                                        .shrink_by(0.0)
+                                        .fill(palette.pill_bg)
+                                        .child(
+                                            text("PASSKEY").font(pill_style).color(palette.pill_fg),
+                                        ),
+                                ),
                             );
                         }
                         content = content.child(list);
                         if prompt.busy {
                             content = content.child(
-                                text("Waiting for Touch ID...")
-                                    .font(mono_style)
-                                    .color(palette.accent),
+                                el().key("passkey-busy-indicator").child(
+                                    text("Waiting for Touch ID...")
+                                        .font(mono_style)
+                                        .color(palette.accent),
+                                ),
                             );
                         }
                     }
@@ -425,95 +464,103 @@ pub fn render_prompt(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h:
             };
             content = content
                 .child(
-                    text("Deadbolt vault is locked. Unlock to complete the passkey request.")
-                        .font(body_style)
-                        .color(palette.fg_muted)
-                        .w_full()
-                        .wrap(),
+                    el().key("passkey-locked-msg").child(
+                        text("Deadbolt vault is locked. Unlock to complete the passkey request.")
+                            .font(body_style)
+                            .color(palette.fg_muted)
+                            .w_full()
+                            .wrap(),
+                    ),
                 )
                 .child(
                     row()
+                        .key("passkey-locked-actions")
                         .w_full()
                         .min_w(0.0)
                         .gap(6.0)
                         .child(
                             el().key("passkey-unlock-btn")
                                 .role("button")
-                                .px(10.0)
-                                .py(6.0)
-                                .radius(6.0)
+                                .px(11.0)
+                                .py(6.5)
+                                .radius(7.0)
+                                .continuous_corners()
                                 .shrink_by(0.0)
                                 .fill(palette.accent)
+                                .hover_brightness(1.06)
+                                .press_brightness(0.94)
+                                .press_scale(0.96)
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.trigger_deadbolt_unlock();
                                 })
-                                .child(text(btn_label).font(body_style).color(palette.accent_fg)),
+                                .child(text(btn_label).font(btn_style).color(palette.accent_fg)),
                         )
                         .child(
                             el().key("passkey-locked-cancel-btn")
                                 .role("button")
-                                .px(8.0)
-                                .py(6.0)
-                                .radius(6.0)
+                                .px(9.0)
+                                .py(6.5)
+                                .radius(7.0)
+                                .continuous_corners()
                                 .shrink_by(0.0)
                                 .fill(palette.well)
-                                .border(1.0, palette.border)
+                                .border(1.0, palette.border_subtle)
+                                .hover_fill(palette.surface_hover)
+                                .press_fill(palette.surface_press)
+                                .press_scale(0.96)
                                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                                     app.cancel_passkey_prompt();
                                 })
-                                .child(text("Cancel (Esc)").font(mono_style).color(palette.fg)),
+                                .child(text("Cancel (Esc)").font(btn_style).color(palette.fg)),
                         ),
                 );
         }
         VaultStatus::NotRunning => {
             content = content.child(
-                text("Deadbolt daemon is not running.")
-                    .font(body_style)
-                    .color(palette.fg_muted)
-                    .w_full()
-                    .wrap(),
+                el().key("passkey-offline-msg").child(
+                    text("Deadbolt daemon is not running.")
+                        .font(body_style)
+                        .color(palette.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
             );
         }
         VaultStatus::ProtocolMismatch { expected, found } => {
             content = content.child(
-                text(format!(
-                    "Deadbolt protocol mismatch (expected v{expected}, found v{found})."
-                ))
-                .font(body_style)
-                .color(palette.danger)
-                .w_full()
-                .wrap(),
+                el().key("passkey-mismatch-msg").child(
+                    text(format!(
+                        "Deadbolt protocol mismatch (expected v{expected}, found v{found})."
+                    ))
+                    .font(body_style)
+                    .color(palette.danger)
+                    .w_full()
+                    .wrap(),
+                ),
             );
         }
     }
 
-    let dialog = col()
-        .key("passkey-prompt-dialog")
-        .role("dialog")
-        .w(dialog_w)
-        .max_w(dialog_w)
-        .max_h(dialog_max_h)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_focus)
-        .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
-            app.cancel_passkey_prompt();
-        })
-        .child(header)
-        .child(content);
+    let dialog = chrome::apply_modal_surface(
+        col()
+            .key("passkey-prompt-dialog")
+            .role("dialog")
+            .w(dialog_w)
+            .max_w(dialog_w)
+            .max_h(dialog_max_h)
+            .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
+                app.cancel_passkey_prompt();
+            })
+            .child(header)
+            .child(chrome::hairline_h(palette))
+            .child(content),
+        palette,
+    );
 
     col()
         .key("passkey-prompt-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.35,
-        })
+        .fill(palette.scrim)
         .child(dialog)
 }

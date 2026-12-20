@@ -35,9 +35,9 @@ use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroizing;
 
 /// Top HUD Space rail height in logical points.
-pub const SPACE_RAIL_HEIGHT: f32 = 32.0;
+pub const SPACE_RAIL_HEIGHT: f32 = 36.0;
 /// Per-Slat header bar height in logical points.
-pub const SLAT_HEADER_HEIGHT: f32 = 28.0;
+pub const SLAT_HEADER_HEIGHT: f32 = 30.0;
 /// Horizontal/tile gap between Slats in logical points.
 pub const WORKSPACE_GAP: f32 = 6.0;
 
@@ -2925,6 +2925,7 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
         cx.system_dark(),
     );
     cx.foreground(palette.fg);
+    cx.press_cursor(rune::Cursor::Pointer);
 
     let (win_w, win_h) = cx.window_size();
     let workspace_w = win_w.max(1.0);
@@ -4012,7 +4013,7 @@ mod tests {
 
         let (sx, sy) = rt.find("settings-content-scroll").unwrap();
         rt.set_wheel_glide(false);
-        rt.wheel(sx, sy, -240.0);
+        rt.wheel(sx, sy, -300.0);
         rt.frame(1.0 / 60.0);
 
         rt.click("settings-padding-cozy");
