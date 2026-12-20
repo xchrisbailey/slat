@@ -128,6 +128,10 @@ fn build_navigation_and_scroll(overrides: &KeymapOverrides) -> BindingSection {
             ("yy".to_string(), "Copy current URL"),
             (fmt_one(overrides, "open_find"), "Find in page"),
             (
+                fmt_one(overrides, "toggle_downloads"),
+                "Open Downloads manager",
+            ),
+            (
                 format!(
                     "{} / {} / {}",
                     fmt_one(overrides, "zoom_in"),
@@ -156,6 +160,7 @@ fn omnibar_commands_section() -> BindingSection {
             (":shield".to_string(), "Toggle adblock & farbling shield"),
             (":update-filters".to_string(), "Reload local filter lists"),
             (":theme <system|light|dark>".to_string(), "Set UI theme"),
+            (":downloads".to_string(), "Open Downloads manager"),
             (":settings".to_string(), "Open settings panel"),
             (":help".to_string(), "Open this cheatsheet"),
         ],

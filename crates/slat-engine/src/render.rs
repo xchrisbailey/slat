@@ -5,7 +5,7 @@ use crate::frame_crop::{FrameDecision, SlatViewport, evaluate_accelerated_frame_
 use crate::mach_tx::MachTransmitter;
 use cef::*;
 use slat_ipc::{CursorKind, EngineMsg, SlatId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -323,6 +323,7 @@ fn downloads_dir() -> PathBuf {
 wrap_download_handler! {
     pub struct SlatDownloadHandler {
         pub emit: MsgSink,
+        pub canceled_downloads: Arc<Mutex<HashSet<u64>>>,
     }
 
     impl DownloadHandler {
@@ -362,12 +363,22 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else {
                 return;
             };
             let download_id = u64::from(item.id());
+            if self
+                .canceled_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&download_id)
+                && let Some(cb) = callback
+            {
+                cb.cancel();
+                return;
+            }
             let received_bytes = item.received_bytes().max(0) as u64;
             let total_bytes = u64::try_from(item.total_bytes()).ok();
             if item.is_complete() != 0 {

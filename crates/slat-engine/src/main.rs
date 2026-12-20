@@ -30,7 +30,7 @@ use slat_privacy::{
     THIRD_PARTY_COOKIE_PREFS, disable_features_switch_value,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -424,6 +424,7 @@ struct EngineRuntime {
     registry: Arc<Mutex<RenderRegistry>>,
     policy: Arc<Mutex<RequestPolicyEngine>>,
     bridge_state: Arc<Mutex<BridgeState>>,
+    canceled_downloads: Arc<Mutex<HashSet<u64>>>,
     profile_dir: PathBuf,
     container_contexts: HashMap<String, RequestContext>,
     filter_dir: PathBuf,
@@ -874,6 +875,12 @@ impl EngineRuntime {
                     }
                 }
             }
+            HostMsg::CancelDownload { download_id } => {
+                self.canceled_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(download_id);
+            }
             HostMsg::Shutdown => {
                 return false;
             }
@@ -991,7 +998,10 @@ impl EngineRuntime {
             ),
             display_handler: SlatDisplayHandler::new(slat_id, Arc::clone(&self.emit)),
             find_handler: SlatFindHandler::new(slat_id, Arc::clone(&self.emit)),
-            download_handler: SlatDownloadHandler::new(Arc::clone(&self.emit)),
+            download_handler: SlatDownloadHandler::new(
+                Arc::clone(&self.emit),
+                Arc::clone(&self.canceled_downloads),
+            ),
             context_menu_handler: SlatContextMenuHandler::new(slat_id, Arc::clone(&self.emit)),
         });
 
@@ -1199,6 +1209,7 @@ fn main() {
         registry: Arc::new(Mutex::new(RenderRegistry::new())),
         policy,
         bridge_state: Arc::new(Mutex::new(BridgeState::default())),
+        canceled_downloads: Arc::new(Mutex::new(HashSet::new())),
         profile_dir,
         container_contexts: HashMap::new(),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),

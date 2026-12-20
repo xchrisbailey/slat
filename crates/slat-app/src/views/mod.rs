@@ -1,6 +1,7 @@
 pub mod chrome;
 pub mod context_menu;
 pub mod deadbolt_ui;
+pub mod downloads_panel;
 pub mod downloads_toast;
 pub mod find_bar;
 pub mod help_overlay;

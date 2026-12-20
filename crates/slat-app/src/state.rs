@@ -15,10 +15,10 @@ use crate::views::space_manager::{SpaceManagerMode, SpaceManagerState};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
-    AccentColor, Action, Config, CornerRadius, HintSession, HintStep, HistoryHit, InputMode,
-    KeyRouter, KeyStroke, KeymapOverrides, LayoutMode, Modifiers, ResolvedInput, RouteOutcome,
-    SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize,
-    WindowPadding, WorkspaceState, compute_strip_layout, compute_tile_layout,
+    AccentColor, Action, Config, CornerRadius, DownloadRecord, DownloadStatus, HintSession,
+    HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, KeymapOverrides, LayoutMode, Modifiers,
+    ResolvedInput, RouteOutcome, SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode,
+    UiFont, UiFontSize, WindowPadding, WorkspaceState, compute_strip_layout, compute_tile_layout,
     ensure_focused_visible, resolve_omnibar_input,
 };
 use slat_deadbolt::{
@@ -172,6 +172,8 @@ pub struct SlatApp {
     pub omnibar: OmnibarState,
     pub find_bar: FindBarState,
     pub downloads: Vec<DownloadToast>,
+    pub download_history: Vec<DownloadRecord>,
+    pub downloads_open: bool,
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
     pub deadbolt_picker: DeadboltPickerState,
@@ -220,6 +222,7 @@ impl SlatApp {
             .map(|r| *r.borrow())
             .unwrap_or(VaultStatus::NotRunning);
         let target_strip_scroll_x = workspace.active_space().strip_scroll_x;
+        let download_history = store.list_downloads(100).unwrap_or_default();
         let (deadbolt_msg_tx, deadbolt_msg_rx) = mpsc::channel();
 
         let mut app = Self {
@@ -237,6 +240,8 @@ impl SlatApp {
             omnibar: OmnibarState::default(),
             find_bar: FindBarState::default(),
             downloads: Vec::new(),
+            download_history,
+            downloads_open: false,
             hint_session: None,
             hint_new_slat_pending: false,
             deadbolt_picker: DeadboltPickerState::default(),
@@ -524,6 +529,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
+        self.downloads_open = false;
         if self.passkey_prompt.open {
             self.cancel_passkey_prompt();
         }
@@ -726,6 +732,7 @@ impl SlatApp {
                 }
             }
             "help" | "keys" => self.open_help(),
+            "downloads" | "dl" => self.open_downloads_panel(),
             "settings" | "prefs" | "config" => self.open_settings(),
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
@@ -927,6 +934,7 @@ impl SlatApp {
                     || self.settings.open
                     || self.space_manager.open
                     || self.context_menu.open
+                    || self.downloads_open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
@@ -937,6 +945,7 @@ impl SlatApp {
                 self.space_manager.open = false;
                 self.space_manager.confirm_delete = false;
                 self.context_menu.open = false;
+                self.downloads_open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -964,6 +973,7 @@ impl SlatApp {
                 self.space_manager.open = false;
                 self.space_manager.confirm_delete = false;
                 self.context_menu.open = false;
+                self.downloads_open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -972,6 +982,9 @@ impl SlatApp {
             }
             Action::ToggleHelp => {
                 self.toggle_help();
+            }
+            Action::ToggleDownloads => {
+                self.toggle_downloads_panel();
             }
             Action::ToggleSettings => {
                 self.toggle_settings();
@@ -1086,14 +1099,25 @@ impl SlatApp {
                 } => {
                     self.downloads.push(DownloadToast {
                         download_id,
-                        filename,
-                        url,
+                        filename: filename.clone(),
+                        url: url.clone(),
                         received_bytes: 0,
                         total_bytes,
                         done: false,
                         success: false,
                         path: None,
                         error: None,
+                    });
+                    self.sync_download_record(DownloadRecord {
+                        download_id,
+                        filename,
+                        url,
+                        path: None,
+                        received_bytes: 0,
+                        total_bytes,
+                        status: DownloadStatus::InProgress,
+                        error: None,
+                        started_at_epoch: now_epoch_secs(),
                     });
                 }
                 EngineMsg::DownloadProgress {
@@ -1109,6 +1133,17 @@ impl SlatApp {
                         item.received_bytes = received_bytes;
                         item.total_bytes = total_bytes;
                     }
+                    if let Some(existing) = self
+                        .download_history
+                        .iter()
+                        .find(|d| d.download_id == download_id)
+                        .cloned()
+                    {
+                        let mut updated = existing;
+                        updated.received_bytes = received_bytes;
+                        updated.total_bytes = total_bytes.or(updated.total_bytes);
+                        self.sync_download_record(updated);
+                    }
                 }
                 EngineMsg::DownloadDone {
                     download_id,
@@ -1123,8 +1158,29 @@ impl SlatApp {
                     {
                         item.done = true;
                         item.success = success;
-                        item.path = Some(path);
-                        item.error = error;
+                        item.path = Some(path.clone());
+                        item.error = error.clone();
+                    }
+                    if let Some(existing) = self
+                        .download_history
+                        .iter()
+                        .find(|d| d.download_id == download_id)
+                        .cloned()
+                    {
+                        let mut updated = existing;
+                        updated.path = Some(path);
+                        updated.status = if success {
+                            DownloadStatus::Completed
+                        } else if error.as_deref() == Some("download canceled") {
+                            DownloadStatus::Canceled
+                        } else {
+                            DownloadStatus::Failed
+                        };
+                        updated.error = error;
+                        if success && let Some(total) = updated.total_bytes {
+                            updated.received_bytes = updated.received_bytes.max(total);
+                        }
+                        self.sync_download_record(updated);
                     }
                 }
                 EngineMsg::SlatCrashed { slat_id } => {
@@ -1281,6 +1337,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
+        self.downloads_open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1319,6 +1376,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
+        self.downloads_open = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1874,6 +1932,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
+        self.downloads_open = false;
         self.settings.open = true;
         self.settings.feedback = None;
         self.sync_settings_inputs();
@@ -2010,6 +2069,7 @@ impl SlatApp {
         self.help_open = false;
         self.settings.open = false;
         self.context_menu.open = false;
+        self.downloads_open = false;
         self.space_manager.open = true;
         self.space_manager.mode = SpaceManagerMode::Manage;
         self.space_manager.selected_space = space_id.or(Some(self.workspace.active_space));
@@ -2306,6 +2366,7 @@ impl SlatApp {
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
+        self.downloads_open = false;
 
         if self
             .workspace
@@ -2401,6 +2462,155 @@ impl SlatApp {
                 }
             }
         }
+    }
+
+    fn sync_download_record(&mut self, rec: DownloadRecord) {
+        let _ = self.store.upsert_download(&rec);
+        if let Some(existing) = self
+            .download_history
+            .iter_mut()
+            .find(|d| d.download_id == rec.download_id)
+        {
+            *existing = rec;
+        } else {
+            self.download_history.insert(0, rec);
+        }
+    }
+
+    pub fn open_downloads_panel(&mut self) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
+        self.downloads_open = true;
+        self.download_history = self.store.list_downloads(100).unwrap_or_default();
+        self.input_mode = InputMode::Downloads;
+    }
+
+    pub fn close_downloads_panel(&mut self) {
+        self.downloads_open = false;
+        if self.input_mode == InputMode::Downloads {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn toggle_downloads_panel(&mut self) {
+        if self.downloads_open {
+            self.close_downloads_panel();
+        } else {
+            self.open_downloads_panel();
+        }
+    }
+
+    pub fn cancel_download(&mut self, download_id: u64) {
+        self.engine.send(HostMsg::CancelDownload { download_id });
+        if let Some(toast) = self
+            .downloads
+            .iter_mut()
+            .find(|d| d.download_id == download_id)
+        {
+            toast.done = true;
+            toast.success = false;
+            toast.error = Some("Canceled".to_string());
+        }
+        if let Some(existing) = self
+            .download_history
+            .iter()
+            .find(|d| d.download_id == download_id)
+            .cloned()
+        {
+            let mut updated = existing;
+            updated.status = DownloadStatus::Canceled;
+            updated.error = Some("Canceled".to_string());
+            self.sync_download_record(updated);
+        }
+    }
+
+    pub fn retry_download(&mut self, download_id: u64) {
+        let Some(url) = self
+            .download_history
+            .iter()
+            .find(|d| d.download_id == download_id)
+            .map(|d| d.url.clone())
+        else {
+            return;
+        };
+        if url.is_empty() {
+            return;
+        }
+        self.navigate_focused(&url);
+        self.status_notice = Some("Retrying download...".to_string());
+    }
+
+    pub fn remove_download_record(&mut self, download_id: u64) {
+        self.downloads.retain(|d| d.download_id != download_id);
+        self.download_history
+            .retain(|d| d.download_id != download_id);
+        let _ = self.store.delete_download(download_id);
+    }
+
+    pub fn clear_completed_downloads(&mut self) {
+        self.downloads.retain(|d| !d.done);
+        self.download_history
+            .retain(|d| d.status == DownloadStatus::InProgress);
+        let _ = self.store.clear_completed_downloads();
+    }
+
+    pub fn open_download_file(&mut self, download_id: u64) {
+        let path_opt = self
+            .download_history
+            .iter()
+            .find(|d| d.download_id == download_id)
+            .and_then(|d| d.path.clone())
+            .or_else(|| {
+                self.downloads
+                    .iter()
+                    .find(|d| d.download_id == download_id)
+                    .and_then(|d| d.path.clone())
+            });
+        let Some(path) = path_opt else {
+            self.status_notice = Some("Download path unavailable".to_string());
+            return;
+        };
+        if !path.exists() {
+            self.status_notice = Some("Downloaded file not found on disk".to_string());
+            return;
+        }
+        let _ = std::process::Command::new("open").arg(&path).spawn();
+    }
+
+    pub fn reveal_download_in_finder(&mut self, download_id: u64) {
+        let path_opt = self
+            .download_history
+            .iter()
+            .find(|d| d.download_id == download_id)
+            .and_then(|d| d.path.clone())
+            .or_else(|| {
+                self.downloads
+                    .iter()
+                    .find(|d| d.download_id == download_id)
+                    .and_then(|d| d.path.clone())
+            });
+        let Some(path) = path_opt else {
+            self.status_notice = Some("Download path unavailable".to_string());
+            return;
+        };
+        if !path.exists() {
+            self.status_notice = Some("Downloaded file not found on disk".to_string());
+            return;
+        }
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn();
     }
 
     pub fn persist_config(&mut self, success_msg: &str) {
@@ -3415,7 +3625,7 @@ impl SlatApp {
             RouteOutcome::ForwardToPage => {
                 if matches!(
                     self.input_mode,
-                    InputMode::Settings | InputMode::SpaceManager
+                    InputMode::Settings | InputMode::SpaceManager | InputMode::Downloads
                 ) {
                     return false;
                 }
@@ -3580,6 +3790,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if state.context_menu.open {
         root = root.child(views::context_menu::view(state, &palette, win_w, win_h));
+    }
+    if state.downloads_open {
+        root = root.child(views::downloads_panel::view(state, &palette, win_w, win_h));
     }
 
     root
@@ -5024,7 +5237,7 @@ mod tests {
             // Scroll to Modes, Privacy & Deadbolt and start recording for `toggle_shield`.
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
             rt.set_wheel_glide(false);
-            rt.wheel(sx, sy, -1050.0);
+            rt.wheel(sx, sy, -1180.0);
             rt.frame(1.0 / 60.0);
 
             rt.click("settings-kb-record-toggle_shield");
@@ -5083,7 +5296,7 @@ mod tests {
             rt.click("settings-pill");
             rt.click("settings-tab-keybindings");
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
-            rt.wheel(sx, sy, -1050.0);
+            rt.wheel(sx, sy, -1180.0);
             rt.frame(1.0 / 60.0);
             rt.click("settings-kb-reset-toggle_shield");
             rt.frame(1.0 / 60.0);
@@ -5096,12 +5309,147 @@ mod tests {
             );
 
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
-            rt.wheel(sx, sy, 1200.0);
+            rt.wheel(sx, sy, 1300.0);
             rt.frame(1.0 / 60.0);
             rt.click("settings-kb-reset-all");
             rt.frame(1.0 / 60.0);
             assert!(rt.state.config.keybindings.bare.is_empty());
             assert!(rt.state.config.keybindings.cmd.is_empty());
+        }
+    }
+
+    #[test]
+    fn headless_downloads_manager_persistence_cancel_retry_clear_and_zero_overflow() {
+        for size in [(1280.0_f32, 800.0_f32), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-dl.db");
+            let rt_tokio = Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let store = Store::open(&db_path).unwrap();
+            let engine = MockEngineHost::new();
+            let sent_log = engine.sent_log();
+            let incoming = engine.incoming_handle();
+            let deadbolt: Arc<dyn DeadboltBackend> =
+                Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+            let app = SlatApp::with_backends(
+                Arc::clone(&rt_tokio),
+                Config::default(),
+                store,
+                Box::new(engine),
+                deadbolt,
+            );
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            {
+                let mut q = incoming.lock().unwrap();
+                q.push_back(EngineMsg::DownloadStarted {
+                    download_id: 1,
+                    url: "https://example.org/active.zip".into(),
+                    filename: "active.zip".into(),
+                    total_bytes: Some(1000),
+                });
+                q.push_back(EngineMsg::DownloadProgress {
+                    download_id: 1,
+                    received_bytes: 500,
+                    total_bytes: Some(1000),
+                });
+                q.push_back(EngineMsg::DownloadStarted {
+                    download_id: 2,
+                    url: "https://example.org/done.pdf".into(),
+                    filename: "done.pdf".into(),
+                    total_bytes: Some(2048),
+                });
+                q.push_back(EngineMsg::DownloadDone {
+                    download_id: 2,
+                    path: tmp.path().join("done.pdf"),
+                    success: true,
+                    error: None,
+                });
+            }
+            rt.frame(1.0 / 60.0);
+            assert!(rt.overflow_warnings().is_empty());
+
+            // Open Downloads manager via top-rail `Downloads` pill.
+            rt.click("downloads-pill");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.downloads_open);
+            assert_eq!(rt.state.input_mode, InputMode::Downloads);
+            assert_eq!(rt.state.download_history.len(), 2);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "downloads manager overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Scroll & cancel active download #1.
+            let (sx, sy) = rt.find("downloads-list").unwrap();
+            rt.set_wheel_glide(false);
+            rt.wheel(sx, sy, -160.0);
+            rt.frame(1.0 / 60.0);
+            sent_log.lock().unwrap().clear();
+            rt.click("download-cancel-1");
+            rt.frame(1.0 / 60.0);
+            assert!(
+                sent_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, HostMsg::CancelDownload { download_id: 1 }))
+            );
+
+            // Retry now-canceled download #1.
+            rt.click("download-retry-1");
+            rt.frame(1.0 / 60.0);
+            assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
+                m,
+                HostMsg::Navigate { url, .. } if url == "https://example.org/active.zip"
+            )));
+
+            // Copy URL on completed download #2 (scroll back up to make it visible if needed).
+            let (sx, sy) = rt.find("downloads-list").unwrap();
+            rt.wheel(sx, sy, 200.0);
+            rt.frame(1.0 / 60.0);
+            rt.click("download-copy-2");
+            assert_eq!(
+                rt.state.last_clipboard_copy.as_deref(),
+                Some("https://example.org/done.pdf")
+            );
+
+            // Clear finished removes both #1 (Canceled) and #2 (Completed).
+            rt.click("downloads-clear-completed");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.download_history.is_empty());
+
+            rt.click("downloads-panel-close");
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.downloads_open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            // Add another persisted download and verify it survives SQLite reload.
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::DownloadStarted {
+                    download_id: 3,
+                    url: "https://example.org/persist.tar.zst".into(),
+                    filename: "persist.tar.zst".into(),
+                    total_bytes: Some(4096),
+                });
+            rt.frame(1.0 / 60.0);
+            drop(rt);
+
+            let reloaded = Store::open(&db_path).unwrap().list_downloads(50).unwrap();
+            assert_eq!(reloaded.len(), 1);
+            assert_eq!(reloaded[0].filename, "persist.tar.zst");
         }
     }
 }

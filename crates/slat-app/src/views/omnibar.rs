@@ -47,6 +47,7 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":shield", "Toggle adblock shield for current site"),
             (":update-filters", "Reload local filter lists"),
             (":theme <system|light|dark>", "Set UI theme"),
+            (":downloads", "Open Downloads manager"),
             (":settings", "Open Slat settings panel"),
             (":help", "Show keybinding cheatsheet"),
         ];

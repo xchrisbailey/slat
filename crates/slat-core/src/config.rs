@@ -346,6 +346,13 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         is_cmd: true,
     },
     KeybindingSpec {
+        id: "toggle_downloads",
+        category: KeybindingCategory::Navigation,
+        label: "Open Downloads manager",
+        default_key: "cmd+shift+j",
+        is_cmd: true,
+    },
+    KeybindingSpec {
         id: "zoom_in",
         category: KeybindingCategory::Navigation,
         label: "Zoom in",
@@ -538,6 +545,7 @@ impl KeymapOverrides {
             "scroll_half_up" => Some(Action::ScrollBy { dx: 0, dy: -320 }),
             "scroll_bottom" => Some(Action::ScrollBottom),
             "open_find" => Some(Action::OpenFind),
+            "toggle_downloads" => Some(Action::ToggleDownloads),
             "zoom_in" => Some(Action::ZoomIn),
             "zoom_out" => Some(Action::ZoomOut),
             "zoom_reset" => Some(Action::ZoomReset),

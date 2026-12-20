@@ -225,6 +225,9 @@ pub enum HostMsg {
         slat_id: SlatId,
         command: EditCommand,
     },
+    CancelDownload {
+        download_id: u64,
+    },
     Shutdown,
 }
 
@@ -589,10 +592,11 @@ mod tests {
                 slat_id: s1,
                 command: EditCommand::Copy,
             },
+            HostMsg::CancelDownload { download_id: 11 },
             HostMsg::Shutdown,
         ];
 
-        assert_eq!(cases.len(), 33);
+        assert_eq!(cases.len(), 34);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize HostMsg");
             assert!(line.ends_with('\n'));

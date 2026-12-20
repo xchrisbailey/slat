@@ -30,6 +30,49 @@ impl Default for SitePref {
     }
 }
 
+/// Status of a persisted or active file download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DownloadStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl DownloadStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "canceled" => Self::Canceled,
+            _ => Self::InProgress,
+        }
+    }
+}
+
+/// Persisted download record stored in SQLite (`downloads` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRecord {
+    pub download_id: u64,
+    pub filename: String,
+    pub url: String,
+    pub path: Option<PathBuf>,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub status: DownloadStatus,
+    pub error: Option<String>,
+    pub started_at_epoch: i64,
+}
+
 /// History search hit ranked by FTS5 match + frecency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryHit {
@@ -199,6 +242,18 @@ impl Store {
                 host TEXT PRIMARY KEY,
                 zoom_level REAL NOT NULL DEFAULT 0.0,
                 shield_enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                download_id INTEGER PRIMARY KEY,
+                filename TEXT NOT NULL,
+                url TEXT NOT NULL,
+                path TEXT,
+                received_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                started_at_epoch INTEGER NOT NULL
             );
             ",
         )?;
@@ -479,6 +534,86 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Inserts or updates a download record in the persistent downloads table.
+    pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<(), StoreError> {
+        let path_str = rec.path.as_ref().map(|p| p.to_string_lossy().to_string());
+        self.conn.execute(
+            "INSERT INTO downloads (
+                download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(download_id) DO UPDATE SET
+                filename = excluded.filename,
+                url = excluded.url,
+                path = COALESCE(excluded.path, downloads.path),
+                received_bytes = excluded.received_bytes,
+                total_bytes = COALESCE(excluded.total_bytes, downloads.total_bytes),
+                status = excluded.status,
+                error = excluded.error",
+            params![
+                rec.download_id as i64,
+                rec.filename,
+                rec.url,
+                path_str,
+                rec.received_bytes as i64,
+                rec.total_bytes.map(|t| t as i64),
+                rec.status.as_str(),
+                rec.error,
+                rec.started_at_epoch,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists up to `limit` most recent downloads ordered newest-first.
+    pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch
+             FROM downloads
+             ORDER BY started_at_epoch DESC, download_id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![(limit.max(1)) as i64], |row| {
+            let id: i64 = row.get(0)?;
+            let path_opt: Option<String> = row.get(3)?;
+            let received: i64 = row.get(4)?;
+            let total_opt: Option<i64> = row.get(5)?;
+            let status_str: String = row.get(6)?;
+            Ok(DownloadRecord {
+                download_id: id.max(0) as u64,
+                filename: row.get(1)?,
+                url: row.get(2)?,
+                path: path_opt.map(PathBuf::from),
+                received_bytes: received.max(0) as u64,
+                total_bytes: total_opt.map(|t| t.max(0) as u64),
+                status: DownloadStatus::from_db(&status_str),
+                error: row.get(7)?,
+                started_at_epoch: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a single persisted download entry by ID.
+    pub fn delete_download(&self, download_id: u64) -> Result<bool, StoreError> {
+        let affected = self.conn.execute(
+            "DELETE FROM downloads WHERE download_id = ?1",
+            params![download_id as i64],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes all finished (completed, failed, or canceled) downloads, keeping in-progress items.
+    pub fn clear_completed_downloads(&self) -> Result<usize, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM downloads WHERE status != 'in_progress'", [])?;
+        Ok(affected)
+    }
 }
 
 fn map_history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
@@ -611,5 +746,48 @@ mod tests {
             resolve_omnibar_input("rust edition 2024", tmpl),
             ResolvedInput::Navigate("https://duckduckgo.com/?q=rust+edition+2024".to_string())
         );
+    }
+
+    #[test]
+    fn downloads_store_round_trip_and_clear_completed() {
+        let store = Store::open_in_memory().unwrap();
+        let active = DownloadRecord {
+            download_id: 1,
+            filename: "iso.tar.zst".into(),
+            url: "https://example.org/iso.tar.zst".into(),
+            path: None,
+            received_bytes: 512,
+            total_bytes: Some(4096),
+            status: DownloadStatus::InProgress,
+            error: None,
+            started_at_epoch: 100,
+        };
+        let done = DownloadRecord {
+            download_id: 2,
+            filename: "notes.pdf".into(),
+            url: "https://example.org/notes.pdf".into(),
+            path: Some(PathBuf::from("/tmp/Downloads/notes.pdf")),
+            received_bytes: 2048,
+            total_bytes: Some(2048),
+            status: DownloadStatus::Completed,
+            error: None,
+            started_at_epoch: 200,
+        };
+        store.upsert_download(&active).unwrap();
+        store.upsert_download(&done).unwrap();
+
+        let listed = store.list_downloads(50).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].download_id, 2);
+        assert_eq!(listed[1].download_id, 1);
+
+        let cleared = store.clear_completed_downloads().unwrap();
+        assert_eq!(cleared, 1);
+        let remaining = store.list_downloads(50).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].download_id, 1);
+
+        assert!(store.delete_download(1).unwrap());
+        assert!(store.list_downloads(50).unwrap().is_empty());
     }
 }

@@ -775,6 +775,27 @@ pub fn run_all() -> Result<(), String> {
             }
         }
 
+        // 6e. Downloads manager opens cleanly via Cmd+Shift+J with zero overflow warnings.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        press_key(
+            &mut rt,
+            Key::Command('j'),
+            cmd_shift,
+            "open downloads panel",
+        )?;
+        if !rt.state.downloads_open || rt.state.input_mode != InputMode::Downloads {
+            return Err("expected Downloads manager open".to_string());
+        }
+        assert_no_overflow(&rt, "downloads panel")?;
+        press_key(&mut rt, Key::Escape, Mods::NONE, "close downloads panel")?;
+        if rt.state.downloads_open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Downloads manager closed after Esc".to_string());
+        }
+
         // Ensure Strip/Space counts are persisted cleanly before restart check.
         rt.update(|app, _tx| app.flush_persistence());
     }

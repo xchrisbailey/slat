@@ -323,6 +323,42 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 ),
         );
     }
+    let show_downloads =
+        !state.downloads.is_empty() || !state.download_history.is_empty() || state.downloads_open;
+    if show_downloads {
+        let active_dl = state.downloads.iter().any(|d| !d.done);
+        let downloads_pill = row()
+            .key("downloads-pill")
+            .role("button")
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(7.0)
+            .continuous_corners()
+            .center_y()
+            .shrink_by(0.0)
+            .fill(if state.downloads_open {
+                palette.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press)
+            .press_scale(0.96)
+            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                app.toggle_downloads_panel();
+            })
+            .children(active_dl.then(|| chrome::status_dot(palette.accent, 6.0)))
+            .child(text("Downloads").font(compact_style).color(
+                if state.downloads_open || active_dl {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                },
+            ));
+        right_pills = right_pills.child(downloads_pill);
+    }
+
     right_pills = right_pills
         .child(layout_pill)
         .child(vault_pill)
