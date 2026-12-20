@@ -7,8 +7,9 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::types::{
-    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary, SavedLogin,
-    SubmitCheckResult, UnlockOutcome, VaultStatus,
+    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary,
+    PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult, PasskeyGetParams,
+    PasskeyListResult, SavedLogin, SubmitCheckResult, UnlockOutcome, VaultStatus,
 };
 
 /// Boxed future returned by [`DeadboltBackend`] operations so implementations
@@ -81,4 +82,23 @@ pub trait DeadboltBackend: Send + Sync {
         username: &'a str,
         password: &'a str,
     ) -> BoxFuture<'a, Result<SavedLogin, DeadboltError>>;
+
+    /// Lists saved passkeys matching `origin` / `rp_id` (`PasskeyList`).
+    fn list_passkeys<'a>(
+        &'a self,
+        origin: &'a str,
+        rp_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PasskeyListResult, DeadboltError>>;
+
+    /// Creates and stores a new passkey in Deadbolt (`PasskeyCreate`, Touch ID verification when enabled).
+    fn create_passkey<'a>(
+        &'a self,
+        params: PasskeyCreateParams,
+    ) -> BoxFuture<'a, Result<PasskeyCreatedResult, DeadboltError>>;
+
+    /// Signs a WebAuthn assertion using a stored passkey (`PasskeyGet`).
+    fn get_passkey<'a>(
+        &'a self,
+        params: PasskeyGetParams,
+    ) -> BoxFuture<'a, Result<PasskeyAssertionResult, DeadboltError>>;
 }

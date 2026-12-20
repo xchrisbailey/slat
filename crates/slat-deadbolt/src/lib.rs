@@ -10,9 +10,11 @@ pub mod types;
 
 pub use backend::{BoxFuture, DeadboltBackend};
 pub use live::LiveDeadboltBackend;
-pub use mock::{MockDeadboltBackend, MockLogin, MockUnlockBehavior, MockUnlockCall};
+pub use mock::{MockDeadboltBackend, MockLogin, MockPasskey, MockUnlockBehavior, MockUnlockCall};
 pub use origin::{is_eligible_origin, normalize_eligible_origin, validate_eligible_url};
 pub use types::{
-    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary, SavedLogin,
-    SubmitCheckResult, UnlockOutcome, VaultStatus,
+    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary,
+    PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult, PasskeyGetParams,
+    PasskeyListResult, PasskeySummary, PasskeyVerify, SavedLogin, SubmitCheckResult, UnlockOutcome,
+    VaultStatus,
 };

@@ -13,6 +13,7 @@ pub enum InputMode {
     Omnibar,
     Find,
     DeadboltPicker,
+    PasskeyPrompt,
     Help,
 }
 
@@ -26,6 +27,7 @@ impl InputMode {
             Self::Omnibar => "OMNIBAR",
             Self::Find => "FIND",
             Self::DeadboltPicker => "DEADBOLT",
+            Self::PasskeyPrompt => "PASSKEY",
             Self::Help => "HELP",
         }
     }
@@ -170,13 +172,14 @@ impl KeyRouter {
             return RouteOutcome::ForwardToPage;
         }
 
-        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, Help) handle their own non-Cmd input.
+        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, PasskeyPrompt, Help) handle their own non-Cmd input.
         if matches!(
             mode,
             InputMode::Hint
                 | InputMode::Omnibar
                 | InputMode::Find
                 | InputMode::DeadboltPicker
+                | InputMode::PasskeyPrompt
                 | InputMode::Help
         ) {
             self.pending_prefix = None;

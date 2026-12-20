@@ -6,6 +6,7 @@ use crate::engine_host::{
 use crate::theme::{ThemePalette, color_scheme_of};
 use crate::views;
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
+use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
@@ -16,10 +17,14 @@ use slat_core::{
 };
 use slat_deadbolt::{
     DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
-    LiveDeadboltBackend, LoginSummary, SavedLogin, SubmitCheckResult, UnlockOutcome, VaultStatus,
+    LiveDeadboltBackend, LoginSummary, PasskeyAssertionResult, PasskeyCreateParams,
+    PasskeyCreatedResult, PasskeyGetParams, PasskeyListResult, PasskeySummary, PasskeyVerify,
+    SavedLogin, SubmitCheckResult, UnlockOutcome, VaultStatus, is_eligible_origin,
     validate_eligible_url,
 };
-use slat_ipc::{EngineMsg, HostMsg};
+use slat_ipc::{
+    EngineMsg, HostMsg, PasskeyAssertionPayload, PasskeyCreatedPayload, PasskeyReplyPayload,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -113,6 +118,23 @@ pub enum DeadboltUiEvent {
         banner: Option<SaveLoginBanner>,
     },
     Saved(Result<SavedLogin, DeadboltError>),
+    PasskeysListed {
+        request_id: u64,
+        conditional: bool,
+        slat_id: SlatId,
+        result: Result<PasskeyListResult, DeadboltError>,
+    },
+    PasskeyCreated {
+        slat_id: SlatId,
+        request_id: u64,
+        result: Result<PasskeyCreatedResult, DeadboltError>,
+    },
+    PasskeyAssertion {
+        slat_id: SlatId,
+        request_id: u64,
+        conditional: bool,
+        result: Result<PasskeyAssertionResult, DeadboltError>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadToast {
@@ -145,6 +167,9 @@ pub struct SlatApp {
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
     pub deadbolt_picker: DeadboltPickerState,
+    pub passkey_prompt: PasskeyPromptState,
+    pub conditional_passkeys: HashMap<SlatId, PendingConditionalPasskey>,
+    pub active_passkey_task: Option<(u64, tokio::task::JoinHandle<()>)>,
     pub help_open: bool,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
@@ -202,6 +227,9 @@ impl SlatApp {
             hint_session: None,
             hint_new_slat_pending: false,
             deadbolt_picker: DeadboltPickerState::default(),
+            passkey_prompt: PasskeyPromptState::default(),
+            conditional_passkeys: HashMap::new(),
+            active_passkey_task: None,
             help_open: false,
             save_banner: None,
             login_forms: HashMap::new(),
@@ -449,6 +477,9 @@ impl SlatApp {
 
     pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
         self.help_open = false;
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
         self.omnibar.open = true;
         self.omnibar.mode = mode;
         self.omnibar.query = TextEdit::new(prefill);
@@ -478,6 +509,15 @@ impl SlatApp {
 
     pub fn close_slat_by_id(&mut self, slat_id: SlatId) {
         if self.workspace.close_slat(slat_id).is_some() {
+            self.conditional_passkeys.remove(&slat_id);
+            if self.passkey_prompt.open && self.passkey_prompt.slat_id == Some(slat_id) {
+                let req_id = self.passkey_prompt.request_id;
+                self.abort_active_passkey_task(Some(req_id));
+                self.passkey_prompt.open = false;
+                if self.input_mode == InputMode::PasskeyPrompt {
+                    self.input_mode = InputMode::Normal;
+                }
+            }
             self.engine.send(HostMsg::CloseSlat { slat_id });
             self.engine.unregister_surface(slat_id);
             self.surfaces.remove(&slat_id);
@@ -819,6 +859,9 @@ impl SlatApp {
             }
             Action::EnterHintMode { new_slat } => {
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
+                    if self.passkey_prompt.open {
+                        self.cancel_passkey_prompt();
+                    }
                     self.help_open = false;
                     self.hint_session = None;
                     self.hint_new_slat_pending = new_slat;
@@ -827,10 +870,16 @@ impl SlatApp {
                 }
             }
             Action::EnterPassThrough => {
+                if self.passkey_prompt.open {
+                    self.cancel_passkey_prompt();
+                }
                 self.help_open = false;
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
+                if self.passkey_prompt.open {
+                    self.cancel_passkey_prompt();
+                }
                 let had_chrome_mode = self.omnibar.open
                     || self.find_bar.open
                     || self.hint_session.is_some()
@@ -861,6 +910,9 @@ impl SlatApp {
                 self.input_mode = InputMode::Normal;
             }
             Action::OpenFind => {
+                if self.passkey_prompt.open {
+                    self.cancel_passkey_prompt();
+                }
                 self.help_open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
@@ -1065,6 +1117,83 @@ impl SlatApp {
                 } => {
                     self.check_submitted_login(slat_id, origin, url, title, username, password);
                 }
+                EngineMsg::PasskeyCapabilitiesRequested {
+                    slat_id,
+                    request_id,
+                    origin,
+                } => {
+                    let ready = matches!(
+                        self.vault_status,
+                        VaultStatus::Ready | VaultStatus::Locked { .. }
+                    ) && is_eligible_origin(&origin);
+                    self.engine.send(HostMsg::PasskeyReply {
+                        slat_id,
+                        request_id,
+                        reply: PasskeyReplyPayload::Capabilities { ready },
+                    });
+                }
+                EngineMsg::PasskeyCreateRequested {
+                    slat_id,
+                    request_id,
+                    origin,
+                    rp_id,
+                    challenge,
+                    user_id,
+                    user_name,
+                    user_display_name,
+                    algorithms,
+                    exclude,
+                    user_verification,
+                    attachment,
+                    attestation,
+                    has_unsupported_extensions,
+                } => {
+                    self.handle_passkey_create_request(
+                        slat_id,
+                        request_id,
+                        origin,
+                        rp_id,
+                        challenge,
+                        user_id,
+                        user_name,
+                        user_display_name,
+                        algorithms,
+                        exclude,
+                        user_verification,
+                        attachment,
+                        attestation,
+                        has_unsupported_extensions,
+                    );
+                }
+                EngineMsg::PasskeyGetRequested {
+                    slat_id,
+                    request_id,
+                    origin,
+                    rp_id,
+                    challenge,
+                    allow,
+                    user_verification,
+                    mediation,
+                    has_unsupported_extensions,
+                } => {
+                    self.handle_passkey_get_request(
+                        slat_id,
+                        request_id,
+                        origin,
+                        rp_id,
+                        challenge,
+                        allow,
+                        user_verification,
+                        mediation,
+                        has_unsupported_extensions,
+                    );
+                }
+                EngineMsg::PasskeyCancelled {
+                    slat_id,
+                    request_id,
+                } => {
+                    self.handle_passkey_cancelled(slat_id, request_id);
+                }
                 EngineMsg::SlatCursor { .. } | EngineMsg::FrameAck { .. } => {}
             }
         }
@@ -1088,6 +1217,9 @@ impl SlatApp {
         let Some(slat_id) = self.workspace.active_space().focused_slat else {
             return;
         };
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
         self.help_open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
@@ -1116,12 +1248,529 @@ impl SlatApp {
     }
 
     pub fn open_help(&mut self) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
         self.deadbolt_picker.open = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
+    }
+
+    fn effective_rp_id(origin: &str, rp_id: Option<&str>) -> String {
+        if let Some(rp) = rp_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return rp.to_ascii_lowercase();
+        }
+        url::Url::parse(origin)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_else(|| origin.to_string())
+    }
+
+    fn filter_passkeys_by_allow(
+        passkeys: Vec<PasskeySummary>,
+        allow: Option<&[Option<String>]>,
+    ) -> Vec<PasskeySummary> {
+        let Some(allow_list) = allow else {
+            return passkeys;
+        };
+        if allow_list.is_empty() {
+            return passkeys;
+        }
+        let ids: Vec<&str> = allow_list.iter().filter_map(|id| id.as_deref()).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        passkeys
+            .into_iter()
+            .filter(|pk| ids.iter().any(|allowed| *allowed == pk.credential_id))
+            .collect()
+    }
+
+    fn abort_active_passkey_task(&mut self, expected_request_id: Option<u64>) {
+        let should_abort = match (&self.active_passkey_task, expected_request_id) {
+            (Some((req_id, _)), Some(expected)) => *req_id == expected,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_abort && let Some((_, handle)) = self.active_passkey_task.take() {
+            handle.abort();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_passkey_create_request(
+        &mut self,
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+        rp_id: Option<String>,
+        challenge: String,
+        user_id: String,
+        user_name: String,
+        user_display_name: String,
+        algorithms: Option<Vec<Option<i32>>>,
+        exclude: Vec<String>,
+        user_verification: Option<String>,
+        attachment: Option<String>,
+        attestation: Option<String>,
+        has_unsupported_extensions: bool,
+    ) {
+        let alg_ok = match &algorithms {
+            Some(list) if !list.is_empty() => list.contains(&Some(-7)),
+            _ => true,
+        };
+        let attach_ok = !attachment
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("cross-platform"));
+        let attest_ok = !attestation.as_deref().is_some_and(|a| {
+            a.eq_ignore_ascii_case("direct") || a.eq_ignore_ascii_case("enterprise")
+        });
+        if !is_eligible_origin(&origin)
+            || challenge.is_empty()
+            || user_id.is_empty()
+            || has_unsupported_extensions
+            || !alg_ok
+            || !attach_ok
+            || !attest_ok
+        {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Fallback,
+            });
+            return;
+        }
+
+        if self.passkey_prompt.open {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Error {
+                    name: "NotAllowedError".to_string(),
+                    message: "Another passkey prompt is already active.".to_string(),
+                },
+            });
+            return;
+        }
+
+        self.vault_status = self.deadbolt.status();
+        if matches!(
+            self.vault_status,
+            VaultStatus::NotRunning | VaultStatus::ProtocolMismatch { .. }
+        ) {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Fallback,
+            });
+            return;
+        }
+
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+
+        let effective_rp_id = Self::effective_rp_id(&origin, rp_id.as_deref());
+        let verify = PasskeyVerify::from_webauthn_str(user_verification.as_deref());
+        self.passkey_prompt = PasskeyPromptState {
+            open: true,
+            slat_id: Some(slat_id),
+            request_id,
+            origin: origin.clone(),
+            rp_id: rp_id.clone(),
+            effective_rp_id,
+            challenge,
+            verify,
+            selected: 0,
+            loading: self.vault_status == VaultStatus::Ready,
+            busy: false,
+            can_verify: true,
+            error: None,
+            kind: PasskeyPromptKind::Create {
+                user_id,
+                user_name,
+                user_display_name,
+                exclude,
+            },
+        };
+        self.input_mode = InputMode::PasskeyPrompt;
+
+        if self.vault_status == VaultStatus::Ready {
+            self.load_passkeys_for_prompt(slat_id, request_id, origin, rp_id, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_passkey_get_request(
+        &mut self,
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+        rp_id: Option<String>,
+        challenge: String,
+        allow: Option<Vec<Option<String>>>,
+        user_verification: Option<String>,
+        mediation: Option<String>,
+        has_unsupported_extensions: bool,
+    ) {
+        if !is_eligible_origin(&origin) || challenge.is_empty() || has_unsupported_extensions {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Fallback,
+            });
+            return;
+        }
+
+        let is_conditional = mediation
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("conditional"));
+        let effective_rp_id = Self::effective_rp_id(&origin, rp_id.as_deref());
+        let verify = PasskeyVerify::from_webauthn_str(user_verification.as_deref());
+        self.vault_status = self.deadbolt.status();
+
+        if is_conditional {
+            self.conditional_passkeys.insert(
+                slat_id,
+                PendingConditionalPasskey {
+                    slat_id,
+                    request_id,
+                    origin: origin.clone(),
+                    rp_id: rp_id.clone(),
+                    effective_rp_id,
+                    challenge,
+                    allow,
+                    verify,
+                    passkeys: Vec::new(),
+                    loaded: false,
+                },
+            );
+            if self.vault_status == VaultStatus::Ready {
+                self.load_passkeys_for_prompt(slat_id, request_id, origin, rp_id, true);
+            }
+            return;
+        }
+
+        if self.passkey_prompt.open {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Error {
+                    name: "NotAllowedError".to_string(),
+                    message: "Another passkey prompt is already active.".to_string(),
+                },
+            });
+            return;
+        }
+
+        if matches!(
+            self.vault_status,
+            VaultStatus::NotRunning | VaultStatus::ProtocolMismatch { .. }
+        ) {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply: PasskeyReplyPayload::Fallback,
+            });
+            return;
+        }
+
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+
+        self.passkey_prompt = PasskeyPromptState {
+            open: true,
+            slat_id: Some(slat_id),
+            request_id,
+            origin: origin.clone(),
+            rp_id: rp_id.clone(),
+            effective_rp_id,
+            challenge,
+            verify,
+            selected: 0,
+            loading: self.vault_status == VaultStatus::Ready,
+            busy: false,
+            can_verify: true,
+            error: None,
+            kind: PasskeyPromptKind::Get {
+                allow,
+                passkeys: Vec::new(),
+            },
+        };
+        self.input_mode = InputMode::PasskeyPrompt;
+
+        if self.vault_status == VaultStatus::Ready {
+            self.load_passkeys_for_prompt(slat_id, request_id, origin, rp_id, false);
+        }
+    }
+
+    fn handle_passkey_cancelled(&mut self, slat_id: SlatId, request_id: u64) {
+        if self
+            .conditional_passkeys
+            .get(&slat_id)
+            .is_some_and(|c| c.request_id == request_id)
+        {
+            self.conditional_passkeys.remove(&slat_id);
+        }
+        if self.passkey_prompt.open
+            && self.passkey_prompt.slat_id == Some(slat_id)
+            && self.passkey_prompt.request_id == request_id
+        {
+            self.abort_active_passkey_task(Some(request_id));
+            self.passkey_prompt.open = false;
+            self.passkey_prompt.busy = false;
+            if self.input_mode == InputMode::PasskeyPrompt {
+                self.input_mode = InputMode::Normal;
+            }
+        }
+    }
+
+    fn load_passkeys_for_prompt(
+        &mut self,
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+        rp_id: Option<String>,
+        conditional: bool,
+    ) {
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = backend.list_passkeys(&origin, rp_id.as_deref()).await;
+            let _ = tx.send(DeadboltUiEvent::PasskeysListed {
+                request_id,
+                conditional,
+                slat_id,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+    }
+
+    pub fn confirm_passkey_prompt(&mut self) {
+        if !self.passkey_prompt.open || self.passkey_prompt.busy {
+            return;
+        }
+        match self.vault_status {
+            VaultStatus::Locked { .. } => {
+                self.trigger_deadbolt_unlock();
+            }
+            VaultStatus::Ready => match &self.passkey_prompt.kind {
+                PasskeyPromptKind::Create { .. } => self.trigger_passkey_create(),
+                PasskeyPromptKind::Get { passkeys, .. } => {
+                    if let Some(pk) = passkeys.get(self.passkey_prompt.selected) {
+                        let pk_ref = pk.passkey_ref.clone();
+                        self.trigger_passkey_get_ref(&pk_ref);
+                    }
+                }
+            },
+            _ => self.fallback_passkey_prompt(),
+        }
+    }
+
+    pub fn cancel_passkey_prompt(&mut self) {
+        if !self.passkey_prompt.open {
+            return;
+        }
+        let req_id = self.passkey_prompt.request_id;
+        let slat_id = self.passkey_prompt.slat_id;
+        self.abort_active_passkey_task(Some(req_id));
+        self.passkey_prompt.open = false;
+        self.passkey_prompt.busy = false;
+        if self.input_mode == InputMode::PasskeyPrompt {
+            self.input_mode = InputMode::Normal;
+        }
+        if let Some(sid) = slat_id {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id: sid,
+                request_id: req_id,
+                reply: PasskeyReplyPayload::Error {
+                    name: "NotAllowedError".to_string(),
+                    message: "The operation was cancelled by the user.".to_string(),
+                },
+            });
+        }
+    }
+
+    pub fn fallback_passkey_prompt(&mut self) {
+        if !self.passkey_prompt.open {
+            return;
+        }
+        let req_id = self.passkey_prompt.request_id;
+        let slat_id = self.passkey_prompt.slat_id;
+        self.abort_active_passkey_task(Some(req_id));
+        self.passkey_prompt.open = false;
+        self.passkey_prompt.busy = false;
+        if self.input_mode == InputMode::PasskeyPrompt {
+            self.input_mode = InputMode::Normal;
+        }
+        if let Some(sid) = slat_id {
+            self.engine.send(HostMsg::PasskeyReply {
+                slat_id: sid,
+                request_id: req_id,
+                reply: PasskeyReplyPayload::Fallback,
+            });
+        }
+    }
+
+    pub fn trigger_passkey_create(&mut self) {
+        if !self.passkey_prompt.open || self.passkey_prompt.busy {
+            return;
+        }
+        let Some(slat_id) = self.passkey_prompt.slat_id else {
+            return;
+        };
+        let (user_id, user_name, user_display_name, exclude) = match &self.passkey_prompt.kind {
+            PasskeyPromptKind::Create {
+                user_id,
+                user_name,
+                user_display_name,
+                exclude,
+            } => (
+                user_id.clone(),
+                user_name.clone(),
+                user_display_name.clone(),
+                exclude.clone(),
+            ),
+            PasskeyPromptKind::Get { .. } => return,
+        };
+
+        let request_id = self.passkey_prompt.request_id;
+        self.abort_active_passkey_task(None);
+        self.passkey_prompt.busy = true;
+        self.passkey_prompt.error = None;
+
+        let params = PasskeyCreateParams {
+            origin: self.passkey_prompt.origin.clone(),
+            rp_id: self.passkey_prompt.rp_id.clone(),
+            challenge: self.passkey_prompt.challenge.clone(),
+            user_id,
+            user_name,
+            user_display_name,
+            exclude,
+            verify: self.passkey_prompt.verify,
+        };
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        let handle = self.rt.spawn(async move {
+            let result = backend.create_passkey(params).await;
+            let _ = tx.send(DeadboltUiEvent::PasskeyCreated {
+                slat_id,
+                request_id,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+        self.active_passkey_task = Some((request_id, handle));
+    }
+
+    pub fn trigger_passkey_get_ref(&mut self, passkey_ref: &str) {
+        if !self.passkey_prompt.open || self.passkey_prompt.busy {
+            return;
+        }
+        let Some(slat_id) = self.passkey_prompt.slat_id else {
+            return;
+        };
+        let request_id = self.passkey_prompt.request_id;
+        self.abort_active_passkey_task(None);
+        self.passkey_prompt.busy = true;
+        self.passkey_prompt.error = None;
+
+        let params = PasskeyGetParams {
+            origin: self.passkey_prompt.origin.clone(),
+            rp_id: self.passkey_prompt.rp_id.clone(),
+            passkey_ref: passkey_ref.to_string(),
+            challenge: self.passkey_prompt.challenge.clone(),
+            verify: self.passkey_prompt.verify,
+        };
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        let handle = self.rt.spawn(async move {
+            let result = backend.get_passkey(params).await;
+            let _ = tx.send(DeadboltUiEvent::PasskeyAssertion {
+                slat_id,
+                request_id,
+                conditional: false,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+        self.active_passkey_task = Some((request_id, handle));
+    }
+
+    pub fn trigger_conditional_passkey_fill(&mut self, passkey_ref: &str) {
+        let Some(slat_id) = self.deadbolt_picker.slat_id else {
+            return;
+        };
+        let Some(cond) = self.conditional_passkeys.get(&slat_id).cloned() else {
+            return;
+        };
+        self.abort_active_passkey_task(None);
+        let params = PasskeyGetParams {
+            origin: cond.origin,
+            rp_id: cond.rp_id,
+            passkey_ref: passkey_ref.to_string(),
+            challenge: cond.challenge,
+            verify: cond.verify,
+        };
+        let request_id = cond.request_id;
+        let backend = Arc::clone(&self.deadbolt);
+        let tx = self.deadbolt_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        let handle = self.rt.spawn(async move {
+            let result = backend.get_passkey(params).await;
+            let _ = tx.send(DeadboltUiEvent::PasskeyAssertion {
+                slat_id,
+                request_id,
+                conditional: true,
+                result,
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, tx| {
+                    app.drain_deadbolt_events(Some(tx));
+                });
+            }
+        });
+        self.active_passkey_task = Some((request_id, handle));
     }
 
     pub fn close_help(&mut self) {
@@ -1337,12 +1986,29 @@ impl SlatApp {
                 DeadboltUiEvent::StatusChanged(status) => {
                     let was_ready = self.vault_status == VaultStatus::Ready;
                     self.vault_status = status;
-                    if !was_ready
-                        && status == VaultStatus::Ready
-                        && self.deadbolt_picker.open
-                        && !self.deadbolt_picker.origin.is_empty()
-                    {
-                        self.load_deadbolt_logins(self.deadbolt_picker.origin.clone());
+                    if !was_ready && status == VaultStatus::Ready {
+                        if self.deadbolt_picker.open && !self.deadbolt_picker.origin.is_empty() {
+                            self.load_deadbolt_logins(self.deadbolt_picker.origin.clone());
+                        }
+                        if self.passkey_prompt.open && !self.passkey_prompt.origin.is_empty() {
+                            self.passkey_prompt.loading = true;
+                            self.load_passkeys_for_prompt(
+                                self.passkey_prompt.slat_id.unwrap_or(SlatId(0)),
+                                self.passkey_prompt.request_id,
+                                self.passkey_prompt.origin.clone(),
+                                self.passkey_prompt.rp_id.clone(),
+                                false,
+                            );
+                        }
+                        let to_load: Vec<(SlatId, u64, String, Option<String>)> = self
+                            .conditional_passkeys
+                            .values()
+                            .filter(|c| !c.loaded)
+                            .map(|c| (c.slat_id, c.request_id, c.origin.clone(), c.rp_id.clone()))
+                            .collect();
+                        for (sid, req_id, origin, rp_id) in to_load {
+                            self.load_passkeys_for_prompt(sid, req_id, origin, rp_id, true);
+                        }
                     }
                 }
                 DeadboltUiEvent::Unlocked(res) => match res {
@@ -1351,12 +2017,36 @@ impl SlatApp {
                         if self.deadbolt_picker.open && !self.deadbolt_picker.origin.is_empty() {
                             self.load_deadbolt_logins(self.deadbolt_picker.origin.clone());
                         }
+                        if self.passkey_prompt.open && !self.passkey_prompt.origin.is_empty() {
+                            self.passkey_prompt.loading = true;
+                            self.passkey_prompt.error = None;
+                            self.load_passkeys_for_prompt(
+                                self.passkey_prompt.slat_id.unwrap_or(SlatId(0)),
+                                self.passkey_prompt.request_id,
+                                self.passkey_prompt.origin.clone(),
+                                self.passkey_prompt.rp_id.clone(),
+                                false,
+                            );
+                        }
+                        let to_load: Vec<(SlatId, u64, String, Option<String>)> = self
+                            .conditional_passkeys
+                            .values()
+                            .filter(|c| !c.loaded)
+                            .map(|c| (c.slat_id, c.request_id, c.origin.clone(), c.rp_id.clone()))
+                            .collect();
+                        for (sid, req_id, origin, rp_id) in to_load {
+                            self.load_passkeys_for_prompt(sid, req_id, origin, rp_id, true);
+                        }
                     }
                     Ok(UnlockOutcome::AppActivated { .. }) => {
                         self.status_notice = Some("Unlock in Deadbolt window".to_string());
                     }
                     Err(err) => {
-                        self.deadbolt_picker.error = Some(err.to_string());
+                        if self.passkey_prompt.open {
+                            self.passkey_prompt.error = Some(err.to_string());
+                        } else {
+                            self.deadbolt_picker.error = Some(err.to_string());
+                        }
                     }
                 },
                 DeadboltUiEvent::LoginsLoaded { origin, result } => {
@@ -1444,6 +2134,184 @@ impl SlatApp {
                         self.status_notice = Some(format!("Deadbolt save failed: {err}"));
                     }
                 },
+                DeadboltUiEvent::PasskeysListed {
+                    request_id,
+                    conditional,
+                    slat_id,
+                    result,
+                } => {
+                    if conditional {
+                        if let Some(cond) = self.conditional_passkeys.get_mut(&slat_id)
+                            && cond.request_id == request_id
+                        {
+                            cond.loaded = true;
+                            if let Ok(listed) = result {
+                                cond.effective_rp_id = listed.rp_id;
+                                cond.passkeys = Self::filter_passkeys_by_allow(
+                                    listed.passkeys,
+                                    cond.allow.as_deref(),
+                                );
+                            }
+                        }
+                    } else if self.passkey_prompt.open
+                        && self.passkey_prompt.request_id == request_id
+                    {
+                        self.passkey_prompt.loading = false;
+                        match result {
+                            Ok(listed) => {
+                                self.passkey_prompt.can_verify = listed.can_verify;
+                                self.passkey_prompt.effective_rp_id = listed.rp_id;
+                                if let PasskeyPromptKind::Get { allow, passkeys } =
+                                    &mut self.passkey_prompt.kind
+                                {
+                                    *passkeys = Self::filter_passkeys_by_allow(
+                                        listed.passkeys,
+                                        allow.as_deref(),
+                                    );
+                                    self.passkey_prompt.selected = 0;
+                                }
+                            }
+                            Err(err) => {
+                                self.passkey_prompt.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                DeadboltUiEvent::PasskeyCreated {
+                    slat_id,
+                    request_id,
+                    result,
+                } => {
+                    if self
+                        .active_passkey_task
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == request_id)
+                    {
+                        self.active_passkey_task = None;
+                    }
+                    if !self.passkey_prompt.open || self.passkey_prompt.request_id != request_id {
+                        continue;
+                    }
+                    self.passkey_prompt.busy = false;
+                    match result {
+                        Ok(created) => {
+                            self.passkey_prompt.open = false;
+                            if self.input_mode == InputMode::PasskeyPrompt {
+                                self.input_mode = InputMode::Normal;
+                            }
+                            self.status_notice = Some("Saved passkey in Deadbolt".to_string());
+                            self.engine.send(HostMsg::PasskeyReply {
+                                slat_id,
+                                request_id,
+                                reply: PasskeyReplyPayload::Created(PasskeyCreatedPayload {
+                                    credential_id: created.credential_id,
+                                    client_data_json: created.client_data_json,
+                                    attestation_object: created.attestation_object,
+                                    authenticator_data: created.authenticator_data,
+                                    public_key: created.public_key,
+                                }),
+                            });
+                        }
+                        Err(DeadboltError::AlreadyExists) => {
+                            self.passkey_prompt.open = false;
+                            if self.input_mode == InputMode::PasskeyPrompt {
+                                self.input_mode = InputMode::Normal;
+                            }
+                            self.engine.send(HostMsg::PasskeyReply {
+                                slat_id,
+                                request_id,
+                                reply: PasskeyReplyPayload::Error {
+                                    name: "InvalidStateError".to_string(),
+                                    message: "A passkey for this account already exists."
+                                        .to_string(),
+                                },
+                            });
+                        }
+                        Err(DeadboltError::Cancelled) => {
+                            self.passkey_prompt.error = Some(
+                                "Touch ID cancelled — press Enter to retry or Esc to cancel."
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.passkey_prompt.error = Some(err.to_string());
+                        }
+                    }
+                }
+                DeadboltUiEvent::PasskeyAssertion {
+                    slat_id,
+                    request_id,
+                    conditional,
+                    result,
+                } => {
+                    if self
+                        .active_passkey_task
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == request_id)
+                    {
+                        self.active_passkey_task = None;
+                    }
+                    if conditional {
+                        match result {
+                            Ok(assertion) => {
+                                self.conditional_passkeys.remove(&slat_id);
+                                self.close_deadbolt_picker();
+                                self.status_notice = Some("Signed in with passkey".to_string());
+                                self.engine.send(HostMsg::PasskeyReply {
+                                    slat_id,
+                                    request_id,
+                                    reply: PasskeyReplyPayload::Assertion(
+                                        PasskeyAssertionPayload {
+                                            credential_id: assertion.credential_id,
+                                            client_data_json: assertion.client_data_json,
+                                            authenticator_data: assertion.authenticator_data,
+                                            signature: assertion.signature,
+                                            user_handle: assertion.user_handle,
+                                        },
+                                    ),
+                                });
+                            }
+                            Err(err) => {
+                                self.deadbolt_picker.error = Some(err.to_string());
+                            }
+                        }
+                    } else if self.passkey_prompt.open
+                        && self.passkey_prompt.request_id == request_id
+                    {
+                        self.passkey_prompt.busy = false;
+                        match result {
+                            Ok(assertion) => {
+                                self.passkey_prompt.open = false;
+                                if self.input_mode == InputMode::PasskeyPrompt {
+                                    self.input_mode = InputMode::Normal;
+                                }
+                                self.status_notice = Some("Signed in with passkey".to_string());
+                                self.engine.send(HostMsg::PasskeyReply {
+                                    slat_id,
+                                    request_id,
+                                    reply: PasskeyReplyPayload::Assertion(
+                                        PasskeyAssertionPayload {
+                                            credential_id: assertion.credential_id,
+                                            client_data_json: assertion.client_data_json,
+                                            authenticator_data: assertion.authenticator_data,
+                                            signature: assertion.signature,
+                                            user_handle: assertion.user_handle,
+                                        },
+                                    ),
+                                });
+                            }
+                            Err(DeadboltError::Cancelled) => {
+                                self.passkey_prompt.error = Some(
+                                    "Touch ID cancelled — press Enter to retry or Esc to cancel."
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                self.passkey_prompt.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
             }
         }
         changed
@@ -1488,7 +2356,13 @@ impl SlatApp {
     }
 
     fn handle_deadbolt_picker_key(&mut self, ev: &KeyEvent) -> bool {
-        let count = self.deadbolt_picker.logins.len();
+        let passkey_count = self
+            .deadbolt_picker
+            .slat_id
+            .and_then(|sid| self.conditional_passkeys.get(&sid))
+            .map_or(0, |c| c.passkeys.len());
+        let login_count = self.deadbolt_picker.logins.len();
+        let count = passkey_count + login_count;
         match &ev.key {
             Key::Escape => {
                 self.close_deadbolt_picker();
@@ -1514,10 +2388,20 @@ impl SlatApp {
                 match self.vault_status {
                     VaultStatus::Locked { .. } => self.trigger_deadbolt_unlock(),
                     VaultStatus::Ready => {
-                        if let Some(login) = self
+                        if self.deadbolt_picker.selected < passkey_count {
+                            if let Some(pk_ref) = self
+                                .deadbolt_picker
+                                .slat_id
+                                .and_then(|sid| self.conditional_passkeys.get(&sid))
+                                .and_then(|c| c.passkeys.get(self.deadbolt_picker.selected))
+                                .map(|pk| pk.passkey_ref.clone())
+                            {
+                                self.trigger_conditional_passkey_fill(&pk_ref);
+                            }
+                        } else if let Some(login) = self
                             .deadbolt_picker
                             .logins
-                            .get(self.deadbolt_picker.selected)
+                            .get(self.deadbolt_picker.selected.saturating_sub(passkey_count))
                         {
                             let lref = login.login_ref.clone();
                             self.trigger_deadbolt_fill(&lref, false);
@@ -1545,10 +2429,11 @@ impl SlatApp {
                     true
                 }
                 "c" => {
-                    if let Some(login) = self
-                        .deadbolt_picker
-                        .logins
-                        .get(self.deadbolt_picker.selected)
+                    if self.deadbolt_picker.selected >= passkey_count
+                        && let Some(login) = self
+                            .deadbolt_picker
+                            .logins
+                            .get(self.deadbolt_picker.selected.saturating_sub(passkey_count))
                     {
                         let lref = login.login_ref.clone();
                         self.trigger_deadbolt_fill(&lref, true);
@@ -1562,6 +2447,59 @@ impl SlatApp {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    fn handle_passkey_prompt_key(&mut self, ev: &KeyEvent) -> bool {
+        let count = match &self.passkey_prompt.kind {
+            PasskeyPromptKind::Get { passkeys, .. } => passkeys.len(),
+            PasskeyPromptKind::Create { .. } => 0,
+        };
+        match &ev.key {
+            Key::Escape => {
+                self.cancel_passkey_prompt();
+                true
+            }
+            Key::Down => {
+                if count > 0 {
+                    self.passkey_prompt.selected = (self.passkey_prompt.selected + 1) % count;
+                }
+                true
+            }
+            Key::Up => {
+                if count > 0 {
+                    self.passkey_prompt.selected = if self.passkey_prompt.selected == 0 {
+                        count - 1
+                    } else {
+                        self.passkey_prompt.selected - 1
+                    };
+                }
+                true
+            }
+            Key::Enter => {
+                self.confirm_passkey_prompt();
+                true
+            }
+            Key::Text(s) => match s.as_str() {
+                "j" => {
+                    if count > 0 {
+                        self.passkey_prompt.selected = (self.passkey_prompt.selected + 1) % count;
+                    }
+                    true
+                }
+                "k" => {
+                    if count > 0 {
+                        self.passkey_prompt.selected = if self.passkey_prompt.selected == 0 {
+                            count - 1
+                        } else {
+                            self.passkey_prompt.selected - 1
+                        };
+                    }
+                    true
+                }
+                _ => true,
+            },
+            _ => true,
         }
     }
 
@@ -1587,11 +2525,12 @@ impl SlatApp {
             .focused()
             .is_some_and(|s| s.input_focused);
 
-        // Cmd chords always preempt modal overlays (Hint, DeadboltPicker, Help, etc.).
+        // Cmd chords always preempt modal overlays (Hint, DeadboltPicker, PasskeyPrompt, Help, etc.).
         if !stroke.modifiers.cmd {
             match self.input_mode {
                 InputMode::Hint => return self.handle_hint_key(ev),
                 InputMode::DeadboltPicker => return self.handle_deadbolt_picker_key(ev),
+                InputMode::PasskeyPrompt => return self.handle_passkey_prompt_key(ev),
                 InputMode::Help => return self.handle_help_key(ev),
                 _ => {}
             }
@@ -1736,6 +2675,11 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if state.deadbolt_picker.open {
         root = root.child(views::deadbolt_ui::render_picker(state, &palette));
+    }
+    if state.passkey_prompt.open {
+        root = root.child(views::passkey_ui::render_prompt(
+            state, &palette, win_w, win_h,
+        ));
     }
     if state.find_bar.open {
         root = root.child(views::find_bar::view(state, &palette));
@@ -2094,6 +3038,316 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(!rt.state.help_open);
             assert_eq!(rt.state.input_mode, InputMode::Normal);
+        }
+    }
+
+    #[test]
+    fn headless_passkey_create_get_conditional_and_cancel_zero_overflow() {
+        for size in [(1280.0, 800.0), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat.db");
+            let rt_tokio = Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let store = Store::open(&db_path).unwrap();
+            let engine = MockEngineHost::new();
+            let sent_log = engine.sent_log();
+            let incoming = engine.incoming_handle();
+            let mock_deadbolt = Arc::new(MockDeadboltBackend::new(VaultStatus::Locked {
+                touch_id_ready: true,
+            }));
+            let deadbolt: Arc<dyn DeadboltBackend> = Arc::clone(&mock_deadbolt) as _;
+            let app_state = SlatApp::with_backends(
+                rt_tokio,
+                Config::default(),
+                store,
+                Box::new(engine),
+                deadbolt,
+            );
+            let focused_slat = app_state.workspace.active_space().focused_slat.unwrap();
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app_state)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            // 0. Capabilities: ready=true when Locked, ready=false when NotRunning.
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyCapabilitiesRequested {
+                    slat_id: focused_slat,
+                    request_id: 9,
+                    origin: "https://github.com".into(),
+                });
+            rt.frame(1.0 / 60.0);
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 9,
+                        reply: PasskeyReplyPayload::Capabilities { ready: true },
+                        ..
+                    }
+                )
+            }));
+            rt.update(|app, _tx| app.vault_status = VaultStatus::NotRunning);
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyCapabilitiesRequested {
+                    slat_id: focused_slat,
+                    request_id: 8,
+                    origin: "https://github.com".into(),
+                });
+            rt.frame(1.0 / 60.0);
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 8,
+                        reply: PasskeyReplyPayload::Capabilities { ready: false },
+                        ..
+                    }
+                )
+            }));
+            rt.update(|app, _tx| {
+                app.vault_status = VaultStatus::Locked {
+                    touch_id_ready: true,
+                }
+            });
+
+            // 1. Create Passkey while Locked -> Touch ID unlock -> confirm -> Created reply.
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyCreateRequested {
+                    slat_id: focused_slat,
+                    request_id: 10,
+                    origin: "https://github.com".into(),
+                    rp_id: Some("github.com".into()),
+                    challenge: "Y2hhbGxlbmdl".into(),
+                    user_id: "dXNlci0x".into(),
+                    user_name: "octocat".into(),
+                    user_display_name: "The Octocat".into(),
+                    algorithms: Some(vec![Some(-7)]),
+                    exclude: vec![],
+                    user_verification: Some("required".into()),
+                    attachment: Some("platform".into()),
+                    attestation: Some("none".into()),
+                    has_unsupported_extensions: false,
+                });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.passkey_prompt.open);
+            assert_eq!(rt.state.input_mode, InputMode::PasskeyPrompt);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "locked passkey prompt overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Press Enter -> Touch ID unlocks vault.
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::NONE,
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if rt.state.vault_status == VaultStatus::Ready && !rt.state.passkey_prompt.loading {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(rt.state.vault_status, VaultStatus::Ready);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "ready create prompt overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Press Enter -> Create Passkey in Deadbolt.
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::NONE,
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if !rt.state.passkey_prompt.open {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!rt.state.passkey_prompt.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 10,
+                        reply: PasskeyReplyPayload::Created(_),
+                        ..
+                    }
+                )
+            }));
+
+            // 2. Modal Get Passkey -> lists newly saved passkey -> Enter signs assertion.
+            sent_log.lock().unwrap().clear();
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyGetRequested {
+                    slat_id: focused_slat,
+                    request_id: 11,
+                    origin: "https://github.com".into(),
+                    rp_id: Some("github.com".into()),
+                    challenge: "Y2hhbGxlbmdl".into(),
+                    allow: None,
+                    user_verification: Some("preferred".into()),
+                    mediation: None,
+                    has_unsupported_extensions: false,
+                });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if let PasskeyPromptKind::Get { passkeys, .. } = &rt.state.passkey_prompt.kind
+                    && !passkeys.is_empty()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(rt.state.passkey_prompt.open);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "get passkey prompt overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::NONE,
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if !rt.state.passkey_prompt.open {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 11,
+                        reply: PasskeyReplyPayload::Assertion(_),
+                        ..
+                    }
+                )
+            }));
+
+            // 3. Conditional mediation stays silent until Cmd+Shift+P, then completes on Enter.
+            rt.update(|app, _tx| {
+                app.navigate_focused("https://github.com/login");
+                app.drain_engine_events();
+            });
+            sent_log.lock().unwrap().clear();
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyGetRequested {
+                    slat_id: focused_slat,
+                    request_id: 12,
+                    origin: "https://github.com".into(),
+                    rp_id: Some("github.com".into()),
+                    challenge: "Y2hhbGxlbmdl".into(),
+                    allow: None,
+                    user_verification: Some("preferred".into()),
+                    mediation: Some("conditional".into()),
+                    has_unsupported_extensions: false,
+                });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if rt
+                    .state
+                    .conditional_passkeys
+                    .get(&focused_slat)
+                    .is_some_and(|c| c.loaded && !c.passkeys.is_empty())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!rt.state.passkey_prompt.open);
+            rt.key(KeyEvent {
+                key: Key::Command('p'),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::NONE
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.deadbolt_picker.open);
+            assert!(rt.overflow_warnings().is_empty());
+
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::NONE,
+            });
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                if !rt.state.deadbolt_picker.open {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 12,
+                        reply: PasskeyReplyPayload::Assertion(_),
+                        ..
+                    }
+                )
+            }));
+
+            // 4. Esc cancels modal prompt cleanly with NotAllowedError.
+            sent_log.lock().unwrap().clear();
+            incoming
+                .lock()
+                .unwrap()
+                .push_back(EngineMsg::PasskeyGetRequested {
+                    slat_id: focused_slat,
+                    request_id: 13,
+                    origin: "https://github.com".into(),
+                    rp_id: Some("github.com".into()),
+                    challenge: "Y2hhbGxlbmdl".into(),
+                    allow: None,
+                    user_verification: Some("preferred".into()),
+                    mediation: None,
+                    has_unsupported_extensions: false,
+                });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.passkey_prompt.open);
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.passkey_prompt.open);
+            assert!(sent_log.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PasskeyReply {
+                        request_id: 13,
+                        reply: PasskeyReplyPayload::Error { name, .. },
+                        ..
+                    } if name == "NotAllowedError"
+                )
+            }));
         }
     }
 }

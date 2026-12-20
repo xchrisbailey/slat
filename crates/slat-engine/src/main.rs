@@ -8,7 +8,8 @@ use objc2::{ClassType, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{NSObjectProtocol, ns_string};
 use slat_engine::bridge::{
-    BridgeState, MsgSink, SlatDevToolsObserver, eval_in_isolated_world, js_fill_credentials,
+    BridgeState, MsgSink, SlatDevToolsObserver, deliver_passkey_reply, eval_in_isolated_world,
+    install_passkey_bridge, js_fill_credentials,
 };
 use slat_engine::frame_crop::SlatViewport;
 use slat_engine::mach_tx::MachTransmitter;
@@ -335,7 +336,7 @@ fn cef_modifiers(mods: Modifiers) -> u32 {
 
 struct EngineRuntime {
     browsers: Arc<Mutex<HashMap<SlatId, Browser>>>,
-    observers: HashMap<SlatId, Registration>,
+    observers: Arc<Mutex<HashMap<SlatId, Registration>>>,
     registry: Arc<Mutex<RenderRegistry>>,
     policy: Arc<Mutex<RequestPolicyEngine>>,
     bridge_state: Arc<Mutex<BridgeState>>,
@@ -394,7 +395,10 @@ impl EngineRuntime {
                 {
                     host.close_browser(1);
                 }
-                self.observers.remove(&slat_id);
+                self.observers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slat_id);
                 self.registry
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -410,7 +414,13 @@ impl EngineRuntime {
                     .remove_slat(slat_id);
             }
             HostMsg::Navigate { slat_id, url } => {
-                if let Some(frame) = self.browser(slat_id).and_then(|b| b.main_frame()) {
+                let updated = self
+                    .bridge_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_pending_navigation_if_waiting(slat_id, &url);
+                if !updated && let Some(frame) = self.browser(slat_id).and_then(|b| b.main_frame())
+                {
                     let target = CefString::from(url.as_str());
                     frame.load_url(Some(&target));
                 }
@@ -753,6 +763,21 @@ impl EngineRuntime {
                     let _ = eval_in_isolated_world(&browser, slat_id, fid, &js, &self.bridge_state);
                 }
             }
+            HostMsg::PasskeyReply {
+                slat_id,
+                request_id,
+                reply,
+            } => {
+                if let Some(browser) = self.browser(slat_id) {
+                    let _ = deliver_passkey_reply(
+                        &browser,
+                        slat_id,
+                        request_id,
+                        &reply,
+                        &self.bridge_state,
+                    );
+                }
+            }
             HostMsg::Shutdown => {
                 return false;
             }
@@ -813,13 +838,32 @@ impl EngineRuntime {
         }
 
         let browsers_ref = Arc::clone(&self.browsers);
+        let observers_ref = Arc::clone(&self.observers);
         let bridge_ref = Arc::clone(&self.bridge_state);
         let emit_ref = Arc::clone(&self.emit);
-        let mut observers_pending: Option<Registration> = None;
 
         let on_created: slat_engine::request::BrowserCreatedCallback = {
             let browsers_ref = Arc::clone(&browsers_ref);
+            let observers_ref = Arc::clone(&observers_ref);
+            let bridge_ref = Arc::clone(&bridge_ref);
+            let emit_ref = Arc::clone(&emit_ref);
             Arc::new(move |sid, browser| {
+                if let Some(host) = browser.host() {
+                    let mut obs_guard = observers_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if let std::collections::hash_map::Entry::Vacant(e) = obs_guard.entry(sid) {
+                        let mut observer = SlatDevToolsObserver::new(
+                            sid,
+                            Arc::clone(&bridge_ref),
+                            Arc::clone(&emit_ref),
+                        );
+                        if let Some(reg) = host.add_dev_tools_message_observer(Some(&mut observer))
+                        {
+                            e.insert(reg);
+                        }
+                    }
+                    drop(obs_guard);
+                    install_passkey_bridge(&browser, sid, &bridge_ref);
+                }
                 browsers_ref
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -849,7 +893,13 @@ impl EngineRuntime {
             windowless_frame_rate: 120,
             ..Default::default()
         };
-        let cef_url = CefString::from(url);
+        // Defer initial URL load until CDP passkey hooks acknowledge registration so
+        // document_start WebAuthn shims are armed before the first script executes.
+        {
+            let mut guard = self.bridge_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queue_initial_navigation_before_ack(slat_id, url.to_string());
+        }
+        let cef_url = CefString::from("about:blank");
         let mut req_ctx = self.request_context_for_container(container_id.as_deref());
 
         if let Some(browser) = browser_host_create_browser_sync(
@@ -861,18 +911,25 @@ impl EngineRuntime {
             req_ctx.as_mut(),
         ) {
             if let Some(host) = browser.host() {
-                let mut observer = SlatDevToolsObserver::new(slat_id, bridge_ref, emit_ref);
-                observers_pending = host.add_dev_tools_message_observer(Some(&mut observer));
+                let mut obs_guard = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+                if let std::collections::hash_map::Entry::Vacant(e) = obs_guard.entry(slat_id) {
+                    let mut observer = SlatDevToolsObserver::new(
+                        slat_id,
+                        Arc::clone(&bridge_ref),
+                        Arc::clone(&emit_ref),
+                    );
+                    if let Some(reg) = host.add_dev_tools_message_observer(Some(&mut observer)) {
+                        e.insert(reg);
+                    }
+                }
+                drop(obs_guard);
+                install_passkey_bridge(&browser, slat_id, &bridge_ref);
                 host.set_focus(1);
             }
             browsers_ref
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(slat_id, browser);
-        }
-
-        if let Some(reg) = observers_pending {
-            self.observers.insert(slat_id, reg);
         }
     }
 }
@@ -1029,7 +1086,7 @@ fn main() {
 
     let mut runtime = EngineRuntime {
         browsers: Arc::new(Mutex::new(HashMap::new())),
-        observers: HashMap::new(),
+        observers: Arc::new(Mutex::new(HashMap::new())),
         registry: Arc::new(Mutex::new(RenderRegistry::new())),
         policy,
         bridge_state: Arc::new(Mutex::new(BridgeState::default())),

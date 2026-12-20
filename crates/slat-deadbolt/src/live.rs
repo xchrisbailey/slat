@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 use crate::backend::{BoxFuture, DeadboltBackend};
 use crate::origin::{normalize_eligible_origin, validate_eligible_url};
 use crate::types::{
-    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary, SavedLogin,
-    SubmitCheckResult, UnlockOutcome, VaultStatus,
+    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary,
+    PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult, PasskeyGetParams,
+    PasskeyListResult, PasskeySummary, SavedLogin, SubmitCheckResult, UnlockOutcome, VaultStatus,
 };
 
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
@@ -607,6 +608,125 @@ impl DeadboltBackend for LiveDeadboltBackend {
             }
         })
     }
+
+    fn list_passkeys<'a>(
+        &'a self,
+        origin: &'a str,
+        rp_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PasskeyListResult, DeadboltError>> {
+        Box::pin(async move {
+            let origin = normalize_eligible_origin(origin)?;
+            let rp_id = rp_id.map(str::to_owned);
+            match deadbolt_client::simple(&self.paths, Command::PasskeyList { origin, rp_id }).await
+            {
+                Ok(Reply::Passkeys {
+                    rp_id,
+                    passkeys,
+                    can_verify,
+                    can_verify_passphrase,
+                }) => Ok(PasskeyListResult {
+                    rp_id,
+                    passkeys: passkeys.into_iter().map(PasskeySummary::from).collect(),
+                    can_verify,
+                    can_verify_passphrase,
+                }),
+                Ok(_) => Err(DeadboltError::UnexpectedReply {
+                    expected: "passkeys",
+                }),
+                Err(err) => Err(self.map_error(err).await),
+            }
+        })
+    }
+
+    fn create_passkey<'a>(
+        &'a self,
+        params: PasskeyCreateParams,
+    ) -> BoxFuture<'a, Result<PasskeyCreatedResult, DeadboltError>> {
+        Box::pin(async move {
+            let origin = normalize_eligible_origin(&params.origin)?;
+            match deadbolt_client::simple(
+                &self.paths,
+                Command::PasskeyCreate {
+                    origin,
+                    rp_id: params.rp_id,
+                    challenge: params.challenge,
+                    user_id: params.user_id,
+                    user_name: params.user_name,
+                    user_display_name: params.user_display_name,
+                    exclude: params.exclude,
+                    verify: params.verify.into(),
+                    passphrase: None,
+                },
+            )
+            .await
+            {
+                Ok(Reply::PasskeyCreated {
+                    passkey,
+                    credential_id,
+                    client_data_json,
+                    attestation_object,
+                    authenticator_data,
+                    public_key,
+                    verified,
+                }) => Ok(PasskeyCreatedResult {
+                    passkey_ref: passkey.to_string(),
+                    credential_id,
+                    client_data_json,
+                    attestation_object,
+                    authenticator_data,
+                    public_key,
+                    verified,
+                }),
+                Ok(_) => Err(DeadboltError::UnexpectedReply {
+                    expected: "passkey-created",
+                }),
+                Err(err) => Err(self.map_error(err).await),
+            }
+        })
+    }
+
+    fn get_passkey<'a>(
+        &'a self,
+        params: PasskeyGetParams,
+    ) -> BoxFuture<'a, Result<PasskeyAssertionResult, DeadboltError>> {
+        Box::pin(async move {
+            let origin = normalize_eligible_origin(&params.origin)?;
+            let passkey = parse_login_ref(&params.passkey_ref)?;
+            match deadbolt_client::simple(
+                &self.paths,
+                Command::PasskeyGet {
+                    origin,
+                    rp_id: params.rp_id,
+                    passkey,
+                    challenge: params.challenge,
+                    verify: params.verify.into(),
+                    passphrase: None,
+                },
+            )
+            .await
+            {
+                Ok(Reply::PasskeyAssertion {
+                    credential_id,
+                    client_data_json,
+                    authenticator_data,
+                    signature,
+                    user_handle,
+                    verified,
+                }) => Ok(PasskeyAssertionResult {
+                    credential_id,
+                    client_data_json,
+                    authenticator_data,
+                    signature,
+                    user_handle,
+                    verified,
+                }),
+                Ok(_) => Err(DeadboltError::UnexpectedReply {
+                    expected: "passkey-assertion",
+                }),
+                Err(err) => Err(self.map_error(err).await),
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -614,8 +734,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use deadbolt_proto::daemon::{
-        CallerClass, CallerInfo, Check, Message, Request, SiteLogin, SiteValues, Status,
-        UnlockMethod,
+        CallerClass, CallerInfo, Check, Message, Request, SiteLogin, SitePasskey, SiteValues,
+        Status, UnlockMethod,
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -827,6 +947,52 @@ mod tests {
                                     created: false,
                                 },
                             },
+                            Command::PasskeyList { rp_id, .. } => Message::Ok {
+                                reply: Reply::Passkeys {
+                                    rp_id: rp_id.unwrap_or_else(|| "example.com".into()),
+                                    passkeys: vec![SitePasskey {
+                                        passkey: login_ref.clone(),
+                                        vault: "Personal".into(),
+                                        credential_id: "cred-1".into(),
+                                        username: Some("alice".into()),
+                                        created: Some("2026-12-20".into()),
+                                    }],
+                                    can_verify: true,
+                                    can_verify_passphrase: false,
+                                },
+                            },
+                            Command::PasskeyCreate { exclude, .. } => {
+                                if exclude.iter().any(|id| id == "cred-dup") {
+                                    Message::Error {
+                                        code: ErrorCode::Exists,
+                                        message: "passkey already excluded".into(),
+                                    }
+                                } else {
+                                    Message::Ok {
+                                        reply: Reply::PasskeyCreated {
+                                            passkey: login_ref.clone(),
+                                            credential_id: "cred-new".into(),
+                                            client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0"
+                                                .into(),
+                                            attestation_object: "o2NmbXRkbm9uZQ".into(),
+                                            authenticator_data: "AQIDBA".into(),
+                                            public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+                                                .into(),
+                                            verified: true,
+                                        },
+                                    }
+                                }
+                            }
+                            Command::PasskeyGet { .. } => Message::Ok {
+                                reply: Reply::PasskeyAssertion {
+                                    credential_id: "cred-1".into(),
+                                    client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0".into(),
+                                    authenticator_data: "AQIDBA".into(),
+                                    signature: "MEUCIQ".into(),
+                                    user_handle: "dXNlci0x".into(),
+                                    verified: true,
+                                },
+                            },
                             _ => Message::Error {
                                 code: ErrorCode::Failed,
                                 message: "unsupported in fake".into(),
@@ -970,6 +1136,74 @@ mod tests {
         assert!(commands.contains(&"site-generate-drop".to_owned()));
         assert!(commands.contains(&"site-check".to_owned()));
         assert!(commands.contains(&"site-save".to_owned()));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_backend_passkey_list_create_and_get_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let (state, server) = spawn_fake_daemon(&paths, PROTOCOL_VERSION, true, true);
+        let backend = LiveDeadboltBackend::connect(paths).await;
+
+        let list = backend
+            .list_passkeys("https://example.com", Some("example.com"))
+            .await
+            .unwrap();
+        assert_eq!(list.rp_id, "example.com");
+        assert!(list.can_verify);
+        assert_eq!(list.passkeys.len(), 1);
+        let pk_ref = list.passkeys[0].passkey_ref.clone();
+
+        let created = backend
+            .create_passkey(crate::PasskeyCreateParams {
+                origin: "https://example.com".into(),
+                rp_id: Some("example.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "alice".into(),
+                user_display_name: "Alice".into(),
+                exclude: vec![],
+                verify: crate::PasskeyVerify::Required,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.credential_id, "cred-new");
+        assert!(created.verified);
+
+        let dup = backend
+            .create_passkey(crate::PasskeyCreateParams {
+                origin: "https://example.com".into(),
+                rp_id: Some("example.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "alice".into(),
+                user_display_name: "Alice".into(),
+                exclude: vec!["cred-dup".into()],
+                verify: crate::PasskeyVerify::Preferred,
+            })
+            .await;
+        assert_eq!(dup, Err(DeadboltError::AlreadyExists));
+
+        let assertion = backend
+            .get_passkey(crate::PasskeyGetParams {
+                origin: "https://example.com".into(),
+                rp_id: Some("example.com".into()),
+                passkey_ref: pk_ref,
+                challenge: "Y2hhbGxlbmdl".into(),
+                verify: crate::PasskeyVerify::Required,
+            })
+            .await
+            .unwrap();
+        assert_eq!(assertion.credential_id, "cred-1");
+        assert_eq!(assertion.user_handle, "dXNlci0x");
+        assert!(assertion.verified);
+
+        let commands = state.lock().unwrap().commands.clone();
+        assert!(commands.contains(&"passkey-list".to_owned()));
+        assert!(commands.contains(&"passkey-create".to_owned()));
+        assert!(commands.contains(&"passkey-get".to_owned()));
 
         server.abort();
     }

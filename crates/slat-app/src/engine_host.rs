@@ -692,7 +692,7 @@ impl Drop for RealEngineHost {
 pub struct MockEngineHost {
     pub sent: Vec<HostMsg>,
     pub sent_log: Arc<Mutex<Vec<HostMsg>>>,
-    pub incoming: VecDeque<EngineMsg>,
+    pub incoming: Arc<Mutex<VecDeque<EngineMsg>>>,
     pub surfaces: HashMap<SlatId, NativeSurface>,
     pub mock_hints: HashMap<SlatId, Vec<HintTarget>>,
     pub connected: bool,
@@ -710,7 +710,7 @@ impl MockEngineHost {
         Self {
             sent: Vec::new(),
             sent_log: Arc::new(Mutex::new(Vec::new())),
-            incoming: VecDeque::new(),
+            incoming: Arc::new(Mutex::new(VecDeque::new())),
             surfaces: HashMap::new(),
             mock_hints: HashMap::new(),
             connected: true,
@@ -722,8 +722,14 @@ impl MockEngineHost {
         Arc::clone(&self.sent_log)
     }
 
+    pub fn incoming_handle(&self) -> Arc<Mutex<VecDeque<EngineMsg>>> {
+        Arc::clone(&self.incoming)
+    }
+
     pub fn push_event(&mut self, msg: EngineMsg) {
-        self.incoming.push_back(msg);
+        if let Ok(mut q) = self.incoming.lock() {
+            q.push_back(msg);
+        }
         if let Some(ref w) = self.waker {
             w();
         }
@@ -742,7 +748,7 @@ impl EngineBackend for MockEngineHost {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_else(|| url.clone());
-                self.incoming.push_back(EngineMsg::SlatMeta {
+                self.push_event(EngineMsg::SlatMeta {
                     slat_id: *slat_id,
                     url: url.clone(),
                     title: host,
@@ -756,7 +762,7 @@ impl EngineBackend for MockEngineHost {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_else(|| url.clone());
-                self.incoming.push_back(EngineMsg::SlatMeta {
+                self.push_event(EngineMsg::SlatMeta {
                     slat_id: *slat_id,
                     url: url.clone(),
                     title,
@@ -786,7 +792,7 @@ impl EngineBackend for MockEngineHost {
                         },
                     ]
                 });
-                self.incoming.push_back(EngineMsg::HintsScanned {
+                self.push_event(EngineMsg::HintsScanned {
                     slat_id: *slat_id,
                     hints,
                 });
@@ -798,12 +804,12 @@ impl EngineBackend for MockEngineHost {
             } => {
                 let target_url = format!("https://hint-{target_id}.example.com/");
                 if *new_slat {
-                    self.incoming.push_back(EngineMsg::SlatOpenRequested {
+                    self.push_event(EngineMsg::SlatOpenRequested {
                         source_slat_id: *slat_id,
                         url: target_url,
                     });
                 } else {
-                    self.incoming.push_back(EngineMsg::SlatMeta {
+                    self.push_event(EngineMsg::SlatMeta {
                         slat_id: *slat_id,
                         url: target_url,
                         title: format!("Hint {target_id}"),
@@ -815,14 +821,14 @@ impl EngineBackend for MockEngineHost {
             }
             HostMsg::Find { slat_id, query, .. } => {
                 let count = if query.is_empty() { 0 } else { 3 };
-                self.incoming.push_back(EngineMsg::FindResult {
+                self.push_event(EngineMsg::FindResult {
                     slat_id: *slat_id,
                     count,
                     active_ordinal: u32::from(count > 0),
                 });
             }
             HostMsg::BlurActiveInput { slat_id } => {
-                self.incoming.push_back(EngineMsg::SlatInputFocus {
+                self.push_event(EngineMsg::SlatInputFocus {
                     slat_id: *slat_id,
                     focused: false,
                 });
@@ -836,7 +842,10 @@ impl EngineBackend for MockEngineHost {
     }
 
     fn drain_events(&mut self) -> Vec<EngineMsg> {
-        self.incoming.drain(..).collect()
+        self.incoming
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     fn surface_for(&mut self, slat_id: SlatId) -> NativeSurface {
@@ -1417,5 +1426,261 @@ mod tests {
         host.shutdown();
         stop_srv.store(true, Ordering::SeqCst);
         let _ = srv_thread.join();
+    }
+
+    #[test]
+    #[ignore = "requires built Slat Engine.app bundle"]
+    fn live_passkey_create_and_get_end_to_end() {
+        use slat_ipc::{PasskeyAssertionPayload, PasskeyCreatedPayload, PasskeyReplyPayload};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let engine_bin = locate_engine_binary()
+            .expect("Slat Engine.app binary must exist for live passkey test");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let html = "<!doctype html><html><body><script>\
+            (async () => {\
+              try {\
+                const uv = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();\
+                const cm = await PublicKeyCredential.isConditionalMediationAvailable();\
+                const caps = await PublicKeyCredential.getClientCapabilities();\
+                if (!uv || !cm || !caps.passkeyPlatformAuthenticator) {\
+                  document.title = 'ERR:CAP:' + JSON.stringify({uv,cm,caps});\
+                  return;\
+                }\
+                const enc = new TextEncoder();\
+                const created = await navigator.credentials.create({\
+                  publicKey: {\
+                    rp: { id: 'localhost', name: 'Slat Test' },\
+                    user: { id: enc.encode('user-1'), name: 'alice', displayName: 'Alice' },\
+                    challenge: enc.encode('chal-create'),\
+                    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],\
+                    authenticatorSelection: { userVerification: 'required', authenticatorAttachment: 'platform' },\
+                    extensions: { credProps: true }\
+                  }\
+                });\
+                if (!(created instanceof PublicKeyCredential) || created.id !== 'bW9jay1jcmVkLTE' || created.response.getPublicKeyAlgorithm() !== -7 || !created.toJSON().clientExtensionResults.credProps.rk) {\
+                  document.title = 'ERR:CREATE:' + created?.id;\
+                  return;\
+                }\
+                const asserted = await navigator.credentials.get({\
+                  publicKey: {\
+                    rpId: 'localhost',\
+                    challenge: enc.encode('chal-get'),\
+                    userVerification: 'preferred'\
+                  }\
+                });\
+                if (!(asserted instanceof PublicKeyCredential) || asserted.id !== 'bW9jay1jcmVkLTE' || !asserted.response.signature) {\
+                  document.title = 'ERR:GET:' + asserted?.id;\
+                  return;\
+                }\
+                const ctrl = new AbortController();\
+                const pendingAbort = navigator.credentials.get({\
+                  signal: ctrl.signal,\
+                  publicKey: { rpId: 'localhost', challenge: enc.encode('chal-abort') }\
+                });\
+                setTimeout(() => ctrl.abort(), 50);\
+                try { await pendingAbort; document.title = 'ERR:NOABORT'; return; } catch (e) {}\
+                document.title = 'PASS:WEBAUTHN';\
+              } catch (err) {\
+                document.title = 'ERR:EXC:' + (err && err.name) + ':' + (err && err.message);\
+              }\
+            })();\
+            </script></body></html>".to_string();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let html_clone = html.clone();
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html_clone.len(),
+                            html_clone
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("passkey-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&filter_dir);
+
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn slat-engine: {e}"))
+        });
+
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .expect("start RealEngineHost");
+
+        let conn_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !host.is_connected() && std::time::Instant::now() < conn_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected(), "slat-engine failed to connect");
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(1),
+            url: format!("http://localhost:{port}/"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: None,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut cap_count = 0usize;
+        let mut got_create = false;
+        let mut got_get = false;
+        let mut got_abort = false;
+        let mut final_title = String::new();
+        let mut seen_titles = Vec::new();
+
+        while std::time::Instant::now() < deadline {
+            for ev in host.drain_events() {
+                match ev {
+                    EngineMsg::PasskeyCapabilitiesRequested {
+                        slat_id,
+                        request_id,
+                        origin,
+                    } => {
+                        cap_count += 1;
+                        assert_eq!(origin, format!("http://localhost:{port}"));
+                        host.send(HostMsg::PasskeyReply {
+                            slat_id,
+                            request_id,
+                            reply: PasskeyReplyPayload::Capabilities { ready: true },
+                        });
+                    }
+                    EngineMsg::PasskeyCreateRequested {
+                        slat_id,
+                        request_id,
+                        origin,
+                        rp_id,
+                        user_name,
+                        user_verification,
+                        ..
+                    } => {
+                        assert_eq!(origin, format!("http://localhost:{port}"));
+                        assert_eq!(rp_id.as_deref(), Some("localhost"));
+                        assert_eq!(user_name, "alice");
+                        assert_eq!(user_verification.as_deref(), Some("required"));
+                        got_create = true;
+                        host.send(HostMsg::PasskeyReply {
+                            slat_id,
+                            request_id,
+                            reply: PasskeyReplyPayload::Created(PasskeyCreatedPayload {
+                                credential_id: "bW9jay1jcmVkLTE".into(),
+                                client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0".into(),
+                                attestation_object: "o2NmbXRkbm9uZQ".into(),
+                                authenticator_data: "AQIDBA".into(),
+                                public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE".into(),
+                            }),
+                        });
+                    }
+                    EngineMsg::PasskeyGetRequested {
+                        slat_id,
+                        request_id,
+                        origin,
+                        challenge,
+                        ..
+                    } => {
+                        assert_eq!(origin, format!("http://localhost:{port}"));
+                        if !got_get {
+                            got_get = true;
+                            let _ = challenge;
+                            host.send(HostMsg::PasskeyReply {
+                                slat_id,
+                                request_id,
+                                reply: PasskeyReplyPayload::Assertion(PasskeyAssertionPayload {
+                                    credential_id: "bW9jay1jcmVkLTE".into(),
+                                    client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0".into(),
+                                    authenticator_data: "AQIDBA".into(),
+                                    signature: "MEUCIQ".into(),
+                                    user_handle: "dXNlci0x".into(),
+                                }),
+                            });
+                        }
+                    }
+                    EngineMsg::PasskeyCancelled { .. } => {
+                        got_abort = true;
+                    }
+                    EngineMsg::SlatMeta {
+                        slat_id: SlatId(1),
+                        title,
+                        ..
+                    } => {
+                        if !title.is_empty() {
+                            seen_titles.push(title.clone());
+                        }
+                        if title.starts_with("PASS:") || title.starts_with("ERR:") {
+                            final_title = title;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if final_title.starts_with("ERR:") || (!final_title.is_empty() && got_abort) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        host.shutdown();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+
+        assert!(
+            got_create,
+            "expected PasskeyCreateRequested from CEF page (cap_count={cap_count}, got_get={got_get}, got_abort={got_abort}, final_title={final_title:?}, seen_titles={seen_titles:?})"
+        );
+        assert!(
+            got_get,
+            "expected PasskeyGetRequested from CEF page (cap_count={cap_count}, final_title={final_title:?}, seen_titles={seen_titles:?})"
+        );
+        assert!(
+            got_abort,
+            "expected PasskeyCancelled after AbortController.abort() (final_title={final_title:?})"
+        );
+        assert_eq!(final_title, "PASS:WEBAUTHN");
     }
 }

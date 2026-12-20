@@ -3,7 +3,7 @@
 use std::fmt;
 
 use deadbolt_proto::daemon::{
-    ErrorCode, PROTOCOL_VERSION, SiteField, SiteLogin, SiteValues, Status,
+    ErrorCode, PROTOCOL_VERSION, SiteField, SiteLogin, SitePasskey, SiteValues, Status, Verify,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -182,6 +182,118 @@ pub struct SavedLogin {
     pub created: bool,
 }
 
+/// WebAuthn user-verification requirement forwarded to Deadbolt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasskeyVerify {
+    Required,
+    #[default]
+    Preferred,
+    Discouraged,
+}
+
+impl PasskeyVerify {
+    pub fn from_webauthn_str(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("required") => Self::Required,
+            Some("discouraged") => Self::Discouraged,
+            _ => Self::Preferred,
+        }
+    }
+}
+
+impl From<PasskeyVerify> for Verify {
+    fn from(value: PasskeyVerify) -> Self {
+        match value {
+            PasskeyVerify::Required => Self::Required,
+            PasskeyVerify::Preferred => Self::Preferred,
+            PasskeyVerify::Discouraged => Self::Discouraged,
+        }
+    }
+}
+
+/// Metadata summary of a passkey saved in Deadbolt (no private key material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeySummary {
+    /// Canonical Deadbolt item reference (`<vault_id>:<item_id>`).
+    pub passkey_ref: String,
+    /// Display name of the vault containing this passkey.
+    pub vault: String,
+    /// Base64url credential ID.
+    pub credential_id: String,
+    /// Associated username, if any.
+    pub username: Option<String>,
+    /// Date created (`YYYY-MM-DD`), if known.
+    pub created: Option<String>,
+}
+
+impl From<SitePasskey> for PasskeySummary {
+    fn from(value: SitePasskey) -> Self {
+        Self {
+            passkey_ref: value.passkey.to_string(),
+            vault: value.vault,
+            credential_id: value.credential_id,
+            username: value.username,
+            created: value.created,
+        }
+    }
+}
+
+/// Result of listing passkeys for an origin / RP ID (`PasskeyList`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyListResult {
+    pub rp_id: String,
+    pub passkeys: Vec<PasskeySummary>,
+    pub can_verify: bool,
+    pub can_verify_passphrase: bool,
+}
+
+/// Parameters for creating and storing a passkey in Deadbolt (`PasskeyCreate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCreateParams {
+    pub origin: String,
+    pub rp_id: Option<String>,
+    pub challenge: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub exclude: Vec<String>,
+    pub verify: PasskeyVerify,
+}
+
+/// Registration attestation returned by Deadbolt after `PasskeyCreate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCreatedResult {
+    pub passkey_ref: String,
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub attestation_object: String,
+    pub authenticator_data: String,
+    pub public_key: String,
+    pub verified: bool,
+}
+
+/// Parameters for signing a WebAuthn assertion in Deadbolt (`PasskeyGet`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyGetParams {
+    pub origin: String,
+    pub rp_id: Option<String>,
+    pub passkey_ref: String,
+    pub challenge: String,
+    pub verify: PasskeyVerify,
+}
+
+/// Assertion signature returned by Deadbolt after `PasskeyGet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAssertionResult {
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
+    pub verified: bool,
+}
+
 /// Errors returned by [`crate::backend::DeadboltBackend`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeadboltError {
@@ -208,6 +320,9 @@ pub enum DeadboltError {
 
     #[error("login does not match site origin")]
     DomainMismatch,
+
+    #[error("an excluded passkey is already saved for this site")]
+    AlreadyExists,
 
     #[error("generated password does not meet site strength requirements")]
     WeakPassword,
@@ -247,6 +362,7 @@ impl DeadboltError {
                 ErrorCode::NotInitialized => Self::NotInitialized,
                 ErrorCode::NotFound => Self::NotFound,
                 ErrorCode::DomainMismatch => Self::DomainMismatch,
+                ErrorCode::Exists => Self::AlreadyExists,
                 ErrorCode::Version => Self::ProtocolMismatch {
                     expected: PROTOCOL_VERSION,
                     found: 0,

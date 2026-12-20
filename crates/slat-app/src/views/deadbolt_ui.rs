@@ -94,13 +94,20 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                 );
             }
 
+            let conditional_passkeys = picker
+                .slat_id
+                .and_then(|sid| state.conditional_passkeys.get(&sid))
+                .map(|c| c.passkeys.as_slice())
+                .unwrap_or(&[]);
+            let total_entries = conditional_passkeys.len() + picker.logins.len();
+
             if picker.loading {
                 content = content.child(
                     text("Loading logins...")
                         .font(body_style)
                         .color(palette.fg_muted),
                 );
-            } else if picker.logins.is_empty() {
+            } else if total_entries == 0 {
                 content = content.child(
                     text("No saved logins for this origin")
                         .font(body_style)
@@ -114,17 +121,23 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                     .max_h(220.0)
                     .gap(3.0)
                     .scroll(ScrollSpec::default());
-                let sel = picker.selected.min(picker.logins.len().saturating_sub(1));
-                for (idx, login) in picker.logins.iter().enumerate() {
+                let sel = picker.selected.min(total_entries.saturating_sub(1));
+
+                for (idx, pk) in conditional_passkeys.iter().enumerate() {
                     let is_sel = idx == sel;
-                    let login_ref = login.login_ref.clone();
-                    let sub_label = login
+                    let pk_ref = pk.passkey_ref.clone();
+                    let title = pk
                         .username
                         .clone()
-                        .unwrap_or_else(|| login.vault.clone());
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| "Passkey".to_string());
+                    let sub_label = match &pk.created {
+                        Some(date) => format!("{} · {}", pk.vault, date),
+                        None => pk.vault.clone(),
+                    };
                     list = list.child(
                         row()
-                            .key(format!("deadbolt-login-{idx}"))
+                            .key(format!("deadbolt-passkey-{idx}"))
                             .role("option")
                             .w_full()
                             .min_w(0.0)
@@ -141,6 +154,61 @@ pub fn render_picker(state: &SlatApp, palette: &ThemePalette) -> El {
                             })
                             .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
                                 app.deadbolt_picker.selected = idx;
+                                app.trigger_conditional_passkey_fill(&pk_ref);
+                            })
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text(title).font(body_style).color(palette.fg).truncate(),
+                                    )
+                                    .child(
+                                        text(sub_label)
+                                            .font(mono_style)
+                                            .color(palette.fg_muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                el().px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .shrink_by(0.0)
+                                    .fill(palette.pill_bg)
+                                    .child(text("PASSKEY").font(mono_style).color(palette.pill_fg)),
+                            ),
+                    );
+                }
+
+                for (login_idx, login) in picker.logins.iter().enumerate() {
+                    let row_idx = conditional_passkeys.len() + login_idx;
+                    let is_sel = row_idx == sel;
+                    let login_ref = login.login_ref.clone();
+                    let sub_label = login
+                        .username
+                        .clone()
+                        .unwrap_or_else(|| login.vault.clone());
+                    list = list.child(
+                        row()
+                            .key(format!("deadbolt-login-{login_idx}"))
+                            .role("option")
+                            .w_full()
+                            .min_w(0.0)
+                            .px(10.0)
+                            .py(7.0)
+                            .gap(8.0)
+                            .radius(6.0)
+                            .center_y()
+                            .clip_soft(0.0)
+                            .fill(if is_sel {
+                                palette.surface_active
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+                                app.deadbolt_picker.selected = row_idx;
                                 app.trigger_deadbolt_fill(&login_ref, false);
                             })
                             .child(

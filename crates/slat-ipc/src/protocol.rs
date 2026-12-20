@@ -189,7 +189,43 @@ pub enum HostMsg {
         password: String,
         otp: Option<String>,
     },
+    PasskeyReply {
+        slat_id: SlatId,
+        request_id: u64,
+        reply: PasskeyReplyPayload,
+    },
     Shutdown,
+}
+
+/// Passkey registration response payload forwarded to the page WebAuthn shim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCreatedPayload {
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub attestation_object: String,
+    pub authenticator_data: String,
+    pub public_key: String,
+}
+
+/// Passkey assertion response payload forwarded to the page WebAuthn shim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAssertionPayload {
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
+}
+
+/// Outcome of a WebAuthn / Passkey IPC request resolved by `slat-app` + Deadbolt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PasskeyReplyPayload {
+    Capabilities { ready: bool },
+    Created(PasskeyCreatedPayload),
+    Assertion(PasskeyAssertionPayload),
+    Fallback,
+    Error { name: String, message: String },
 }
 
 /// Asynchronous browser, DOM, download, and lifecycle events sent from `slat-engine` to `slat-app`.
@@ -271,6 +307,42 @@ pub enum EngineMsg {
     FrameAck {
         slat_id: SlatId,
         frame_id: u64,
+    },
+    PasskeyCapabilitiesRequested {
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+    },
+    PasskeyCreateRequested {
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+        rp_id: Option<String>,
+        challenge: String,
+        user_id: String,
+        user_name: String,
+        user_display_name: String,
+        algorithms: Option<Vec<Option<i32>>>,
+        exclude: Vec<String>,
+        user_verification: Option<String>,
+        attachment: Option<String>,
+        attestation: Option<String>,
+        has_unsupported_extensions: bool,
+    },
+    PasskeyGetRequested {
+        slat_id: SlatId,
+        request_id: u64,
+        origin: String,
+        rp_id: Option<String>,
+        challenge: String,
+        allow: Option<Vec<Option<String>>>,
+        user_verification: Option<String>,
+        mediation: Option<String>,
+        has_unsupported_extensions: bool,
+    },
+    PasskeyCancelled {
+        slat_id: SlatId,
+        request_id: u64,
     },
 }
 
@@ -441,10 +513,50 @@ mod tests {
                 password: "correct-horse-battery-staple".into(),
                 otp: Some("123456".into()),
             },
+            HostMsg::PasskeyReply {
+                slat_id: s1,
+                request_id: 1,
+                reply: PasskeyReplyPayload::Capabilities { ready: true },
+            },
+            HostMsg::PasskeyReply {
+                slat_id: s1,
+                request_id: 2,
+                reply: PasskeyReplyPayload::Created(PasskeyCreatedPayload {
+                    credential_id: "cred-1".into(),
+                    client_data_json: "cdj".into(),
+                    attestation_object: "ao".into(),
+                    authenticator_data: "ad".into(),
+                    public_key: "pk".into(),
+                }),
+            },
+            HostMsg::PasskeyReply {
+                slat_id: s1,
+                request_id: 3,
+                reply: PasskeyReplyPayload::Assertion(PasskeyAssertionPayload {
+                    credential_id: "cred-1".into(),
+                    client_data_json: "cdj".into(),
+                    authenticator_data: "ad".into(),
+                    signature: "sig".into(),
+                    user_handle: "uh".into(),
+                }),
+            },
+            HostMsg::PasskeyReply {
+                slat_id: s1,
+                request_id: 4,
+                reply: PasskeyReplyPayload::Fallback,
+            },
+            HostMsg::PasskeyReply {
+                slat_id: s1,
+                request_id: 5,
+                reply: PasskeyReplyPayload::Error {
+                    name: "NotAllowedError".into(),
+                    message: "cancelled".into(),
+                },
+            },
             HostMsg::Shutdown,
         ];
 
-        assert_eq!(cases.len(), 27);
+        assert_eq!(cases.len(), 32);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize HostMsg");
             assert!(line.ends_with('\n'));
@@ -549,9 +661,45 @@ mod tests {
                 slat_id: s1,
                 frame_id: 101,
             },
+            EngineMsg::PasskeyCapabilitiesRequested {
+                slat_id: s1,
+                request_id: 1,
+                origin: "https://github.com".into(),
+            },
+            EngineMsg::PasskeyCreateRequested {
+                slat_id: s1,
+                request_id: 2,
+                origin: "https://github.com".into(),
+                rp_id: Some("github.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "octocat".into(),
+                user_display_name: "The Octocat".into(),
+                algorithms: Some(vec![Some(-7), Some(-257)]),
+                exclude: vec!["cred-0".into()],
+                user_verification: Some("preferred".into()),
+                attachment: Some("platform".into()),
+                attestation: Some("none".into()),
+                has_unsupported_extensions: false,
+            },
+            EngineMsg::PasskeyGetRequested {
+                slat_id: s1,
+                request_id: 3,
+                origin: "https://github.com".into(),
+                rp_id: Some("github.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                allow: Some(vec![Some("cred-1".into())]),
+                user_verification: Some("required".into()),
+                mediation: Some("conditional".into()),
+                has_unsupported_extensions: false,
+            },
+            EngineMsg::PasskeyCancelled {
+                slat_id: s1,
+                request_id: 3,
+            },
         ];
 
-        assert_eq!(cases.len(), 16);
+        assert_eq!(cases.len(), 20);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize EngineMsg");
             assert!(line.ends_with('\n'));

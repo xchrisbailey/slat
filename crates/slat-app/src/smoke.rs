@@ -3,10 +3,12 @@
 use crate::engine_host::MockEngineHost;
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp, app_spec};
 use crate::views::omnibar::OmnibarEntry;
+use crate::views::passkey_ui::PasskeyPromptKind;
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use slat_core::{Config, InputMode, LayoutMode, Store, WidthPreset};
 use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
-use slat_ipc::HostMsg;
+use slat_ipc::{EngineMsg, HostMsg, PasskeyReplyPayload};
+use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,15 +35,17 @@ fn press_key(rt: &mut Runtime<SlatApp>, key: Key, mods: Mods, stage: &str) -> Re
 }
 
 type SentLog = Arc<Mutex<Vec<HostMsg>>>;
+type IncomingQueue = Arc<Mutex<VecDeque<EngineMsg>>>;
 
 fn make_smoke_app(
     rt_tokio: Arc<tokio::runtime::Runtime>,
     db_path: &std::path::Path,
     mock_deadbolt: Arc<MockDeadboltBackend>,
-) -> Result<(SlatApp, SentLog), String> {
+) -> Result<(SlatApp, SentLog, IncomingQueue), String> {
     let store = Store::open(db_path).map_err(|e| format!("Store::open: {e}"))?;
     let engine = MockEngineHost::new();
     let sent_log = engine.sent_log();
+    let incoming = engine.incoming_handle();
     let deadbolt: Arc<dyn DeadboltBackend> = mock_deadbolt;
     let app = SlatApp::with_backends(
         rt_tokio,
@@ -50,7 +54,7 @@ fn make_smoke_app(
         Box::new(engine),
         deadbolt,
     );
-    Ok((app, sent_log))
+    Ok((app, sent_log, incoming))
 }
 
 /// Runs all 7 end-to-end headless smoke scenarios against production `SlatApp`.
@@ -80,7 +84,7 @@ pub fn run_all() -> Result<(), String> {
             .with_otp("654321"),
         );
 
-        let (app_state, sent_log) =
+        let (app_state, sent_log, incoming) =
             make_smoke_app(Arc::clone(&rt_tokio), &db_path, Arc::clone(&mock_deadbolt))?;
         let mut rt = App::new(app_spec(|| unreachable!()))
             .with_state(app_state)
@@ -607,13 +611,108 @@ pub fn run_all() -> Result<(), String> {
         }
         assert_no_overflow(&rt, "Deadbolt banner dismissed")?;
 
+        // Passkey registration + assertion UI flow (zero overflow).
+        sent_log.lock().unwrap().clear();
+        incoming
+            .lock()
+            .unwrap()
+            .push_back(EngineMsg::PasskeyCreateRequested {
+                slat_id: target_slat,
+                request_id: 901,
+                origin: "https://github.com".into(),
+                rp_id: Some("github.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "octocat".into(),
+                user_display_name: "The Octocat".into(),
+                algorithms: Some(vec![Some(-7)]),
+                exclude: vec![],
+                user_verification: Some("preferred".into()),
+                attachment: Some("platform".into()),
+                attestation: Some("none".into()),
+                has_unsupported_extensions: false,
+            });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.passkey_prompt.open && !rt.state.passkey_prompt.loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Passkey create prompt")?;
+        press_key(&mut rt, Key::Enter, Mods::NONE, "confirm passkey create")?;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.passkey_prompt.open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !sent_log.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                HostMsg::PasskeyReply {
+                    request_id: 901,
+                    reply: PasskeyReplyPayload::Created(_),
+                    ..
+                }
+            )
+        }) {
+            return Err("expected HostMsg::PasskeyReply(Created) in smoke suite".to_string());
+        }
+
+        incoming
+            .lock()
+            .unwrap()
+            .push_back(EngineMsg::PasskeyGetRequested {
+                slat_id: target_slat,
+                request_id: 902,
+                origin: "https://github.com".into(),
+                rp_id: Some("github.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                allow: None,
+                user_verification: Some("preferred".into()),
+                mediation: None,
+                has_unsupported_extensions: false,
+            });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if let PasskeyPromptKind::Get { passkeys, .. } = &rt.state.passkey_prompt.kind
+                && !passkeys.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_no_overflow(&rt, "Passkey get prompt")?;
+        press_key(&mut rt, Key::Enter, Mods::NONE, "confirm passkey get")?;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.passkey_prompt.open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !sent_log.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                HostMsg::PasskeyReply {
+                    request_id: 902,
+                    reply: PasskeyReplyPayload::Assertion(_),
+                    ..
+                }
+            )
+        }) {
+            return Err("expected HostMsg::PasskeyReply(Assertion) in smoke suite".to_string());
+        }
+
         // Ensure Strip/Space counts are persisted cleanly before restart check.
         rt.update(|app, _tx| app.flush_persistence());
     }
 
     // 7. Session save & restore across app restart on the same SQLite database.
     let restore_deadbolt = Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
-    let (restored_app, _) = make_smoke_app(Arc::clone(&rt_tokio), &db_path, restore_deadbolt)?;
+    let (restored_app, _, _) = make_smoke_app(Arc::clone(&rt_tokio), &db_path, restore_deadbolt)?;
     if restored_app.workspace.spaces.len() != 2 {
         return Err(format!(
             "expected 2 restored Spaces, found {}",

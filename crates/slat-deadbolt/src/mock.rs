@@ -9,8 +9,10 @@ use zeroize::Zeroizing;
 use crate::backend::{BoxFuture, DeadboltBackend};
 use crate::origin::{normalize_eligible_origin, url_matches_origin, validate_eligible_url};
 use crate::types::{
-    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary, SavedLogin,
-    SubmitCheckResult, UnlockOutcome, VaultStatus,
+    DeadboltError, FillValues, GenerateRules, GeneratedPassword, LoginSummary,
+    PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult, PasskeyGetParams,
+    PasskeyListResult, PasskeySummary, PasskeyVerify, SavedLogin, SubmitCheckResult, UnlockOutcome,
+    VaultStatus,
 };
 
 /// A seeded login entry in [`MockDeadboltBackend`].
@@ -70,6 +72,49 @@ impl MockLogin {
     }
 }
 
+/// A seeded passkey entry in [`MockDeadboltBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockPasskey {
+    pub passkey_ref: String,
+    pub vault: String,
+    pub rp_id: String,
+    pub credential_id: String,
+    pub user_id: String,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub created: Option<String>,
+}
+
+impl MockPasskey {
+    pub fn new(
+        passkey_ref: impl Into<String>,
+        rp_id: impl Into<String>,
+        credential_id: impl Into<String>,
+        username: impl Into<String>,
+    ) -> Self {
+        Self {
+            passkey_ref: passkey_ref.into(),
+            vault: "Personal".into(),
+            rp_id: rp_id.into(),
+            credential_id: credential_id.into(),
+            user_id: "bW9jay11c2Vy".into(),
+            username: Some(username.into()),
+            display_name: "Mock User".into(),
+            created: Some("2026-12-20".into()),
+        }
+    }
+
+    fn summary(&self) -> PasskeySummary {
+        PasskeySummary {
+            passkey_ref: self.passkey_ref.clone(),
+            vault: self.vault.clone(),
+            credential_id: self.credential_id.clone(),
+            username: self.username.clone(),
+            created: self.created.clone(),
+        }
+    }
+}
+
 /// Controls how [`MockDeadboltBackend::unlock`] behaves when locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MockUnlockBehavior {
@@ -100,13 +145,16 @@ struct PendingGenerated {
 
 struct MockState {
     status: VaultStatus,
+    can_verify_passkeys: bool,
     logins: Vec<MockLogin>,
+    passkeys: Vec<MockPasskey>,
     pending_generated: HashMap<String, PendingGenerated>,
     ignored_origins: HashSet<String>,
     unlock_behavior: MockUnlockBehavior,
     unlock_calls: Vec<MockUnlockCall>,
     next_gen_seq: u64,
     next_login_seq: u64,
+    next_passkey_seq: u64,
 }
 
 /// In-memory programmable [`DeadboltBackend`] for tests and headless smoke runs.
@@ -122,13 +170,16 @@ impl MockDeadboltBackend {
         Self {
             state: Mutex::new(MockState {
                 status: initial_status,
+                can_verify_passkeys: true,
                 logins: Vec::new(),
+                passkeys: Vec::new(),
                 pending_generated: HashMap::new(),
                 ignored_origins: HashSet::new(),
                 unlock_behavior: MockUnlockBehavior::default(),
                 unlock_calls: Vec::new(),
                 next_gen_seq: 1,
                 next_login_seq: 1,
+                next_passkey_seq: 1,
             }),
             status_tx,
         }
@@ -158,6 +209,27 @@ impl MockDeadboltBackend {
     pub fn seed_login(&self, login: MockLogin) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.logins.push(login);
+    }
+
+    /// Seeds a passkey into the mock vault.
+    pub fn seed_passkey(&self, passkey: MockPasskey) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.passkeys.push(passkey);
+    }
+
+    /// Controls whether Touch ID user verification is reported as available for passkeys.
+    pub fn set_can_verify(&self, can_verify: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.can_verify_passkeys = can_verify;
+    }
+
+    /// Returns a snapshot of all passkeys currently stored in the mock vault.
+    pub fn all_passkeys(&self) -> Vec<MockPasskey> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passkeys
+            .clone()
     }
 
     /// Marks `origin` as ignored for `check_submitted` (`SubmitCheckResult::Ignored`).
@@ -217,6 +289,31 @@ fn require_ready(status: VaultStatus) -> Result<(), DeadboltError> {
             Err(DeadboltError::ProtocolMismatch { expected, found })
         }
     }
+}
+
+fn resolve_mock_rp_id(
+    canonical_origin: &str,
+    rp_id: Option<&str>,
+) -> Result<String, DeadboltError> {
+    let origin_url =
+        url::Url::parse(canonical_origin).map_err(|_| DeadboltError::DomainMismatch)?;
+    let origin_host = origin_url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or(DeadboltError::DomainMismatch)?;
+    let candidate = rp_id
+        .map(|r| r.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| origin_host.clone());
+    let valid = candidate == origin_host
+        || origin_host
+            .strip_suffix(&candidate)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    if !valid {
+        return Err(DeadboltError::DomainMismatch);
+    }
+    Ok(candidate)
 }
 
 impl DeadboltBackend for MockDeadboltBackend {
@@ -494,6 +591,116 @@ impl DeadboltBackend for MockDeadboltBackend {
             })
         })
     }
+
+    fn list_passkeys<'a>(
+        &'a self,
+        origin: &'a str,
+        rp_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PasskeyListResult, DeadboltError>> {
+        Box::pin(async move {
+            let canonical = normalize_eligible_origin(origin)?;
+            let rp = resolve_mock_rp_id(&canonical, rp_id)?;
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            require_ready(guard.status)?;
+            let passkeys = guard
+                .passkeys
+                .iter()
+                .filter(|pk| pk.rp_id == rp)
+                .map(MockPasskey::summary)
+                .collect();
+            Ok(PasskeyListResult {
+                rp_id: rp,
+                passkeys,
+                can_verify: guard.can_verify_passkeys,
+                can_verify_passphrase: !guard.can_verify_passkeys,
+            })
+        })
+    }
+
+    fn create_passkey<'a>(
+        &'a self,
+        params: PasskeyCreateParams,
+    ) -> BoxFuture<'a, Result<PasskeyCreatedResult, DeadboltError>> {
+        Box::pin(async move {
+            let canonical = normalize_eligible_origin(&params.origin)?;
+            let rp = resolve_mock_rp_id(&canonical, params.rp_id.as_deref())?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            require_ready(guard.status)?;
+            if params.verify == PasskeyVerify::Required && !guard.can_verify_passkeys {
+                return Err(DeadboltError::Denied {
+                    message: "user verification is required".into(),
+                });
+            }
+            if guard
+                .passkeys
+                .iter()
+                .any(|pk| pk.rp_id == rp && params.exclude.iter().any(|ex| ex == &pk.credential_id))
+            {
+                return Err(DeadboltError::AlreadyExists);
+            }
+            let seq = guard.next_passkey_seq;
+            guard.next_passkey_seq += 1;
+            let passkey_ref = format!("{:064x}:{seq:032x}", 2u64);
+            let credential_id = format!("bW9jay1jcmVkLXt{seq}");
+            guard
+                .passkeys
+                .retain(|pk| !(pk.rp_id == rp && pk.user_id == params.user_id));
+            guard.passkeys.push(MockPasskey {
+                passkey_ref: passkey_ref.clone(),
+                vault: "Personal".into(),
+                rp_id: rp,
+                credential_id: credential_id.clone(),
+                user_id: params.user_id,
+                username: Some(params.user_name),
+                display_name: params.user_display_name,
+                created: Some("2026-12-20".into()),
+            });
+            let verified = params.verify != PasskeyVerify::Discouraged && guard.can_verify_passkeys;
+            Ok(PasskeyCreatedResult {
+                passkey_ref,
+                credential_id,
+                client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0".into(),
+                attestation_object: "o2NmbXRkbm9uZQ".into(),
+                authenticator_data: "AQIDBA".into(),
+                public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE".into(),
+                verified,
+            })
+        })
+    }
+
+    fn get_passkey<'a>(
+        &'a self,
+        params: PasskeyGetParams,
+    ) -> BoxFuture<'a, Result<PasskeyAssertionResult, DeadboltError>> {
+        Box::pin(async move {
+            let canonical = normalize_eligible_origin(&params.origin)?;
+            let rp = resolve_mock_rp_id(&canonical, params.rp_id.as_deref())?;
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            require_ready(guard.status)?;
+            if params.verify == PasskeyVerify::Required && !guard.can_verify_passkeys {
+                return Err(DeadboltError::Denied {
+                    message: "user verification is required".into(),
+                });
+            }
+            let pk = guard
+                .passkeys
+                .iter()
+                .find(|pk| pk.passkey_ref == params.passkey_ref)
+                .ok_or(DeadboltError::NotFound)?;
+            if pk.rp_id != rp {
+                return Err(DeadboltError::DomainMismatch);
+            }
+            let verified = params.verify != PasskeyVerify::Discouraged && guard.can_verify_passkeys;
+            Ok(PasskeyAssertionResult {
+                credential_id: pk.credential_id.clone(),
+                client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0".into(),
+                authenticator_data: "AQIDBA".into(),
+                signature: "MEUCIQ".into(),
+                user_handle: pk.user_id.clone(),
+                verified,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -693,5 +900,60 @@ mod tests {
         let local_logins = mock.list_logins("http://app.test:3000").await.unwrap();
         assert_eq!(local_logins.len(), 1);
         assert_eq!(local_logins[0].login_ref, created.login_ref);
+    }
+
+    #[tokio::test]
+    async fn passkey_create_list_exclude_and_get_flows() {
+        let mock = MockDeadboltBackend::ready();
+        let created = mock
+            .create_passkey(PasskeyCreateParams {
+                origin: "https://app.example.com".into(),
+                rp_id: Some("example.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "octocat".into(),
+                user_display_name: "The Octocat".into(),
+                exclude: vec![],
+                verify: PasskeyVerify::Required,
+            })
+            .await
+            .unwrap();
+        assert!(created.verified);
+
+        let listed = mock
+            .list_passkeys("https://login.example.com", Some("example.com"))
+            .await
+            .unwrap();
+        assert_eq!(listed.rp_id, "example.com");
+        assert_eq!(listed.passkeys.len(), 1);
+        assert_eq!(listed.passkeys[0].credential_id, created.credential_id);
+
+        let excluded = mock
+            .create_passkey(PasskeyCreateParams {
+                origin: "https://app.example.com".into(),
+                rp_id: Some("example.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0y".into(),
+                user_name: "other".into(),
+                user_display_name: "Other".into(),
+                exclude: vec![created.credential_id.clone()],
+                verify: PasskeyVerify::Preferred,
+            })
+            .await;
+        assert_eq!(excluded, Err(DeadboltError::AlreadyExists));
+
+        let assertion = mock
+            .get_passkey(PasskeyGetParams {
+                origin: "https://app.example.com".into(),
+                rp_id: Some("example.com".into()),
+                passkey_ref: created.passkey_ref.clone(),
+                challenge: "Y2hhbGxlbmdl".into(),
+                verify: PasskeyVerify::Required,
+            })
+            .await
+            .unwrap();
+        assert_eq!(assertion.credential_id, created.credential_id);
+        assert_eq!(assertion.user_handle, "dXNlci0x");
+        assert!(assertion.verified);
     }
 }
