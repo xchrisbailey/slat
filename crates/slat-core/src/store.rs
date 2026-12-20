@@ -1,5 +1,5 @@
 use crate::model::{
-    LayoutMode, SlatId, SlatState, SpaceId, SpaceState, WidthPreset, WorkspaceState,
+    LayoutMode, SlatId, SlatState, SpaceContainer, SpaceId, SpaceState, WidthPreset, WorkspaceState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -147,6 +147,7 @@ impl Store {
                 ord INTEGER NOT NULL,
                 name TEXT NOT NULL,
                 layout_mode TEXT NOT NULL,
+                container_id TEXT,
                 focused_slat_id INTEGER,
                 strip_scroll_x REAL NOT NULL DEFAULT 0.0,
                 tile_window_start INTEGER NOT NULL DEFAULT 0
@@ -201,6 +202,19 @@ impl Store {
             );
             ",
         )?;
+        self.ensure_spaces_container_column()?;
+        Ok(())
+    }
+
+    fn ensure_spaces_container_column(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(spaces)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "container_id") {
+            self.conn
+                .execute("ALTER TABLE spaces ADD COLUMN container_id TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -220,13 +234,14 @@ impl Store {
                 LayoutMode::Tile => "tile",
             };
             tx.execute(
-                "INSERT INTO spaces (id, ord, name, layout_mode, focused_slat_id, strip_scroll_x, tile_window_start)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO spaces (id, ord, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     space.id.0 as i64,
                     space_ord as i64,
                     space.name,
                     layout_str,
+                    space.container.isolated_id(),
                     space.focused_slat.map(|s| s.0 as i64),
                     space.strip_scroll_x as f64,
                     space.tile_window_start as i64,
@@ -262,16 +277,22 @@ impl Store {
     /// Loads persisted Spaces and Slats if any exist in the store.
     pub fn load_workspace(&self) -> Result<Option<WorkspaceState>, StoreError> {
         let mut space_stmt = self.conn.prepare(
-            "SELECT id, name, layout_mode, focused_slat_id, strip_scroll_x, tile_window_start
+            "SELECT id, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start
              FROM spaces ORDER BY ord ASC",
         )?;
         let space_rows = space_stmt.query_map([], |row| {
             let id = SpaceId(row.get::<_, i64>(0)? as u64);
             let name: String = row.get(1)?;
             let layout_str: String = row.get(2)?;
-            let focused: Option<i64> = row.get(3)?;
-            let strip_scroll_x: f64 = row.get(4)?;
-            let tile_window_start: i64 = row.get(5)?;
+            let container_id: Option<String> = row.get(3)?;
+            let focused: Option<i64> = row.get(4)?;
+            let strip_scroll_x: f64 = row.get(5)?;
+            let tile_window_start: i64 = row.get(6)?;
+            let container = container_id
+                .as_deref()
+                .and_then(SpaceContainer::normalize_id)
+                .map(SpaceContainer::Isolated)
+                .unwrap_or(SpaceContainer::Shared);
             Ok((
                 id,
                 name,
@@ -280,6 +301,7 @@ impl Store {
                 } else {
                     LayoutMode::Strip
                 },
+                container,
                 focused.map(|v| SlatId(v as u64)),
                 strip_scroll_x as f32,
                 tile_window_start.max(0) as usize,
@@ -288,7 +310,8 @@ impl Store {
 
         let mut spaces: Vec<SpaceState> = Vec::new();
         for row in space_rows {
-            let (id, name, layout_mode, focused_slat, strip_scroll_x, tile_window_start) = row?;
+            let (id, name, layout_mode, container, focused_slat, strip_scroll_x, tile_window_start) =
+                row?;
             let mut slat_stmt = self.conn.prepare(
                 "SELECT id, url, title, width_preset, zoom_level
                  FROM slats WHERE space_id = ?1 ORDER BY ord ASC",
@@ -315,6 +338,7 @@ impl Store {
             }
             let mut space = SpaceState::new(id, name);
             space.layout_mode = layout_mode;
+            space.container = container;
             space.slats = slats;
             space.focused_slat = focused_slat;
             space.strip_scroll_x = strip_scroll_x;
@@ -479,6 +503,7 @@ mod tests {
 
         let mut ws = WorkspaceState::new_with_initial_slat("https://rust-lang.org");
         let s2 = ws.create_space("Work");
+        ws.set_space_container(s2, SpaceContainer::Isolated("work".to_string()));
         ws.toggle_layout_mode();
         let slat_b = ws.open_slat_adjacent(Some(s2), "https://github.com/anomalyco/rune", true);
         ws.slat_mut(slat_b).unwrap().width_preset = WidthPreset::Full;
@@ -520,6 +545,10 @@ mod tests {
             .expect("workspace restored");
         assert_eq!(restored.spaces.len(), 2);
         assert_eq!(restored.active_space, s2);
+        assert_eq!(
+            restored.space(s2).unwrap().container,
+            SpaceContainer::Isolated("work".to_string())
+        );
         assert_eq!(restored.space(s2).unwrap().layout_mode, LayoutMode::Tile);
         assert_eq!(
             restored.slat(slat_b).unwrap().1.width_preset,
@@ -530,6 +559,34 @@ mod tests {
         let pref = store2.get_site_pref("github.com").unwrap();
         assert!(!pref.shield_enabled);
         assert!((pref.zoom_level - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn migrates_legacy_spaces_table_without_container_column() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE spaces (
+                    id INTEGER PRIMARY KEY,
+                    ord INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    layout_mode TEXT NOT NULL,
+                    focused_slat_id INTEGER,
+                    strip_scroll_x REAL NOT NULL DEFAULT 0.0,
+                    tile_window_start INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO spaces (id, ord, name, layout_mode) VALUES (1, 0, 'Main', 'strip');
+                ",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let ws = store.load_workspace().unwrap().expect("migrated workspace");
+        assert_eq!(ws.spaces.len(), 1);
+        assert_eq!(ws.spaces[0].container, SpaceContainer::Shared);
     }
 
     #[test]

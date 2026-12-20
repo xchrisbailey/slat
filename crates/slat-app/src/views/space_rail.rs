@@ -21,7 +21,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         let active = space.id == state.workspace.active_space;
         let sid = space.id;
         let badge_num = idx + 1;
-        let pill = row()
+        let mut pill = row()
             .key(format!("space-pill-{}", space.id.0))
             .role("button")
             .h(22.0)
@@ -59,12 +59,19 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 palette.fg
             } else {
                 palette.fg_muted
-            }))
-            .child(
-                text(format!("{}", space.slats.len()))
-                    .font(badge_style)
-                    .color(palette.fg_subtle),
-            );
+            }));
+        if let Some(cid) = space.container.badge_label() {
+            pill = pill.child(text(format!("[{cid}]")).font(badge_style).color(if active {
+                palette.accent
+            } else {
+                palette.fg_subtle
+            }));
+        }
+        let pill = pill.child(
+            text(format!("{}", space.slats.len()))
+                .font(badge_style)
+                .color(palette.fg_subtle),
+        );
         spaces_row = spaces_row.child(pill);
     }
 

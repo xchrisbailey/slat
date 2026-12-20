@@ -86,6 +86,7 @@ wrap_browser_process_handler! {
         prefs_applied: Arc<Mutex<bool>>,
         policy: Arc<Mutex<RequestPolicyEngine>>,
         farble_seed: String,
+        widevine_cdm_path: Option<PathBuf>,
     }
 
     impl BrowserProcessHandler {
@@ -115,6 +116,14 @@ wrap_browser_process_handler! {
                     Some(&CefString::from(csv.as_str())),
                 );
             }
+            if let Some(ref wv_path) = self.widevine_cdm_path
+                && wv_path.exists()
+            {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("slat-widevine-cdm-path")),
+                    Some(&CefString::from(wv_path.to_string_lossy().as_ref())),
+                );
+            }
         }
     }
 }
@@ -124,6 +133,7 @@ wrap_app! {
         prefs_applied: Arc<Mutex<bool>>,
         policy: Arc<Mutex<RequestPolicyEngine>>,
         farble_seed: String,
+        widevine_cdm_path: Option<PathBuf>,
     }
 
     impl App {
@@ -148,6 +158,14 @@ wrap_app! {
             cmd.append_switch(Some(&CefString::from("disable-component-update")));
             cmd.append_switch(Some(&CefString::from("no-first-run")));
             cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            if let Some(ref wv_path) = self.widevine_cdm_path
+                && wv_path.exists()
+            {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("slat-widevine-cdm-path")),
+                    Some(&CefString::from(wv_path.to_string_lossy().as_ref())),
+                );
+            }
             let _ = DISABLED_CHROMIUM_FEATURES.len();
         }
 
@@ -156,7 +174,20 @@ wrap_app! {
                 Arc::clone(&self.prefs_applied),
                 Arc::clone(&self.policy),
                 self.farble_seed.clone(),
+                self.widevine_cdm_path.clone(),
             ))
+        }
+    }
+}
+
+wrap_request_context_handler! {
+    struct SlatRequestContextHandler {}
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, request_context: Option<&mut RequestContext>) {
+            if let Some(ctx) = request_context {
+                apply_locked_prefs_to_context(ctx);
+            }
         }
     }
 }
@@ -243,16 +274,20 @@ fn apply_pref_entry(ctx: &RequestContext, name: &str, value: PrefValue) {
     }
 }
 
-fn apply_locked_request_context_prefs() {
-    let Some(ctx) = request_context_get_global_context() else {
-        return;
-    };
+fn apply_locked_prefs_to_context(ctx: &RequestContext) {
     for &(name, val) in LOCK_CHROME_SERVICE_PREFS
         .iter()
         .chain(THIRD_PARTY_COOKIE_PREFS.iter())
     {
-        apply_pref_entry(&ctx, name, val);
+        apply_pref_entry(ctx, name, val);
     }
+}
+
+fn apply_locked_request_context_prefs() {
+    let Some(ctx) = request_context_get_global_context() else {
+        return;
+    };
+    apply_locked_prefs_to_context(&ctx);
 }
 
 fn default_profile_dir() -> PathBuf {
@@ -261,14 +296,16 @@ fn default_profile_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("slat-profile"))
 }
 
-fn parse_cli_socket_and_profile() -> (PathBuf, PathBuf) {
+fn parse_cli_args() -> (PathBuf, PathBuf, Option<PathBuf>) {
     let mut socket_path = None;
     let mut profile_dir = None;
+    let mut widevine_cdm_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket_path = args.next().map(PathBuf::from),
             "--profile-dir" => profile_dir = args.next().map(PathBuf::from),
+            "--widevine-cdm-path" => widevine_cdm_path = args.next().map(PathBuf::from),
             _ => {}
         }
     }
@@ -276,7 +313,7 @@ fn parse_cli_socket_and_profile() -> (PathBuf, PathBuf) {
         .or_else(|| default_socket_path(std::process::id()))
         .unwrap_or_else(|| std::env::temp_dir().join("slat-engine.sock"));
     let prof = profile_dir.unwrap_or_else(default_profile_dir);
-    (sock, prof)
+    (sock, prof, widevine_cdm_path)
 }
 
 fn cef_modifiers(mods: Modifiers) -> u32 {
@@ -302,6 +339,8 @@ struct EngineRuntime {
     registry: Arc<Mutex<RenderRegistry>>,
     policy: Arc<Mutex<RequestPolicyEngine>>,
     bridge_state: Arc<Mutex<BridgeState>>,
+    profile_dir: PathBuf,
+    container_contexts: HashMap<String, RequestContext>,
     filter_dir: PathBuf,
     emit: MsgSink,
 }
@@ -313,6 +352,7 @@ impl EngineRuntime {
                 mach_service,
                 profile_dir: _,
                 filter_dir,
+                widevine_cdm_path: _,
             } => {
                 self.filter_dir = filter_dir.clone();
                 {
@@ -340,8 +380,9 @@ impl EngineRuntime {
                 width_pt,
                 height_pt,
                 scale,
+                container_id,
             } => {
-                self.create_slat(slat_id, &url, width_pt, height_pt, scale);
+                self.create_slat(slat_id, &url, width_pt, height_pt, scale, container_id);
             }
             HostMsg::CloseSlat { slat_id } => {
                 if let Some(browser) = self
@@ -727,6 +768,30 @@ impl EngineRuntime {
             .cloned()
     }
 
+    fn request_context_for_container(
+        &mut self,
+        container_id: Option<&str>,
+    ) -> Option<RequestContext> {
+        let normalized = container_id.and_then(slat_core::SpaceContainer::normalize_id)?;
+        if let Some(existing) = self.container_contexts.get(&normalized) {
+            return Some(existing.clone());
+        }
+        let container_dir = self.profile_dir.join("containers").join(&normalized);
+        let _ = std::fs::create_dir_all(&container_dir);
+        let canonical = container_dir.canonicalize().unwrap_or(container_dir);
+        let settings = RequestContextSettings {
+            size: std::mem::size_of::<RequestContextSettings>(),
+            cache_path: CefString::from(canonical.to_string_lossy().as_ref()),
+            persist_session_cookies: 1,
+            ..Default::default()
+        };
+        let mut handler = SlatRequestContextHandler::new();
+        let ctx = request_context_create_context(Some(&settings), Some(&mut handler))?;
+        apply_locked_prefs_to_context(&ctx);
+        self.container_contexts.insert(normalized, ctx.clone());
+        Some(ctx)
+    }
+
     fn create_slat(
         &mut self,
         slat_id: SlatId,
@@ -734,6 +799,7 @@ impl EngineRuntime {
         width_pt: f32,
         height_pt: f32,
         scale: f32,
+        container_id: Option<String>,
     ) {
         {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -784,6 +850,7 @@ impl EngineRuntime {
             ..Default::default()
         };
         let cef_url = CefString::from(url);
+        let mut req_ctx = self.request_context_for_container(container_id.as_deref());
 
         if let Some(browser) = browser_host_create_browser_sync(
             Some(&window_info),
@@ -791,7 +858,7 @@ impl EngineRuntime {
             Some(&cef_url),
             Some(&browser_settings),
             None,
-            None,
+            req_ctx.as_mut(),
         ) {
             if let Some(host) = browser.host() {
                 let mut observer = SlatDevToolsObserver::new(slat_id, bridge_ref, emit_ref);
@@ -902,14 +969,20 @@ fn main() {
 
     init_ns_application();
 
-    let (socket_path, profile_dir) = parse_cli_socket_and_profile();
-    let _ = std::fs::create_dir_all(&profile_dir);
+    let (socket_path, raw_profile_dir, widevine_cdm_path) = parse_cli_args();
+    let _ = std::fs::create_dir_all(&raw_profile_dir);
+    let profile_dir = raw_profile_dir.canonicalize().unwrap_or(raw_profile_dir);
 
     let args = args::Args::new();
     let prefs_applied = Arc::new(Mutex::new(false));
     let policy = Arc::new(Mutex::new(RequestPolicyEngine::new(AdBlocker::new())));
     let farble_seed = generate_session_farble_seed();
-    let mut app = SlatCefApp::new(prefs_applied, Arc::clone(&policy), farble_seed);
+    let mut app = SlatCefApp::new(
+        prefs_applied,
+        Arc::clone(&policy),
+        farble_seed,
+        widevine_cdm_path,
+    );
 
     let exit_code = execute_process(
         Some(args.as_main_args()),
@@ -960,6 +1033,8 @@ fn main() {
         registry: Arc::new(Mutex::new(RenderRegistry::new())),
         policy,
         bridge_state: Arc::new(Mutex::new(BridgeState::default())),
+        profile_dir,
+        container_contexts: HashMap::new(),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
         emit,
     };

@@ -301,6 +301,7 @@ mod tests {
                     mach_service: "dev.slat.frames.999.1".into(),
                     profile_dir: PathBuf::from("/tmp/p"),
                     filter_dir: PathBuf::from("/tmp/f"),
+                    widevine_cdm_path: None,
                 })
             );
 
@@ -344,6 +345,7 @@ mod tests {
                 mach_service: "dev.slat.frames.999.1".into(),
                 profile_dir: PathBuf::from("/tmp/p"),
                 filter_dir: PathBuf::from("/tmp/f"),
+                widevine_cdm_path: None,
             })
             .await
             .expect("send hello");

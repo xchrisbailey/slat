@@ -23,6 +23,7 @@ struct TrackedSlat {
     height_pt: f32,
     scale: f32,
     visible: bool,
+    container_id: Option<String>,
 }
 
 /// Backend abstraction separating `SlatApp` from `Slat Engine.app` vs `--smoke` mocks.
@@ -278,7 +279,7 @@ pub struct RealEngineHost {
 }
 
 impl RealEngineHost {
-    pub fn start(rt: Arc<Runtime>) -> Result<Self, String> {
+    pub fn start(rt: Arc<Runtime>, widevine_cdm_path: Option<PathBuf>) -> Result<Self, String> {
         let pid = std::process::id();
         let socket_path = default_socket_path(pid)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("slat-engine-{pid}.sock")));
@@ -288,19 +289,28 @@ impl RealEngineHost {
         let engine_bin = locate_engine_binary().ok_or_else(|| {
             "Slat Engine.app not found; run ./scripts/build-engine-bundle.sh first".to_string()
         })?;
+        let wv_spawn = widevine_cdm_path.filter(|p| p.exists());
+        let wv_hello = wv_spawn.clone();
         let spawner: EngineSpawner = Arc::new(move |sock, prof| {
-            Command::new(&engine_bin)
-                .arg("--socket")
-                .arg(sock)
-                .arg("--profile-dir")
-                .arg(prof)
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(&engine_bin);
+            cmd.arg("--socket").arg(sock).arg("--profile-dir").arg(prof);
+            if let Some(ref wv) = wv_spawn {
+                cmd.arg("--widevine-cdm-path").arg(wv);
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(|e| format!("spawn {}: {e}", engine_bin.display()))
         });
-        Self::start_with_config(rt, socket_path, profile_dir, filter_dir, spawner)
+        Self::start_with_config_widevine(
+            rt,
+            socket_path,
+            profile_dir,
+            filter_dir,
+            wv_hello,
+            spawner,
+        )
     }
 
     pub fn start_with_config(
@@ -308,6 +318,17 @@ impl RealEngineHost {
         socket_path: PathBuf,
         profile_dir: PathBuf,
         filter_dir: PathBuf,
+        spawner: EngineSpawner,
+    ) -> Result<Self, String> {
+        Self::start_with_config_widevine(rt, socket_path, profile_dir, filter_dir, None, spawner)
+    }
+
+    pub fn start_with_config_widevine(
+        rt: Arc<Runtime>,
+        socket_path: PathBuf,
+        profile_dir: PathBuf,
+        filter_dir: PathBuf,
+        widevine_cdm_path: Option<PathBuf>,
         spawner: EngineSpawner,
     ) -> Result<Self, String> {
         let mach_pipe =
@@ -369,6 +390,7 @@ impl RealEngineHost {
                     mach_service: mach_service.clone(),
                     profile_dir: prof_clone.clone(),
                     filter_dir: filt_clone.clone(),
+                    widevine_cdm_path: widevine_cdm_path.clone(),
                 };
                 if writer.send(&hello).await.is_err() {
                     if let Ok(mut c) = connected_clone.lock() {
@@ -391,6 +413,7 @@ impl RealEngineHost {
                             width_pt: st.width_pt,
                             height_pt: st.height_pt,
                             scale: st.scale,
+                            container_id: st.container_id,
                         };
                         let vis = HostMsg::SetVisibility {
                             slat_id,
@@ -542,6 +565,7 @@ impl RealEngineHost {
                 width_pt,
                 height_pt,
                 scale,
+                container_id,
             } => {
                 guard.insert(
                     *slat_id,
@@ -551,6 +575,7 @@ impl RealEngineHost {
                         height_pt: *height_pt,
                         scale: *scale,
                         visible: true,
+                        container_id: container_id.clone(),
                     },
                 );
             }
@@ -937,6 +962,7 @@ mod tests {
             width_pt: 780.0,
             height_pt: 720.0,
             scale: 2.0,
+            container_id: None,
         });
         host.send(HostMsg::Navigate {
             slat_id: SlatId(1),
@@ -1116,6 +1142,7 @@ mod tests {
             width_pt: 600.0,
             height_pt: 400.0,
             scale: 2.0,
+            container_id: None,
         });
 
         let first_frame_deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1202,5 +1229,193 @@ mod tests {
         );
 
         host.shutdown();
+    }
+
+    #[test]
+    #[ignore = "requires built Slat Engine.app bundle"]
+    fn live_per_space_container_cookie_and_storage_isolation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let engine_bin = locate_engine_binary()
+            .expect("Slat Engine.app binary must exist for live container isolation test");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = if let Some(val) = target.strip_prefix("/set?v=") {
+                            let safe: String =
+                                val.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                            format!(
+                                "<!doctype html><html><body><script>\
+                                document.cookie='acct={safe}; path=/; SameSite=Lax';\
+                                localStorage.setItem('who','{safe}');\
+                                document.title='SET:{safe}';\
+                                </script></body></html>"
+                            )
+                        } else if target.starts_with("/read") {
+                            "<!doctype html><html><body><script>\
+                            const ls=localStorage.getItem('who')||'none';\
+                            const ck=document.cookie||'none';\
+                            document.title='READ:'+ck+'|'+ls;\
+                            </script></body></html>"
+                                .to_string()
+                        } else {
+                            "<!doctype html><html><title>ok</title></html>".to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("container-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&filter_dir);
+
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn slat-engine: {e}"))
+        });
+
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .expect("start RealEngineHost");
+
+        let conn_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !host.is_connected() && std::time::Instant::now() < conn_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected(), "slat-engine failed to connect");
+
+        let wait_title = |h: &mut RealEngineHost, target_sid: SlatId, prefix: &str| -> String {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                for ev in h.drain_events() {
+                    if let EngineMsg::SlatMeta { slat_id, title, .. } = ev
+                        && slat_id == target_sid
+                        && title.starts_with(prefix)
+                    {
+                        return title;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for title {prefix} on {target_sid:?}");
+        };
+
+        // 1. Seed distinct session cookies + localStorage across Work, Personal, and Shared.
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(1),
+            url: format!("http://127.0.0.1:{port}/set?v=work"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: Some("work".to_string()),
+        });
+        assert_eq!(wait_title(&mut host, SlatId(1), "SET:"), "SET:work");
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(2),
+            url: format!("http://127.0.0.1:{port}/set?v=personal"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: Some("personal".to_string()),
+        });
+        assert_eq!(wait_title(&mut host, SlatId(2), "SET:"), "SET:personal");
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(3),
+            url: format!("http://127.0.0.1:{port}/set?v=shared"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: None,
+        });
+        assert_eq!(wait_title(&mut host, SlatId(3), "SET:"), "SET:shared");
+
+        // 2. Read back across all three contexts + a second Shared slat sharing global profile.
+        host.send(HostMsg::Navigate {
+            slat_id: SlatId(1),
+            url: format!("http://127.0.0.1:{port}/read"),
+        });
+        assert_eq!(
+            wait_title(&mut host, SlatId(1), "READ:"),
+            "READ:acct=work|work"
+        );
+
+        host.send(HostMsg::Navigate {
+            slat_id: SlatId(2),
+            url: format!("http://127.0.0.1:{port}/read"),
+        });
+        assert_eq!(
+            wait_title(&mut host, SlatId(2), "READ:"),
+            "READ:acct=personal|personal"
+        );
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(4),
+            url: format!("http://127.0.0.1:{port}/read"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: None,
+        });
+        assert_eq!(
+            wait_title(&mut host, SlatId(4), "READ:"),
+            "READ:acct=shared|shared"
+        );
+
+        host.shutdown();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
     }
 }

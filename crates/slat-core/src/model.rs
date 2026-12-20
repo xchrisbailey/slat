@@ -126,12 +126,65 @@ impl SlatState {
     }
 }
 
+/// Storage isolation mode for a Space (`Shared` global profile vs named `Isolated` container).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum SpaceContainer {
+    #[default]
+    Shared,
+    Isolated(String),
+}
+
+impl SpaceContainer {
+    /// Normalizes a user-supplied container name into a safe lowercase `[a-z0-9_-]` identifier.
+    pub fn normalize_id(raw: &str) -> Option<String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_sep = false;
+        for ch in raw.trim().chars() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() {
+                out.push(lower);
+                prev_sep = false;
+            } else if matches!(lower, '-' | '_') && !out.is_empty() && !prev_sep {
+                out.push(lower);
+                prev_sep = true;
+            } else if (lower.is_whitespace() || lower == '/') && !out.is_empty() && !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        }
+        while out.ends_with(['-', '_']) {
+            out.pop();
+        }
+        if out.is_empty() || out == "shared" {
+            return None;
+        }
+        out.truncate(48);
+        Some(out)
+    }
+
+    /// Returns the isolated container identifier, or `None` when using the `Shared` profile.
+    pub fn isolated_id(&self) -> Option<&str> {
+        match self {
+            Self::Shared => None,
+            Self::Isolated(id) => Some(id.as_str()),
+        }
+    }
+
+    /// Returns the badge label rendered in the Space rail when isolated.
+    pub fn badge_label(&self) -> Option<&str> {
+        self.isolated_id()
+    }
+}
+
 /// State for a single Space containing an ordered list of Slats.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceState {
     pub id: SpaceId,
     pub name: String,
     pub layout_mode: LayoutMode,
+    #[serde(default)]
+    pub container: SpaceContainer,
     pub slats: Vec<SlatState>,
     pub focused_slat: Option<SlatId>,
     pub strip_scroll_x: f32,
@@ -144,6 +197,7 @@ impl SpaceState {
             id,
             name: name.into(),
             layout_mode: LayoutMode::Strip,
+            container: SpaceContainer::Shared,
             slats: Vec::new(),
             focused_slat: None,
             strip_scroll_x: 0.0,
@@ -513,6 +567,18 @@ impl WorkspaceState {
         }
         true
     }
+
+    /// Sets a Space's storage container. Returns `true` if the Space existed and changed.
+    pub fn set_space_container(&mut self, space_id: SpaceId, container: SpaceContainer) -> bool {
+        let Some(space) = self.space_mut(space_id) else {
+            return false;
+        };
+        if space.container == container {
+            return false;
+        }
+        space.container = container;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -554,5 +620,25 @@ mod tests {
 
         assert!(ws.delete_space(s2));
         assert_eq!(ws.active_space, s1);
+    }
+
+    #[test]
+    fn space_container_normalization_and_state_switch() {
+        assert_eq!(SpaceContainer::normalize_id("Work"), Some("work".into()));
+        assert_eq!(
+            SpaceContainer::normalize_id("  Dev / Labs_2 "),
+            Some("dev-labs_2".into())
+        );
+        assert_eq!(SpaceContainer::normalize_id("shared"), None);
+        assert_eq!(SpaceContainer::normalize_id("...///"), None);
+
+        let mut ws = WorkspaceState::new_with_initial_slat("https://a.example");
+        let s1 = ws.active_space;
+        assert_eq!(ws.active_space().container, SpaceContainer::Shared);
+        assert!(ws.set_space_container(s1, SpaceContainer::Isolated("work".into())));
+        assert!(!ws.set_space_container(s1, SpaceContainer::Isolated("work".into())));
+        assert_eq!(ws.active_space().container.isolated_id(), Some("work"));
+        assert!(ws.set_space_container(s1, SpaceContainer::Shared));
+        assert_eq!(ws.active_space().container.isolated_id(), None);
     }
 }

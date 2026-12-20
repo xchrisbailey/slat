@@ -10,8 +10,9 @@ use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, 
 use slat_core::store::Store;
 use slat_core::{
     Action, Config, HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, LayoutMode,
-    Modifiers, ResolvedInput, RouteOutcome, SlatId, SlatRect, SpaceId, ThemeMode, WorkspaceState,
-    compute_strip_layout, compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
+    Modifiers, ResolvedInput, RouteOutcome, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode,
+    WorkspaceState, compute_strip_layout, compute_tile_layout, ensure_focused_visible,
+    resolve_omnibar_input,
 };
 use slat_deadbolt::{
     DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
@@ -236,7 +237,10 @@ impl SlatApp {
             Some(p) => Store::open(&p).map_err(|e| format!("store open: {e}"))?,
             None => Store::open_in_memory().map_err(|e| format!("store open: {e}"))?,
         };
-        let engine = Box::new(RealEngineHost::start(Arc::clone(&rt))?);
+        let engine = Box::new(RealEngineHost::start(
+            Arc::clone(&rt),
+            config.widevine_cdm_path.clone(),
+        )?);
         let deadbolt: Arc<dyn DeadboltBackend> = {
             let _guard = rt.enter();
             Arc::new(LiveDeadboltBackend::spawn_default())
@@ -264,11 +268,21 @@ impl SlatApp {
         }
     }
 
+    fn container_id_for_slat(&self, slat_id: SlatId) -> Option<String> {
+        self.workspace
+            .spaces
+            .iter()
+            .find(|sp| sp.slats.iter().any(|sl| sl.id == slat_id))
+            .and_then(|sp| sp.container.isolated_id())
+            .map(str::to_string)
+    }
+
     fn create_slat_in_engine(&mut self, slat_id: SlatId, url: &str, vw: f32, vh: f32, scale: f32) {
         if self.created_slats.contains_key(&slat_id) {
             return;
         }
         self.created_slats.insert(slat_id, true);
+        let container_id = self.container_id_for_slat(slat_id);
         let surface = self.engine.surface_for(slat_id);
         self.surfaces.insert(slat_id, surface);
         self.engine.send(HostMsg::CreateSlat {
@@ -277,6 +291,7 @@ impl SlatApp {
             width_pt: vw.max(1.0),
             height_pt: (vh - SLAT_HEADER_HEIGHT).max(1.0),
             scale,
+            container_id,
         });
         self.apply_site_prefs_for_url(slat_id, url);
     }
@@ -542,6 +557,57 @@ impl SlatApp {
                         let active = self.workspace.active_space;
                         if self.workspace.rename_space(active, rest) {
                             self.mark_dirty();
+                        }
+                    }
+                    "container" => {
+                        let trimmed = rest.trim();
+                        let next_container = if trimmed.eq_ignore_ascii_case("shared")
+                            || trimmed.eq_ignore_ascii_case("default")
+                        {
+                            Some(SpaceContainer::Shared)
+                        } else if let Some(after) = trimmed.strip_prefix("isolated") {
+                            let explicit = after.trim();
+                            let raw = if explicit.is_empty() {
+                                self.workspace.active_space().name.clone()
+                            } else {
+                                explicit.to_string()
+                            };
+                            SpaceContainer::normalize_id(&raw).map(SpaceContainer::Isolated)
+                        } else {
+                            SpaceContainer::normalize_id(trimmed).map(SpaceContainer::Isolated)
+                        };
+                        if let Some(container) = next_container {
+                            let active = self.workspace.active_space;
+                            if self
+                                .workspace
+                                .set_space_container(active, container.clone())
+                            {
+                                let recreate: Vec<(SlatId, String)> = self
+                                    .workspace
+                                    .active_space()
+                                    .slats
+                                    .iter()
+                                    .filter(|s| self.created_slats.contains_key(&s.id))
+                                    .map(|s| (s.id, s.url.clone()))
+                                    .collect();
+                                let (vw, vh, scale) = self.last_viewport;
+                                for (slat_id, url) in recreate {
+                                    self.engine.send(HostMsg::CloseSlat { slat_id });
+                                    self.created_slats.remove(&slat_id);
+                                    self.create_slat_in_engine(slat_id, &url, vw, vh, scale);
+                                }
+                                self.sync_visibility(vw, vh, scale);
+                                self.mark_dirty();
+                            }
+                            self.status_notice = Some(match container {
+                                SpaceContainer::Shared => "Container: Shared".to_string(),
+                                SpaceContainer::Isolated(id) => {
+                                    format!("Container: {id} (isolated)")
+                                }
+                            });
+                        } else {
+                            self.status_notice =
+                                Some("Usage: :space container <shared|name>".to_string());
                         }
                     }
                     _ => {}

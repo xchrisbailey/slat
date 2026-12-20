@@ -441,9 +441,26 @@ pub fn run_all() -> Result<(), String> {
         rt.update(|app, _tx| {
             app.submit_omnibar(":shield");
             app.submit_omnibar(":theme dark");
+            app.submit_omnibar(":space container work");
         });
         rt.frame(1.0 / 60.0);
-        assert_no_overflow(&rt, "omnibar commands :shield/:theme")?;
+        assert_no_overflow(&rt, "omnibar commands :shield/:theme/:space container")?;
+        if rt.state.workspace.active_space().container.isolated_id() != Some("work") {
+            return Err("expected :space container work to isolate active Space".to_string());
+        }
+        if !sent_log.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                HostMsg::CreateSlat {
+                    container_id: Some(cid),
+                    ..
+                } if cid == "work"
+            )
+        }) {
+            return Err(
+                "expected CreateSlat with container_id=work after :space container".to_string(),
+            );
+        }
 
         // 6. Deadbolt picker (`Locked` Touch ID -> unlock -> `Ready` -> fill) + `NotRunning` / `ProtocolMismatch` + Save banner.
         rt.update(|app, _tx| {
@@ -566,6 +583,22 @@ pub fn run_all() -> Result<(), String> {
         return Err(format!(
             "expected second restored Space 'DeepWork', got {}",
             restored_app.workspace.spaces[1].name
+        ));
+    }
+    if restored_app.workspace.spaces[0].container.isolated_id() != Some("work") {
+        return Err(format!(
+            "expected restored Space[0] container 'work', got {:?}",
+            restored_app.workspace.spaces[0].container
+        ));
+    }
+    if restored_app.workspace.spaces[1]
+        .container
+        .isolated_id()
+        .is_some()
+    {
+        return Err(format!(
+            "expected restored Space[1] container Shared, got {:?}",
+            restored_app.workspace.spaces[1].container
         ));
     }
     let mut restored_rt = App::new(app_spec(|| unreachable!()))

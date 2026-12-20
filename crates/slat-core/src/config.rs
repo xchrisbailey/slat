@@ -48,6 +48,7 @@ pub struct Config {
     pub search_engine_url: String,
     pub default_new_slat_url: String,
     pub auto_update_filters: bool,
+    pub widevine_cdm_path: Option<PathBuf>,
     pub keybindings: KeymapOverrides,
 }
 
@@ -58,6 +59,7 @@ impl Default for Config {
             search_engine_url: "https://duckduckgo.com/?q={query}".to_string(),
             default_new_slat_url: "https://duckduckgo.com".to_string(),
             auto_update_filters: false,
+            widevine_cdm_path: None,
             keybindings: KeymapOverrides::default(),
         }
     }
@@ -95,6 +97,16 @@ auto_update_filters = false
         let cfg: Config = toml::from_str(raw).expect("valid config toml");
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert!(!cfg.auto_update_filters);
+        assert_eq!(cfg.widevine_cdm_path, None);
         assert_eq!(cfg.keybindings.lookup_bare("s"), Some(Action::ToggleShield));
+
+        let with_widevine = r#"
+widevine_cdm_path = "/tmp/widevine"
+"#;
+        let cfg_wv: Config = toml::from_str(with_widevine).expect("valid widevine config");
+        assert_eq!(
+            cfg_wv.widevine_cdm_path,
+            Some(PathBuf::from("/tmp/widevine"))
+        );
     }
 }

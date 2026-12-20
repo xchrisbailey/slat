@@ -75,6 +75,8 @@ pub enum HostMsg {
         mach_service: String,
         profile_dir: PathBuf,
         filter_dir: PathBuf,
+        #[serde(default)]
+        widevine_cdm_path: Option<PathBuf>,
     },
     CreateSlat {
         slat_id: SlatId,
@@ -82,6 +84,8 @@ pub enum HostMsg {
         width_pt: f32,
         height_pt: f32,
         scale: f32,
+        #[serde(default)]
+        container_id: Option<String>,
     },
     CloseSlat {
         slat_id: SlatId,
@@ -328,6 +332,7 @@ mod tests {
                 mach_service: "dev.slat.frames.1234.1".into(),
                 profile_dir: PathBuf::from("/tmp/slat/profile"),
                 filter_dir: PathBuf::from("/tmp/slat/filters"),
+                widevine_cdm_path: Some(PathBuf::from("/tmp/slat/widevine")),
             },
             HostMsg::CreateSlat {
                 slat_id: s1,
@@ -335,6 +340,7 @@ mod tests {
                 width_pt: 1200.0,
                 height_pt: 800.0,
                 scale: 2.0,
+                container_id: Some("work".into()),
             },
             HostMsg::CloseSlat { slat_id: s1 },
             HostMsg::Navigate {

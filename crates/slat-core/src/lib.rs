@@ -19,7 +19,7 @@ pub use layout::{
     ensure_focused_visible,
 };
 pub use model::{
-    CLOSED_SLAT_CAP, ClosedSlat, LayoutMode, SlatId, SlatState, SpaceId, SpaceState, WidthPreset,
-    WorkspaceState,
+    CLOSED_SLAT_CAP, ClosedSlat, LayoutMode, SlatId, SlatState, SpaceContainer, SpaceId,
+    SpaceState, WidthPreset, WorkspaceState,
 };
 pub use store::{HistoryHit, ResolvedInput, SitePref, Store, StoreError, resolve_omnibar_input};
