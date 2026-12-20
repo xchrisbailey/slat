@@ -1315,7 +1315,7 @@ impl SlatApp {
         exclude: Vec<String>,
         user_verification: Option<String>,
         attachment: Option<String>,
-        attestation: Option<String>,
+        _attestation: Option<String>,
         has_unsupported_extensions: bool,
     ) {
         let alg_ok = match &algorithms {
@@ -1325,16 +1325,12 @@ impl SlatApp {
         let attach_ok = !attachment
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case("cross-platform"));
-        let attest_ok = !attestation.as_deref().is_some_and(|a| {
-            a.eq_ignore_ascii_case("direct") || a.eq_ignore_ascii_case("enterprise")
-        });
         if !is_eligible_origin(&origin)
             || challenge.is_empty()
             || user_id.is_empty()
             || has_unsupported_extensions
             || !alg_ok
             || !attach_ok
-            || !attest_ok
         {
             self.engine.send(HostMsg::PasskeyReply {
                 slat_id,
@@ -2217,6 +2213,9 @@ impl SlatApp {
                             if self.input_mode == InputMode::PasskeyPrompt {
                                 self.input_mode = InputMode::Normal;
                             }
+                            self.status_notice = Some(
+                                "A passkey for this account already exists in Deadbolt".to_string(),
+                            );
                             self.engine.send(HostMsg::PasskeyReply {
                                 slat_id,
                                 request_id,
@@ -3371,5 +3370,88 @@ mod tests {
             assert!(!font.is_empty());
             assert_eq!(&font[..4], &[0x00, 0x01, 0x00, 0x00]);
         }
+    }
+
+    #[test]
+    fn passkey_create_accepts_direct_attestation_and_opens_modal() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("slat-passkey-direct.db");
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open(&db).unwrap();
+        let engine = MockEngineHost::new();
+        let sent_log = engine.sent_log();
+        let incoming = engine.incoming_handle();
+        let deadbolt: Arc<dyn DeadboltBackend> =
+            Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+        let app = SlatApp::with_backends(
+            rt_tokio,
+            Config::default(),
+            store,
+            Box::new(engine),
+            deadbolt,
+        );
+        let slat_id = app.workspace.active_space().focused_slat.unwrap();
+
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app)
+            .headless_runtime((1280.0, 800.0), Env::default());
+
+        incoming
+            .lock()
+            .unwrap()
+            .push_back(EngineMsg::PasskeyCreateRequested {
+                slat_id,
+                request_id: 42,
+                origin: "https://github.com".into(),
+                rp_id: Some("github.com".into()),
+                challenge: "Y2hhbGxlbmdl".into(),
+                user_id: "dXNlci0x".into(),
+                user_name: "octocat".into(),
+                user_display_name: "The Octocat".into(),
+                algorithms: Some(vec![Some(-7), Some(-257)]),
+                exclude: vec!["ZXhpc3Rpbmc".into()],
+                user_verification: Some("preferred".into()),
+                attachment: None,
+                attestation: Some("direct".into()),
+                has_unsupported_extensions: false,
+            });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.passkey_prompt.open);
+        assert_eq!(rt.state.input_mode, InputMode::PasskeyPrompt);
+        assert!(matches!(
+            rt.state.passkey_prompt.kind,
+            PasskeyPromptKind::Create { ref exclude, .. } if exclude == &vec!["ZXhpc3Rpbmc".to_string()]
+        ));
+        assert!(rt.overflow_warnings().is_empty());
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.passkey_prompt.open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(sent_log.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                HostMsg::PasskeyReply {
+                    request_id: 42,
+                    reply: PasskeyReplyPayload::Created(_),
+                    ..
+                }
+            )
+        }));
     }
 }

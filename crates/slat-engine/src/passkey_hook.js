@@ -170,17 +170,17 @@
     return own(Object.create(options), "publicKey", pk);
   }
 
-  function ids(list, requiredStringsOnly) {
-    if (list === undefined) return undefined;
-    if (typeof list !== "object" || list === null || typeof list[Symbol.iterator] !== "function") {
+  function ids(list, skipNonPublicKey) {
+    if (list === undefined || list === null) return undefined;
+    if (typeof list !== "object" || typeof list[Symbol.iterator] !== "function") {
       throw new TypeError("credential list is invalid");
     }
     const out = [];
     for (const c of list) {
       const id = c && c.type === "public-key" ? b64url(c.id) : undefined;
       if (!id) {
-        if (requiredStringsOnly) {
-          throw new TypeError("credential descriptor is invalid");
+        if (skipNonPublicKey) {
+          continue;
         }
         out.push(null);
       } else {
@@ -198,7 +198,7 @@
     return list.map((p) => (p && p.type === "public-key" && typeof p.alg === "number" ? p.alg : null));
   }
 
-  function unsupportedExtensions(publicKey) {
+  function unsupportedExtensions(publicKey, kind) {
     let extensions;
     try {
       extensions = publicKey && publicKey.extensions;
@@ -207,9 +207,27 @@
     }
     if (typeof extensions !== "object" || extensions === null) return false;
     try {
+      const enforcedProtection = extensions.enforceCredentialProtectionPolicy === true;
       for (const [key, value] of Object.entries(extensions)) {
-        if (key === "credProps" || value === undefined) continue;
+        if (value === undefined || value === null) continue;
+        if (key === "credProps" || key === "uvm" || key === "minPinLength") continue;
+        if (key === "appidExclude" && kind === "create") continue;
         if (key === "enforceCredentialProtectionPolicy" && value === false) continue;
+        if (key === "credentialProtectionPolicy" && !enforcedProtection) continue;
+        if (
+          key === "largeBlob" &&
+          kind === "create" &&
+          !(value && typeof value === "object" && value.support === "required")
+        ) {
+          continue;
+        }
+        if (key === "hmacCreateSecret" && value === false) continue;
+        if (
+          key === "payment" &&
+          (!value || (typeof value === "object" && value.isPayment === false))
+        ) {
+          continue;
+        }
         return true;
       }
     } catch {
@@ -240,7 +258,7 @@
       allow: ids(pk.allowCredentials, false),
       userVerification: text(pk.userVerification),
       mediation: text(options.mediation),
-      hasUnsupportedExtensions: unsupportedExtensions(pk),
+      hasUnsupportedExtensions: unsupportedExtensions(pk, "get"),
     };
   }
 
@@ -265,7 +283,7 @@
       userVerification: text(select.userVerification),
       attachment: text(select.authenticatorAttachment),
       attestation: text(pk.attestation),
-      hasUnsupportedExtensions: unsupportedExtensions(pk),
+      hasUnsupportedExtensions: unsupportedExtensions(pk, "create"),
     };
   }
 

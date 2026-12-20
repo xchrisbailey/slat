@@ -1441,6 +1441,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
 
+        let initial_html =
+            "<!doctype html><html><head><title>INITIAL</title></head><body>init</body></html>"
+                .to_string();
         let html = "<!doctype html><html><body><script>\
             (async () => {\
               try {\
@@ -1458,8 +1461,10 @@ mod tests {
                     user: { id: enc.encode('user-1'), name: 'alice', displayName: 'Alice' },\
                     challenge: enc.encode('chal-create'),\
                     pubKeyCredParams: [{ type: 'public-key', alg: -7 }],\
+                    attestation: 'direct',\
+                    excludeCredentials: [{ type: 'public-key', id: enc.encode('existing-external-key') }],\
                     authenticatorSelection: { userVerification: 'required', authenticatorAttachment: 'platform' },\
-                    extensions: { credProps: true }\
+                    extensions: { credProps: true, appidExclude: 'http://localhost', uvm: true, credentialProtectionPolicy: 'userVerificationOptional', enforceCredentialProtectionPolicy: false }\
                   }\
                 });\
                 if (!(created instanceof PublicKeyCredential) || created.id !== 'bW9jay1jcmVkLTE' || created.response.getPublicKeyAlgorithm() !== -7 || !created.toJSON().clientExtensionResults.credProps.rk) {\
@@ -1493,6 +1498,7 @@ mod tests {
 
         let stop_srv = Arc::new(AtomicBool::new(false));
         let stop_srv_clone = Arc::clone(&stop_srv);
+        let initial_clone = initial_html.clone();
         let html_clone = html.clone();
         let srv_thread = std::thread::spawn(move || {
             while !stop_srv_clone.load(Ordering::SeqCst) {
@@ -1500,11 +1506,17 @@ mod tests {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /initial ") {
+                            &initial_clone
+                        } else {
+                            &html_clone
+                        };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html_clone.len(),
-                            html_clone
+                            body.len(),
+                            body
                         );
                         let _ = stream.write_all(resp.as_bytes());
                     }
@@ -1560,7 +1572,7 @@ mod tests {
 
         host.send(HostMsg::CreateSlat {
             slat_id: SlatId(1),
-            url: format!("http://localhost:{port}/"),
+            url: format!("http://127.0.0.1:{port}/initial"),
             width_pt: 800.0,
             height_pt: 600.0,
             scale: 2.0,
@@ -1568,6 +1580,7 @@ mod tests {
         });
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut navigated_cross_origin = false;
         let mut cap_count = 0usize;
         let mut got_create = false;
         let mut got_get = false;
@@ -1597,13 +1610,19 @@ mod tests {
                         origin,
                         rp_id,
                         user_name,
+                        exclude,
                         user_verification,
+                        attestation,
+                        has_unsupported_extensions,
                         ..
                     } => {
                         assert_eq!(origin, format!("http://localhost:{port}"));
                         assert_eq!(rp_id.as_deref(), Some("localhost"));
                         assert_eq!(user_name, "alice");
+                        assert_eq!(exclude.len(), 1);
                         assert_eq!(user_verification.as_deref(), Some("required"));
+                        assert_eq!(attestation.as_deref(), Some("direct"));
+                        assert!(!has_unsupported_extensions);
                         got_create = true;
                         host.send(HostMsg::PasskeyReply {
                             slat_id,
@@ -1651,6 +1670,13 @@ mod tests {
                     } => {
                         if !title.is_empty() {
                             seen_titles.push(title.clone());
+                        }
+                        if title == "INITIAL" && !navigated_cross_origin {
+                            navigated_cross_origin = true;
+                            host.send(HostMsg::Navigate {
+                                slat_id: SlatId(1),
+                                url: format!("http://localhost:{port}/"),
+                            });
                         }
                         if title.starts_with("PASS:") || title.starts_with("ERR:") {
                             final_title = title;
