@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum BrowseDecision {
     Allow,
     UpgradeToHttps(String),
+    StripTrackingParams(String),
 }
 
 /// Decision returned by [`RequestPolicyEngine::evaluate_resource_load`].
@@ -71,9 +72,21 @@ impl RequestPolicyEngine {
         let Some(host) = parsed.host_str() else {
             return true;
         };
+        let host_lower = host.to_ascii_lowercase();
         !self
             .disabled_shield_hosts
-            .contains(&host.to_ascii_lowercase())
+            .iter()
+            .any(|entry| host_lower == *entry || host_lower.ends_with(&format!(".{entry}")))
+    }
+
+    pub fn disabled_shield_hosts_csv(&self) -> String {
+        let mut hosts: Vec<&str> = self
+            .disabled_shield_hosts
+            .iter()
+            .map(String::as_str)
+            .collect();
+        hosts.sort_unstable();
+        hosts.join(",")
     }
 
     pub fn evaluate_before_browse(
@@ -85,8 +98,17 @@ impl RequestPolicyEngine {
         if !is_main_frame {
             return BrowseDecision::Allow;
         }
-        if let Some(upgraded) = self.https_first.upgrade_main_frame(slat_id, url) {
+        let shield_enabled = self.is_shield_enabled_for_url(url);
+        let stripped = if shield_enabled {
+            slat_privacy::strip_tracking_params(url)
+        } else {
+            None
+        };
+        let candidate = stripped.as_deref().unwrap_or(url);
+        if let Some(upgraded) = self.https_first.upgrade_main_frame(slat_id, candidate) {
             BrowseDecision::UpgradeToHttps(upgraded)
+        } else if let Some(cleaned) = stripped {
+            BrowseDecision::StripTrackingParams(cleaned)
         } else {
             BrowseDecision::Allow
         }
@@ -226,6 +248,23 @@ wrap_resource_request_handler! {
 
             match decision {
                 ResourceDecision::Allow { gpc_header } => {
+                    let shield_enabled = self
+                        .policy
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_shield_enabled_for_url(&source_url);
+                    if shield_enabled {
+                        let ref_url = CefString::from(&request.referrer_url()).to_string();
+                        if let Some(hardened) = slat_privacy::hardened_referrer(&url, &ref_url) {
+                            let policy = if hardened.is_empty() {
+                                ReferrerPolicy::NO_REFERRER
+                            } else {
+                                ReferrerPolicy::ORIGIN
+                            };
+                            let cef_ref = CefString::from(hardened.as_str());
+                            request.set_referrer(Some(&cef_ref), policy);
+                        }
+                    }
                     let name = CefString::from(gpc_header.0);
                     let value = CefString::from(gpc_header.1);
                     request.set_header_by_name(Some(&name), Some(&value), 1);
@@ -273,8 +312,9 @@ wrap_request_handler! {
             };
             match decision {
                 BrowseDecision::Allow => 0,
-                BrowseDecision::UpgradeToHttps(https_url) => {
-                    let target = CefString::from(https_url.as_str());
+                BrowseDecision::UpgradeToHttps(target_url)
+                | BrowseDecision::StripTrackingParams(target_url) => {
+                    let target = CefString::from(target_url.as_str());
                     frame.load_url(Some(&target));
                     1
                 }
@@ -501,6 +541,20 @@ mod tests {
             ResourceDecision::Allow {
                 gpc_header: ("Sec-GPC", "1")
             }
+        );
+
+        // Tracking parameter stripping respects Shield toggle.
+        assert_eq!(
+            engine.evaluate_before_browse(
+                sid,
+                "https://docs.rs/slat?utm_source=test&q=1#top",
+                true
+            ),
+            BrowseDecision::StripTrackingParams("https://docs.rs/slat?q=1#top".to_string())
+        );
+        assert_eq!(
+            engine.evaluate_before_browse(sid, "http://public.org/a?fbclid=xyz&keep=2", true),
+            BrowseDecision::UpgradeToHttps("https://public.org/a?keep=2".to_string())
         );
 
         // Popup disposition emits SlatOpenRequested.

@@ -4,6 +4,7 @@
 pub mod blocker;
 pub mod chromium_policy;
 pub mod https_first;
+pub mod tracking;
 
 pub use blocker::{
     AdBlocker, BlockDecision, CosmeticResources, PrivacyError, ResourceType, compile_snapshot,
@@ -14,3 +15,4 @@ pub use chromium_policy::{
     THIRD_PARTY_COOKIE_PREFS, disable_features_switch_value,
 };
 pub use https_first::HttpsFirstPolicy;
+pub use tracking::{hardened_referrer, strip_tracking_params};

@@ -84,6 +84,8 @@ fn init_ns_application() {
 wrap_browser_process_handler! {
     struct SlatBrowserProcessHandler {
         prefs_applied: Arc<Mutex<bool>>,
+        policy: Arc<Mutex<RequestPolicyEngine>>,
+        farble_seed: String,
     }
 
     impl BrowserProcessHandler {
@@ -93,12 +95,35 @@ wrap_browser_process_handler! {
                 *applied = true;
             }
         }
+
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            let Some(cmd) = command_line else {
+                return;
+            };
+            cmd.append_switch_with_value(
+                Some(&CefString::from("slat-farble-seed")),
+                Some(&CefString::from(self.farble_seed.as_str())),
+            );
+            let csv = self
+                .policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disabled_shield_hosts_csv();
+            if !csv.is_empty() {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("slat-farble-disabled-hosts")),
+                    Some(&CefString::from(csv.as_str())),
+                );
+            }
+        }
     }
 }
 
 wrap_app! {
     struct SlatCefApp {
         prefs_applied: Arc<Mutex<bool>>,
+        policy: Arc<Mutex<RequestPolicyEngine>>,
+        farble_seed: String,
     }
 
     impl App {
@@ -127,7 +152,11 @@ wrap_app! {
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(SlatBrowserProcessHandler::new(Arc::clone(&self.prefs_applied)))
+            Some(SlatBrowserProcessHandler::new(
+                Arc::clone(&self.prefs_applied),
+                Arc::clone(&self.policy),
+                self.farble_seed.clone(),
+            ))
         }
     }
 }
@@ -582,8 +611,36 @@ impl EngineRuntime {
                 }
             }
             HostMsg::SetSiteShield { host, enabled } => {
-                let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-                p.set_site_shield(&host, enabled);
+                let csv = {
+                    let mut p = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                    p.set_site_shield(&host, enabled);
+                    p.disabled_shield_hosts_csv()
+                };
+                let target_host = host.trim().to_ascii_lowercase();
+                let snapshot: Vec<Browser> = {
+                    self.browsers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .cloned()
+                        .collect()
+                };
+                for browser in snapshot {
+                    if let Some(frame) = browser.main_frame() {
+                        if let Some(mut msg) = process_message_create(Some(&CefString::from(
+                            "slat.farble_disabled_hosts",
+                        ))) {
+                            if let Some(args) = msg.argument_list() {
+                                let _ = args.set_string(0, Some(&CefString::from(csv.as_str())));
+                            }
+                            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                        }
+                        let frame_url = CefString::from(&frame.url()).to_string();
+                        if url_matches_host(&frame_url, &target_host) {
+                            browser.reload_ignore_cache();
+                        }
+                    }
+                }
             }
             HostMsg::ReloadFilters => {
                 let filter_dir = self.filter_dir.clone();
@@ -811,6 +868,34 @@ fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc:
     out_tx
 }
 
+fn url_matches_host(raw_url: &str, target_host: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == target_host || lower.ends_with(&format!(".{target_host}"))
+}
+
+fn generate_session_farble_seed() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        let v = u64::from_le_bytes(bytes);
+        return format!("{:016x}", if v == 0 { 1 } else { v });
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x51A7);
+    let mix = nanos ^ ((u64::from(std::process::id())) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    format!("{:016x}", if mix == 0 { 1 } else { mix })
+}
+
 fn main() {
     let Ok(exe) = std::env::current_exe() else {
         std::process::exit(1);
@@ -830,7 +915,9 @@ fn main() {
 
     let args = args::Args::new();
     let prefs_applied = Arc::new(Mutex::new(false));
-    let mut app = SlatCefApp::new(prefs_applied);
+    let policy = Arc::new(Mutex::new(RequestPolicyEngine::new(AdBlocker::new())));
+    let farble_seed = generate_session_farble_seed();
+    let mut app = SlatCefApp::new(prefs_applied, Arc::clone(&policy), farble_seed);
 
     let exit_code = execute_process(
         Some(args.as_main_args()),
@@ -879,7 +966,7 @@ fn main() {
         browsers: Arc::new(Mutex::new(HashMap::new())),
         observers: HashMap::new(),
         registry: Arc::new(Mutex::new(RenderRegistry::new())),
-        policy: Arc::new(Mutex::new(RequestPolicyEngine::new(AdBlocker::new()))),
+        policy,
         bridge_state: Arc::new(Mutex::new(BridgeState::default())),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
         emit,
