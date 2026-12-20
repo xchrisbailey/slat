@@ -15,6 +15,7 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
   - [0002-spatial-strip-and-adaptive-tile-layout.md](docs/adr/0002-spatial-strip-and-adaptive-tile-layout.md)
   - [0003-privacy-and-adblock-at-request-layer.md](docs/adr/0003-privacy-and-adblock-at-request-layer.md)
   - [0004-deadbolt-direct-daemon-autofill.md](docs/adr/0004-deadbolt-direct-daemon-autofill.md)
+  - [0005-slat-chromium-patchset-fork.md](docs/adr/0005-slat-chromium-patchset-fork.md)
 
 ## Workspace Layout
 
