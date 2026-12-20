@@ -1822,13 +1822,20 @@ mod tests {
         }
         assert!(loaded, "timed out waiting for DT page title");
 
+        let dt_id = SlatId(2);
+        let dt_surface = host.surface_for(dt_id);
         host.send(HostMsg::OpenDevTools {
             slat_id: SlatId(1),
+            devtools_slat_id: dt_id,
+            width_pt: 700.0,
+            height_pt: 600.0,
+            scale: 2.0,
             inspect_x: Some(40.0),
             inspect_y: Some(40.0),
         });
-        let open_until = std::time::Instant::now() + Duration::from_millis(1500);
-        while std::time::Instant::now() < open_until {
+        let frame_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut frame_size = None;
+        while std::time::Instant::now() < frame_deadline {
             for ev in host.drain_events() {
                 if let EngineMsg::SlatCrashed { slat_id } = ev {
                     panic!("slat-engine crashed opening DevTools for {slat_id:?}");
@@ -1838,8 +1845,24 @@ mod tests {
                 host.is_connected(),
                 "slat-engine disconnected after OpenDevTools"
             );
+            if let Some((_, [w, h])) = dt_surface.latest_transfer_and_display_size()
+                && w > 0
+                && h > 0
+            {
+                frame_size = Some([w, h]);
+                break;
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
+        eprintln!(
+            "live_devtools: revision={} size={frame_size:?}",
+            dt_surface.revision()
+        );
+        assert!(
+            frame_size.is_some(),
+            "timed out waiting for non-empty DevTools IOSurface frame (revision={})",
+            dt_surface.revision()
+        );
 
         host.send(HostMsg::CloseDevTools { slat_id: SlatId(1) });
         let close_until = std::time::Instant::now() + Duration::from_millis(500);

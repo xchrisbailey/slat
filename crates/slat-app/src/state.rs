@@ -181,7 +181,7 @@ pub struct SlatApp {
     pub library_bookmarks: Vec<BookmarkRecord>,
     pub library_history: Vec<HistoryHit>,
     pub bookmarked_urls: HashSet<String>,
-    pub devtools_open: HashSet<SlatId>,
+    pub devtools_by_target: HashMap<SlatId, SlatId>,
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
     pub deadbolt_picker: DeadboltPickerState,
@@ -259,7 +259,7 @@ impl SlatApp {
             library_bookmarks,
             library_history,
             bookmarked_urls,
-            devtools_open: HashSet::new(),
+            devtools_by_target: HashMap::new(),
             hint_session: None,
             hint_new_slat_pending: false,
             deadbolt_picker: DeadboltPickerState::default(),
@@ -405,7 +405,19 @@ impl SlatApp {
 
     pub fn flush_persistence(&mut self) {
         if self.dirty {
-            let _ = self.store.save_workspace(&self.workspace);
+            let mut snapshot = self.workspace.clone();
+            let ephemeral: HashSet<SlatId> = self.devtools_by_target.values().copied().collect();
+            if !ephemeral.is_empty() {
+                for sp in &mut snapshot.spaces {
+                    sp.slats.retain(|s| !ephemeral.contains(&s.id));
+                    if let Some(f) = sp.focused_slat
+                        && ephemeral.contains(&f)
+                    {
+                        sp.focused_slat = sp.slats.first().map(|s| s.id);
+                    }
+                }
+            }
+            let _ = self.store.save_workspace(&snapshot);
             self.dirty = false;
             self.dirty_since = None;
         }
@@ -581,9 +593,16 @@ impl SlatApp {
     }
 
     pub fn close_slat_by_id(&mut self, slat_id: SlatId) {
+        if let Some(target_id) = self.devtools_target_for(slat_id) {
+            self.close_devtools_for_target(target_id);
+            self.focus_slat(target_id);
+            return;
+        }
+        if self.devtools_by_target.contains_key(&slat_id) {
+            self.close_devtools_for_target(slat_id);
+        }
         if self.workspace.close_slat(slat_id).is_some() {
             self.conditional_passkeys.remove(&slat_id);
-            self.devtools_open.remove(&slat_id);
             if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
                 self.close_context_menu();
             }
@@ -2338,7 +2357,15 @@ impl SlatApp {
         }
         for slat_id in slat_ids {
             self.conditional_passkeys.remove(&slat_id);
-            self.devtools_open.remove(&slat_id);
+            if let Some(dt_id) = self.devtools_by_target.remove(&slat_id) {
+                self.engine.unregister_surface(dt_id);
+                self.surfaces.remove(&dt_id);
+                self.created_slats.remove(&dt_id);
+                self.visibility_cache.remove(&dt_id);
+            }
+            if let Some(target_id) = self.devtools_target_for(slat_id) {
+                self.devtools_by_target.remove(&target_id);
+            }
             if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
                 self.close_context_menu();
             }
@@ -2533,31 +2560,101 @@ impl SlatApp {
         }
     }
 
+    pub fn is_devtools_open_for(&self, target_slat_id: SlatId) -> bool {
+        self.devtools_by_target
+            .get(&target_slat_id)
+            .is_some_and(|dt_id| self.workspace.slat(*dt_id).is_some())
+    }
+
+    pub fn devtools_target_for(&self, dt_slat_id: SlatId) -> Option<SlatId> {
+        self.devtools_by_target
+            .iter()
+            .find_map(|(target, dt)| (*dt == dt_slat_id).then_some(*target))
+    }
+
+    fn close_devtools_for_target(&mut self, target_slat_id: SlatId) {
+        self.engine.send(HostMsg::CloseDevTools {
+            slat_id: target_slat_id,
+        });
+        if let Some(dt_id) = self.devtools_by_target.remove(&target_slat_id) {
+            self.workspace.close_slat(dt_id);
+            self.engine.unregister_surface(dt_id);
+            self.surfaces.remove(&dt_id);
+            self.created_slats.remove(&dt_id);
+            self.visibility_cache.remove(&dt_id);
+            let (vw, vh, scale) = self.last_viewport;
+            self.reframe_strip_to_focused();
+            self.sync_visibility(vw, vh, scale);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn open_or_inspect_devtools(
+        &mut self,
+        target_slat_id: SlatId,
+        inspect_x: Option<f32>,
+        inspect_y: Option<f32>,
+    ) {
+        let (vw, vh, scale) = self.last_viewport;
+        let dt_id = if let Some(&existing) = self.devtools_by_target.get(&target_slat_id)
+            && self.workspace.slat(existing).is_some()
+        {
+            self.focus_slat(existing);
+            existing
+        } else {
+            let new_id = self
+                .workspace
+                .open_slat_adjacent(None, "devtools://inspector", true);
+            if let Some(slat) = self.workspace.slat_mut(new_id) {
+                slat.title = "DevTools".to_string();
+            }
+            let surf = self.engine.surface_for(new_id);
+            self.surfaces.insert(new_id, surf);
+            self.created_slats.insert(new_id, true);
+            self.devtools_by_target.insert(target_slat_id, new_id);
+            new_id
+        };
+
+        self.reframe_strip_to_focused();
+        let (rects, _) = self.active_layout_rects(vw, vh);
+        let (width_pt, height_pt) = rects
+            .iter()
+            .find(|r| r.slat_id == dt_id)
+            .map(|r| (r.width.max(1.0), (r.height - SLAT_HEADER_HEIGHT).max(1.0)))
+            .unwrap_or((vw.max(1.0), (vh - SLAT_HEADER_HEIGHT).max(1.0)));
+
+        self.engine.send(HostMsg::OpenDevTools {
+            slat_id: target_slat_id,
+            devtools_slat_id: dt_id,
+            width_pt,
+            height_pt,
+            scale,
+            inspect_x,
+            inspect_y,
+        });
+        self.sync_visibility(vw, vh, scale);
+        self.mark_dirty();
+    }
+
     pub fn toggle_devtools_for_focused(&mut self) {
-        let Some(slat_id) = self.workspace.active_space().focused_slat else {
+        let Some(focused) = self.workspace.active_space().focused_slat else {
             return;
         };
-        if self.devtools_open.remove(&slat_id) {
-            self.engine.send(HostMsg::CloseDevTools { slat_id });
+        if let Some(target_id) = self.devtools_target_for(focused) {
+            self.close_devtools_for_target(target_id);
+            self.focus_slat(target_id);
+            self.status_notice = Some("Closed DevTools".to_string());
+        } else if self.is_devtools_open_for(focused) {
+            self.close_devtools_for_target(focused);
             self.status_notice = Some("Closed DevTools".to_string());
         } else {
-            self.devtools_open.insert(slat_id);
-            self.engine.send(HostMsg::OpenDevTools {
-                slat_id,
-                inspect_x: None,
-                inspect_y: None,
-            });
+            self.open_or_inspect_devtools(focused, None, None);
             self.status_notice = Some("Opened DevTools".to_string());
         }
     }
 
     pub fn inspect_element_at(&mut self, slat_id: SlatId, x: f32, y: f32) {
-        self.devtools_open.insert(slat_id);
-        self.engine.send(HostMsg::OpenDevTools {
-            slat_id,
-            inspect_x: Some(x),
-            inspect_y: Some(y),
-        });
+        self.open_or_inspect_devtools(slat_id, Some(x), Some(y));
         self.status_notice = Some("Inspecting element in DevTools".to_string());
     }
 
@@ -5797,7 +5894,7 @@ mod tests {
         let focused = rt.state.workspace.active_space().focused_slat.unwrap();
         sent_log.lock().unwrap().clear();
 
-        // 1. Cmd+Shift+I opens DevTools for the focused Slat.
+        // 1. Cmd+Shift+I opens an adjacent DevTools OSR Slat for the focused Slat.
         let cmd_shift = Mods {
             cmd: true,
             shift: true,
@@ -5808,24 +5905,28 @@ mod tests {
             mods: cmd_shift,
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.devtools_open.contains(&focused));
+        assert!(rt.state.is_devtools_open_for(focused));
+        let dt_id = rt.state.devtools_by_target[&focused];
+        assert!(rt.state.workspace.slat(dt_id).is_some());
         assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
             m,
             HostMsg::OpenDevTools {
                 slat_id,
+                devtools_slat_id,
                 inspect_x: None,
-                inspect_y: None
-            } if *slat_id == focused
+                inspect_y: None,
+                ..
+            } if *slat_id == focused && *devtools_slat_id == dt_id
         )));
 
-        // 2. Cmd+Shift+I again closes DevTools.
+        // 2. Cmd+Shift+I again closes the DevTools Slat and refocuses target.
         sent_log.lock().unwrap().clear();
         rt.key(KeyEvent {
             key: Key::Command('i'),
             mods: cmd_shift,
         });
         rt.frame(1.0 / 60.0);
-        assert!(!rt.state.devtools_open.contains(&focused));
+        assert!(!rt.state.is_devtools_open_for(focused));
         assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
             m,
             HostMsg::CloseDevTools { slat_id } if *slat_id == focused
@@ -5835,17 +5936,20 @@ mod tests {
         sent_log.lock().unwrap().clear();
         rt.update(|app, _tx| app.submit_omnibar(":devtools"));
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.devtools_open.contains(&focused));
+        assert!(rt.state.is_devtools_open_for(focused));
+        let dt_id_2 = rt.state.devtools_by_target[&focused];
         assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
             m,
             HostMsg::OpenDevTools {
                 slat_id,
+                devtools_slat_id,
                 inspect_x: None,
-                inspect_y: None
-            } if *slat_id == focused
+                inspect_y: None,
+                ..
+            } if *slat_id == focused && *devtools_slat_id == dt_id_2
         )));
 
-        // 4. Context menu "Inspect Element" sends coordinates.
+        // 4. Context menu "Inspect Element" reuses the DevTools Slat and sends coordinates.
         incoming
             .lock()
             .unwrap()
@@ -5875,14 +5979,19 @@ mod tests {
             m,
             HostMsg::OpenDevTools {
                 slat_id,
+                devtools_slat_id,
                 inspect_x: Some(x),
                 inspect_y: Some(y),
-            } if *slat_id == focused && (*x - 312.0).abs() < 1.0 && (*y - 198.0).abs() < 1.0
+                ..
+            } if *slat_id == focused
+                && *devtools_slat_id == dt_id_2
+                && (*x - 312.0).abs() < 1.0
+                && (*y - 198.0).abs() < 1.0
         )));
 
-        // 5. Closing the Slat clears its DevTools tracking.
+        // 5. Closing the target Slat closes DevTools and clears tracking.
         rt.update(|app, _tx| app.close_slat_by_id(focused));
-        assert!(!rt.state.devtools_open.contains(&focused));
+        assert!(!rt.state.is_devtools_open_for(focused));
     }
 
     #[test]

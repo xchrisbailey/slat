@@ -801,14 +801,14 @@ pub fn run_all() -> Result<(), String> {
         let focused = rt.state.workspace.active_space().focused_slat;
         press_key(&mut rt, Key::Command('i'), cmd_shift, "open devtools")?;
         if let Some(sid) = focused
-            && !rt.state.devtools_open.contains(&sid)
+            && !rt.state.is_devtools_open_for(sid)
         {
             return Err("expected DevTools marked open for focused Slat".to_string());
         }
         assert_no_overflow(&rt, "devtools open")?;
         press_key(&mut rt, Key::Command('i'), cmd_shift, "close devtools")?;
         if let Some(sid) = focused
-            && rt.state.devtools_open.contains(&sid)
+            && rt.state.is_devtools_open_for(sid)
         {
             return Err("expected DevTools closed for focused Slat".to_string());
         }

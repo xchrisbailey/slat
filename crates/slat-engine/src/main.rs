@@ -76,30 +76,37 @@ fn init_ns_application() {
     unsafe {
         let app: Retained<SlatNsApplication> =
             msg_send![SlatNsApplication::class(), sharedApplication];
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         let _ = mtm;
         let _ = ns_string!("slat-engine");
     }
 }
 
-#[allow(unsafe_code)]
-fn activate_for_devtools() {
-    if MainThreadMarker::new().is_none() {
-        return;
-    }
-    // SAFETY: Running on the macOS main thread after `init_ns_application`; `SlatNsApplication`
-    // inherits `NSApplication` and activates so the native DevTools window can appear & focus.
-    unsafe {
-        let app: Retained<SlatNsApplication> =
-            msg_send![SlatNsApplication::class(), sharedApplication];
-        let _: () = msg_send![&app, activateIgnoringOtherApps: Bool::YES];
-    }
+#[derive(Clone)]
+struct DevToolsClientHandlers {
+    render_handler: RenderHandler,
+    life_span_handler: LifeSpanHandler,
+    display_handler: DisplayHandler,
 }
 
 wrap_client! {
-    struct DevToolsClient {}
+    struct DevToolsClient {
+        handlers: DevToolsClientHandlers,
+    }
 
-    impl Client {}
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(self.handlers.render_handler.clone())
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.handlers.life_span_handler.clone())
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.handlers.display_handler.clone())
+        }
+    }
 }
 
 wrap_browser_process_handler! {
@@ -155,6 +162,7 @@ wrap_app! {
         policy: Arc<Mutex<RequestPolicyEngine>>,
         farble_seed: String,
         widevine_cdm_path: Option<PathBuf>,
+        debug_port: u16,
     }
 
     impl App {
@@ -179,6 +187,16 @@ wrap_app! {
             cmd.append_switch(Some(&CefString::from("disable-component-update")));
             cmd.append_switch(Some(&CefString::from("no-first-run")));
             cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            if self.debug_port != 0 {
+                let origins = format!(
+                    "http://127.0.0.1:{},devtools://devtools",
+                    self.debug_port
+                );
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("remote-allow-origins")),
+                    Some(&CefString::from(origins.as_str())),
+                );
+            }
             if let Some(ref wv_path) = self.widevine_cdm_path
                 && wv_path.exists()
             {
@@ -440,6 +458,7 @@ fn cef_modifiers(mods: Modifiers) -> u32 {
 
 struct EngineRuntime {
     browsers: Arc<Mutex<HashMap<SlatId, Browser>>>,
+    devtools_for_target: HashMap<SlatId, SlatId>,
     observers: Arc<Mutex<HashMap<SlatId, Registration>>>,
     registry: Arc<Mutex<RenderRegistry>>,
     policy: Arc<Mutex<RequestPolicyEngine>>,
@@ -448,6 +467,7 @@ struct EngineRuntime {
     profile_dir: PathBuf,
     container_contexts: HashMap<String, RequestContext>,
     filter_dir: PathBuf,
+    debug_port: u16,
     emit: MsgSink,
 }
 
@@ -491,6 +511,29 @@ impl EngineRuntime {
                 self.create_slat(slat_id, &url, width_pt, height_pt, scale, container_id);
             }
             HostMsg::CloseSlat { slat_id } => {
+                if let Some(dt_id) = self.devtools_for_target.remove(&slat_id) {
+                    if let Some(dt_browser) = self
+                        .browsers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&dt_id)
+                        && let Some(dt_host) = dt_browser.host()
+                    {
+                        dt_host.close_browser(1);
+                    }
+                    self.registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slats
+                        .remove(&dt_id);
+                }
+                if let Some(target_id) = self
+                    .devtools_for_target
+                    .iter()
+                    .find_map(|(k, v)| (*v == slat_id).then_some(*k))
+                {
+                    self.devtools_for_target.remove(&target_id);
+                }
                 if let Some(browser) = self
                     .browsers
                     .lock()
@@ -498,9 +541,6 @@ impl EngineRuntime {
                     .remove(&slat_id)
                     && let Some(host) = browser.host()
                 {
-                    if host.has_dev_tools() != 0 {
-                        host.close_dev_tools();
-                    }
                     host.close_browser(1);
                 }
                 self.observers
@@ -906,48 +946,116 @@ impl EngineRuntime {
             }
             HostMsg::OpenDevTools {
                 slat_id,
-                inspect_x,
-                inspect_y,
+                devtools_slat_id,
+                width_pt,
+                height_pt,
+                scale,
+                inspect_x: _,
+                inspect_y: _,
             } => {
-                if let Some(browser) = self.browser(slat_id)
-                    && let Some(host) = browser.host()
+                if self.debug_port == 0 {
+                    return true;
+                }
                 {
-                    let title = format!("DevTools — Slat {}", slat_id.0);
-                    let window_info = WindowInfo {
-                        size: std::mem::size_of::<WindowInfo>(),
-                        window_name: CefString::from(title.as_str()),
-                        bounds: Rect {
-                            x: 120,
-                            y: 120,
-                            width: 1024,
-                            height: 720,
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.slats.insert(
+                        devtools_slat_id,
+                        SlatRenderEntry {
+                            viewport: SlatViewport::new(width_pt, height_pt, scale),
+                            visible: true,
                         },
-                        ..Default::default()
-                    };
-                    let mut dt_client = DevToolsClient::new();
-                    let settings = BrowserSettings {
-                        size: std::mem::size_of::<BrowserSettings>(),
-                        ..Default::default()
-                    };
-                    let inspect_pt = inspect_x.zip(inspect_y).map(|(x, y)| Point {
-                        x: x.round() as i32,
-                        y: y.round() as i32,
-                    });
-                    host.show_dev_tools(
-                        Some(&window_info),
-                        Some(&mut dt_client),
-                        Some(&settings),
-                        inspect_pt.as_ref(),
                     );
-                    activate_for_devtools();
+                }
+                self.devtools_for_target.insert(slat_id, devtools_slat_id);
+
+                if let Some(existing) = self.browser(devtools_slat_id) {
+                    if let Some(dt_host) = existing.host() {
+                        dt_host.was_resized();
+                        dt_host.set_focus(1);
+                    }
+                    return true;
+                }
+
+                let target_url = self
+                    .browser(slat_id)
+                    .and_then(|b| b.main_frame())
+                    .map(|f| CefString::from(&f.url()).to_string())
+                    .unwrap_or_default();
+                let frontend_url = fetch_devtools_frontend_url(self.debug_port, &target_url)
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{}/", self.debug_port));
+
+                let browsers_ref = Arc::clone(&self.browsers);
+                let on_created: slat_engine::request::BrowserCreatedCallback =
+                    Arc::new(move |dt_sid, dt_browser| {
+                        if let Some(dt_host) = dt_browser.host() {
+                            dt_host.was_resized();
+                            dt_host.set_focus(1);
+                        }
+                        browsers_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(dt_sid, dt_browser);
+                    });
+
+                let mut dt_client = DevToolsClient::new(DevToolsClientHandlers {
+                    render_handler: SlatRenderHandler::new(
+                        devtools_slat_id,
+                        Arc::clone(&self.registry),
+                        Arc::clone(&self.emit),
+                    ),
+                    life_span_handler: SlatLifeSpanHandler::new(
+                        devtools_slat_id,
+                        Arc::clone(&self.emit),
+                        on_created,
+                    ),
+                    display_handler: SlatDisplayHandler::new(
+                        devtools_slat_id,
+                        Arc::clone(&self.emit),
+                    ),
+                });
+
+                let mut window_info = WindowInfo::default().set_as_windowless(std::ptr::null_mut());
+                window_info.shared_texture_enabled = 1;
+                let settings = BrowserSettings {
+                    size: std::mem::size_of::<BrowserSettings>(),
+                    windowless_frame_rate: 120,
+                    ..Default::default()
+                };
+                let cef_url = CefString::from(frontend_url.as_str());
+                if let Some(dt_browser) = browser_host_create_browser_sync(
+                    Some(&window_info),
+                    Some(&mut dt_client),
+                    Some(&cef_url),
+                    Some(&settings),
+                    None,
+                    None,
+                ) {
+                    if let Some(dt_host) = dt_browser.host() {
+                        dt_host.was_resized();
+                        dt_host.set_focus(1);
+                    }
+                    self.browsers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(devtools_slat_id, dt_browser);
                 }
             }
             HostMsg::CloseDevTools { slat_id } => {
-                if let Some(browser) = self.browser(slat_id)
-                    && let Some(host) = browser.host()
-                    && host.has_dev_tools() != 0
-                {
-                    host.close_dev_tools();
+                if let Some(dt_id) = self.devtools_for_target.remove(&slat_id) {
+                    if let Some(dt_browser) = self
+                        .browsers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&dt_id)
+                        && let Some(dt_host) = dt_browser.host()
+                    {
+                        dt_host.close_browser(1);
+                    }
+                    self.registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slats
+                        .remove(&dt_id);
                 }
             }
             HostMsg::Shutdown => {
@@ -1205,6 +1313,68 @@ fn generate_session_farble_seed() -> String {
     format!("{:016x}", if mix == 0 { 1 } else { mix })
 }
 
+fn pick_ephemeral_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(0)
+}
+
+fn fetch_devtools_frontend_url(port: u16, target_url: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let req =
+        format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+    let list: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let items = list.as_array()?;
+
+    let target_norm = target_url.trim_end_matches('/');
+    let is_page_target = |v: &serde_json::Value| {
+        v.get("type").and_then(|t| t.as_str()) == Some("page")
+            && !v
+                .get("url")
+                .and_then(|u| u.as_str())
+                .is_some_and(|u| u.contains("/devtools/"))
+    };
+
+    let chosen = items
+        .iter()
+        .find(|v| {
+            is_page_target(v)
+                && v.get("url").and_then(|u| u.as_str()).is_some_and(|u| {
+                    !target_norm.is_empty() && u.trim_end_matches('/') == target_norm
+                })
+        })
+        .or_else(|| items.iter().find(|v| is_page_target(v)))?;
+
+    let frontend = chosen
+        .get("devtoolsFrontendUrl")
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            chosen.get("id").and_then(|id| id.as_str()).map(|id| {
+                format!("/devtools/inspector.html?ws=127.0.0.1:{port}/devtools/page/{id}")
+            })
+        })?;
+
+    if frontend.starts_with('/') {
+        Some(format!("http://127.0.0.1:{port}{frontend}"))
+    } else {
+        Some(frontend)
+    }
+}
+
 fn main() {
     let Ok(exe) = std::env::current_exe() else {
         std::process::exit(1);
@@ -1227,11 +1397,13 @@ fn main() {
     let prefs_applied = Arc::new(Mutex::new(false));
     let policy = Arc::new(Mutex::new(RequestPolicyEngine::new(AdBlocker::new())));
     let farble_seed = generate_session_farble_seed();
+    let debug_port = pick_ephemeral_port();
     let mut app = SlatCefApp::new(
         prefs_applied,
         Arc::clone(&policy),
         farble_seed,
         widevine_cdm_path,
+        debug_port,
     );
 
     let exit_code = execute_process(
@@ -1255,6 +1427,7 @@ fn main() {
         browser_subprocess_path: CefString::from(helper_path.to_string_lossy().as_ref()),
         external_message_pump: 1,
         windowless_rendering_enabled: 1,
+        remote_debugging_port: i32::from(debug_port),
         root_cache_path: CefString::from(profile_dir.to_string_lossy().as_ref()),
         persist_session_cookies: 1,
         ..Default::default()
@@ -1279,6 +1452,7 @@ fn main() {
 
     let mut runtime = EngineRuntime {
         browsers: Arc::new(Mutex::new(HashMap::new())),
+        devtools_for_target: HashMap::new(),
         observers: Arc::new(Mutex::new(HashMap::new())),
         registry: Arc::new(Mutex::new(RenderRegistry::new())),
         policy,
@@ -1287,6 +1461,7 @@ fn main() {
         profile_dir,
         container_contexts: HashMap::new(),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
+        debug_port,
         emit,
     };
 

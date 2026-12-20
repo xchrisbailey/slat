@@ -230,6 +230,10 @@ pub enum HostMsg {
     },
     OpenDevTools {
         slat_id: SlatId,
+        devtools_slat_id: SlatId,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
         inspect_x: Option<f32>,
         inspect_y: Option<f32>,
     },
@@ -603,6 +607,10 @@ mod tests {
             HostMsg::CancelDownload { download_id: 11 },
             HostMsg::OpenDevTools {
                 slat_id: s1,
+                devtools_slat_id: SlatId(2),
+                width_pt: 700.0,
+                height_pt: 600.0,
+                scale: 2.0,
                 inspect_x: Some(120.0),
                 inspect_y: Some(240.0),
             },

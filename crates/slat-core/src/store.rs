@@ -468,7 +468,11 @@ impl Store {
     /// Records or increments a URL visit for FTS5 frecency autocomplete.
     pub fn record_visit(&self, url: &str, title: &str, now_epoch: i64) -> Result<(), StoreError> {
         let trimmed_url = url.trim();
-        if trimmed_url.is_empty() || trimmed_url == "about:blank" {
+        if trimmed_url.is_empty()
+            || trimmed_url == "about:blank"
+            || trimmed_url.starts_with("devtools://")
+            || (trimmed_url.starts_with("http://127.0.0.1:") && trimmed_url.contains("/devtools/"))
+        {
             return Ok(());
         }
         let display_title = if title.trim().is_empty() {
