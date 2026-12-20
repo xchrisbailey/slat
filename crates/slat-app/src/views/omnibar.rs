@@ -36,10 +36,12 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
         let commands = [
             (":space new <name>", "Create a new Space"),
             (":space rename <name>", "Rename active Space"),
+            (":space delete", "Delete active Space"),
             (
                 ":space container <shared|name>",
                 "Set Space cookie container",
             ),
+            (":spaces", "Open Space management panel"),
             (":tile", "Switch active Space to Tile mode"),
             (":strip", "Switch active Space to Strip mode"),
             (":shield", "Toggle adblock shield for current site"),

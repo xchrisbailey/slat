@@ -3,7 +3,7 @@
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
 use crate::views::chrome;
-use rune::{Color, El, Family, Tx, col, el, row, text};
+use rune::{Color, El, Family, PointerEvent, Tx, col, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode};
 use slat_deadbolt::VaultStatus;
 
@@ -65,6 +65,9 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
             .press_scale(0.97)
             .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                 app.switch_space_id(sid);
+            })
+            .on_secondary_press_local(move |app: &mut SlatApp, _ev: PointerEvent, _tx: &mut Tx| {
+                app.open_space_manager(Some(sid));
             });
 
         if active {
@@ -120,6 +123,55 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         );
         spaces_row = spaces_row.child(pill);
     }
+
+    let add_space_btn = el()
+        .key("space-new-btn")
+        .role("button")
+        .size(24.0, 24.0)
+        .radius(7.0)
+        .continuous_corners()
+        .center()
+        .shrink_by(0.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(palette.surface_hover)
+        .press_fill(palette.surface_press)
+        .press_scale(0.94)
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+            app.open_new_space_modal();
+        })
+        .child(text("+").font(label_style).color(palette.fg_muted));
+
+    let manage_spaces_btn = el()
+        .key("space-manage-btn")
+        .role("button")
+        .h(24.0)
+        .px(7.0)
+        .radius(7.0)
+        .continuous_corners()
+        .center()
+        .shrink_by(0.0)
+        .fill(if state.space_manager.open {
+            palette.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(palette.surface_hover)
+        .press_fill(palette.surface_press)
+        .press_scale(0.94)
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+            app.open_space_manager(None);
+        })
+        .child(
+            text("···")
+                .font(compact_style)
+                .color(if state.space_manager.open {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }),
+        );
+
+    spaces_row = spaces_row.child(add_space_btn).child(manage_spaces_btn);
 
     let layout_mode = state.workspace.active_space().layout_mode;
     let layout_label = match layout_mode {

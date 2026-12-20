@@ -727,6 +727,21 @@ pub fn run_all() -> Result<(), String> {
             return Err("expected Settings panel closed after Esc".to_string());
         }
 
+        // 6c. Space manager opens in Create & Manage modes cleanly with zero overflow warnings.
+        rt.click("space-new-btn");
+        rt.frame(1.0 / 60.0);
+        if !rt.state.space_manager.open || rt.state.input_mode != InputMode::SpaceManager {
+            return Err("expected Space manager open after clicking space-new-btn".to_string());
+        }
+        assert_no_overflow(&rt, "space manager create mode")?;
+        rt.click("space-mgr-mode-manage");
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "space manager manage mode")?;
+        press_key(&mut rt, Key::Escape, Mods::NONE, "close space manager")?;
+        if rt.state.space_manager.open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Space manager closed after Esc".to_string());
+        }
+
         // Ensure Strip/Space counts are persisted cleanly before restart check.
         rt.update(|app, _tx| app.flush_persistence());
     }

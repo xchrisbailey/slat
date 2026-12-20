@@ -7,5 +7,6 @@ pub mod hint_overlay;
 pub mod omnibar;
 pub mod passkey_ui;
 pub mod settings_panel;
+pub mod space_manager;
 pub mod space_rail;
 pub mod workspace;

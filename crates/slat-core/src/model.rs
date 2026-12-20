@@ -579,6 +579,21 @@ impl WorkspaceState {
         space.container = container;
         true
     }
+
+    /// Reorders `id` by `delta` positions within `self.spaces`, clamped cleanly at bounds.
+    pub fn move_space_delta(&mut self, id: SpaceId, delta: i32) -> Option<usize> {
+        let pos = self.spaces.iter().position(|s| s.id == id)?;
+        if self.spaces.len() < 2 {
+            return Some(pos);
+        }
+        let max_idx = (self.spaces.len() - 1) as isize;
+        let target = (pos as isize + delta as isize).clamp(0, max_idx) as usize;
+        if target != pos {
+            let space = self.spaces.remove(pos);
+            self.spaces.insert(target, space);
+        }
+        Some(target)
+    }
 }
 
 #[cfg(test)]
@@ -640,5 +655,35 @@ mod tests {
         assert_eq!(ws.active_space().container.isolated_id(), Some("work"));
         assert!(ws.set_space_container(s1, SpaceContainer::Shared));
         assert_eq!(ws.active_space().container.isolated_id(), None);
+    }
+
+    #[test]
+    fn space_reorder_clamps_bounds() {
+        let mut ws = WorkspaceState::new_with_initial_slat("https://a.example");
+        let s1 = ws.active_space;
+        assert_eq!(ws.move_space_delta(s1, -1), Some(0));
+
+        let s2 = ws.create_space("Dev");
+        let s3 = ws.create_space("Docs");
+        assert_eq!(
+            ws.spaces.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![s1, s2, s3]
+        );
+
+        assert_eq!(ws.move_space_delta(s3, -1), Some(1));
+        assert_eq!(ws.move_space_delta(s3, -1), Some(0));
+        assert_eq!(ws.move_space_delta(s3, -5), Some(0));
+        assert_eq!(
+            ws.spaces.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![s3, s1, s2]
+        );
+
+        assert_eq!(ws.move_space_delta(s3, 2), Some(2));
+        assert_eq!(ws.move_space_delta(s3, 5), Some(2));
+        assert_eq!(
+            ws.spaces.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![s1, s2, s3]
+        );
+        assert_eq!(ws.move_space_delta(SpaceId(999), 1), None);
     }
 }

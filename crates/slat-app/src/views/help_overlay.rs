@@ -59,7 +59,9 @@ const OMNIBAR_COMMANDS: BindingSection = BindingSection {
     entries: &[
         (":space new <name>", "Create a new Space"),
         (":space rename <name>", "Rename active Space"),
+        (":space delete", "Delete active Space"),
         (":space container <shared|name>", "Set cookie container"),
+        (":spaces", "Open Space management panel"),
         (":tile / :strip", "Switch layout mode"),
         (":shield", "Toggle adblock & farbling shield"),
         (":update-filters", "Reload local filter lists"),

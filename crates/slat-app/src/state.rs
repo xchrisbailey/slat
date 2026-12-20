@@ -8,6 +8,7 @@ use crate::views;
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
 use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
 use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
+use crate::views::space_manager::{SpaceManagerMode, SpaceManagerState};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
@@ -175,6 +176,7 @@ pub struct SlatApp {
     pub active_passkey_task: Option<(u64, tokio::task::JoinHandle<()>)>,
     pub help_open: bool,
     pub settings: SettingsPanelState,
+    pub space_manager: SpaceManagerState,
     pub pending_font_sync: bool,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
@@ -238,6 +240,7 @@ impl SlatApp {
             active_passkey_task: None,
             help_open: false,
             settings: SettingsPanelState::default(),
+            space_manager: SpaceManagerState::default(),
             pending_font_sync: true,
             save_banner: None,
             login_forms: HashMap::new(),
@@ -512,6 +515,8 @@ impl SlatApp {
     pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
         self.help_open = false;
         self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
         if self.passkey_prompt.open {
             self.cancel_passkey_prompt();
         }
@@ -628,13 +633,20 @@ impl SlatApp {
                 match sub {
                     "new" => {
                         let label = if rest.is_empty() { "Space" } else { rest };
-                        self.workspace.create_space(label);
-                        self.open_slat(&self.config.default_new_slat_url.clone());
+                        self.create_space_with_container(label, SpaceContainer::Shared);
                     }
                     "rename" => {
                         let active = self.workspace.active_space;
                         if self.workspace.rename_space(active, rest) {
                             self.mark_dirty();
+                        }
+                    }
+                    "delete" => {
+                        let active = self.workspace.active_space;
+                        if self.delete_space_by_id(active) {
+                            self.status_notice = Some("Deleted Space".to_string());
+                        } else {
+                            self.status_notice = Some("Cannot delete the last Space".to_string());
                         }
                     }
                     "container" => {
@@ -656,27 +668,7 @@ impl SlatApp {
                         };
                         if let Some(container) = next_container {
                             let active = self.workspace.active_space;
-                            if self
-                                .workspace
-                                .set_space_container(active, container.clone())
-                            {
-                                let recreate: Vec<(SlatId, String)> = self
-                                    .workspace
-                                    .active_space()
-                                    .slats
-                                    .iter()
-                                    .filter(|s| self.created_slats.contains_key(&s.id))
-                                    .map(|s| (s.id, s.url.clone()))
-                                    .collect();
-                                let (vw, vh, scale) = self.last_viewport;
-                                for (slat_id, url) in recreate {
-                                    self.engine.send(HostMsg::CloseSlat { slat_id });
-                                    self.created_slats.remove(&slat_id);
-                                    self.create_slat_in_engine(slat_id, &url, vw, vh, scale);
-                                }
-                                self.sync_visibility(vw, vh, scale);
-                                self.mark_dirty();
-                            }
+                            self.set_space_container_by_id(active, container.clone());
                             self.status_notice = Some(match container {
                                 SpaceContainer::Shared => "Container: Shared".to_string(),
                                 SpaceContainer::Isolated(id) => {
@@ -690,6 +682,9 @@ impl SlatApp {
                     }
                     _ => {}
                 }
+            }
+            "spaces" => {
+                self.open_space_manager(None);
             }
             "tile" => {
                 self.workspace.active_space_mut().layout_mode = LayoutMode::Tile;
@@ -920,6 +915,7 @@ impl SlatApp {
                     || self.deadbolt_picker.open
                     || self.help_open
                     || self.settings.open
+                    || self.space_manager.open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
@@ -927,6 +923,8 @@ impl SlatApp {
                 self.deadbolt_picker.open = false;
                 self.help_open = false;
                 self.settings.open = false;
+                self.space_manager.open = false;
+                self.space_manager.confirm_delete = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -951,6 +949,8 @@ impl SlatApp {
                 }
                 self.help_open = false;
                 self.settings.open = false;
+                self.space_manager.open = false;
+                self.space_manager.confirm_delete = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -1262,6 +1262,8 @@ impl SlatApp {
         }
         self.help_open = false;
         self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1297,6 +1299,8 @@ impl SlatApp {
         self.hint_session = None;
         self.deadbolt_picker.open = false;
         self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1849,6 +1853,8 @@ impl SlatApp {
         self.hint_session = None;
         self.deadbolt_picker.open = false;
         self.help_open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
         self.settings.open = true;
         self.settings.feedback = None;
         self.sync_settings_inputs();
@@ -1876,6 +1882,321 @@ impl SlatApp {
         if tab == SettingsTab::Deadbolt {
             self.vault_status = self.deadbolt.status();
         }
+    }
+
+    pub fn sync_space_manager_inputs(&mut self) {
+        let selected_id = self
+            .space_manager
+            .selected_space
+            .filter(|id| self.workspace.space(*id).is_some())
+            .unwrap_or(self.workspace.active_space);
+        self.space_manager.selected_space = Some(selected_id);
+        let space = self
+            .workspace
+            .space(selected_id)
+            .unwrap_or_else(|| self.workspace.active_space());
+        self.space_manager.name_input = TextEdit::new(&space.name);
+        match &space.container {
+            SpaceContainer::Shared => {
+                self.space_manager.container_isolated = false;
+                self.space_manager.container_input = TextEdit::new("");
+            }
+            SpaceContainer::Isolated(id) => {
+                self.space_manager.container_isolated = true;
+                self.space_manager.container_input = TextEdit::new(id);
+            }
+        }
+    }
+
+    pub fn open_space_manager(&mut self, space_id: Option<SpaceId>) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = false;
+        self.space_manager.open = true;
+        self.space_manager.mode = SpaceManagerMode::Manage;
+        self.space_manager.selected_space = space_id.or(Some(self.workspace.active_space));
+        self.space_manager.confirm_delete = false;
+        self.space_manager.feedback = None;
+        self.sync_space_manager_inputs();
+        self.input_mode = InputMode::SpaceManager;
+    }
+
+    pub fn open_new_space_modal(&mut self) {
+        self.open_space_manager(None);
+        self.set_space_manager_mode(SpaceManagerMode::Create);
+    }
+
+    pub fn close_space_manager(&mut self) {
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
+        if self.input_mode == InputMode::SpaceManager {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn set_space_manager_mode(&mut self, mode: SpaceManagerMode) {
+        self.space_manager.mode = mode;
+        self.space_manager.confirm_delete = false;
+        self.space_manager.feedback = None;
+        if mode == SpaceManagerMode::Create {
+            self.space_manager.new_name_input = TextEdit::new("");
+            self.space_manager.new_container_isolated = false;
+            self.space_manager.new_container_input = TextEdit::new("");
+        } else {
+            self.sync_space_manager_inputs();
+        }
+    }
+
+    pub fn select_space_in_manager(&mut self, id: SpaceId) {
+        if self.workspace.space(id).is_some() {
+            self.space_manager.selected_space = Some(id);
+            self.space_manager.confirm_delete = false;
+            self.space_manager.feedback = None;
+            self.sync_space_manager_inputs();
+        }
+    }
+
+    pub fn create_space_with_container(
+        &mut self,
+        name: &str,
+        container: SpaceContainer,
+    ) -> SpaceId {
+        let trimmed = name.trim();
+        let label = if trimmed.is_empty() { "Space" } else { trimmed };
+        let sid = self.workspace.create_space(label);
+        if container != SpaceContainer::Shared {
+            self.workspace.set_space_container(sid, container);
+        }
+        let default_url = self.config.default_new_slat_url.clone();
+        self.open_slat(&default_url);
+        sid
+    }
+
+    pub fn submit_new_space_from_manager(&mut self) {
+        let trimmed_name = self.space_manager.new_name_input.text.trim().to_string();
+        let label = if trimmed_name.is_empty() {
+            "Space".to_string()
+        } else {
+            trimmed_name
+        };
+        let container = if self.space_manager.new_container_isolated {
+            let explicit = self.space_manager.new_container_input.text.trim();
+            let raw = if explicit.is_empty() {
+                label.as_str()
+            } else {
+                explicit
+            };
+            match SpaceContainer::normalize_id(raw) {
+                Some(id) => SpaceContainer::Isolated(id),
+                None => {
+                    self.space_manager.feedback =
+                        Some("Container ID needs letters or digits".to_string());
+                    return;
+                }
+            }
+        } else {
+            SpaceContainer::Shared
+        };
+        let sid = self.create_space_with_container(&label, container);
+        self.space_manager.selected_space = Some(sid);
+        self.space_manager.mode = SpaceManagerMode::Manage;
+        self.space_manager.feedback = Some(format!("Created Space \"{label}\""));
+        self.sync_space_manager_inputs();
+    }
+
+    pub fn set_space_container_by_id(
+        &mut self,
+        space_id: SpaceId,
+        container: SpaceContainer,
+    ) -> bool {
+        if !self.workspace.set_space_container(space_id, container) {
+            return false;
+        }
+        let recreate: Vec<(SlatId, String)> = self
+            .workspace
+            .space(space_id)
+            .map(|sp| {
+                sp.slats
+                    .iter()
+                    .filter(|s| self.created_slats.contains_key(&s.id))
+                    .map(|s| (s.id, s.url.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (vw, vh, scale) = self.last_viewport;
+        for (slat_id, url) in recreate {
+            self.engine.send(HostMsg::CloseSlat { slat_id });
+            self.created_slats.remove(&slat_id);
+            self.create_slat_in_engine(slat_id, &url, vw, vh, scale);
+        }
+        self.sync_visibility(vw, vh, scale);
+        self.mark_dirty();
+        true
+    }
+
+    pub fn save_selected_space_from_manager(&mut self) {
+        let Some(sid) = self
+            .space_manager
+            .selected_space
+            .filter(|id| self.workspace.space(*id).is_some())
+            .or(Some(self.workspace.active_space))
+        else {
+            return;
+        };
+        let Some(current_name) = self.workspace.space(sid).map(|s| s.name.clone()) else {
+            return;
+        };
+        let next_name = self.space_manager.name_input.text.trim().to_string();
+        let mut renamed = false;
+        if !next_name.is_empty() && next_name != current_name {
+            renamed = self.workspace.rename_space(sid, &next_name);
+        } else if next_name.is_empty() {
+            self.space_manager.feedback = Some("Space name cannot be empty".to_string());
+            return;
+        }
+
+        let effective_name = self
+            .workspace
+            .space(sid)
+            .map(|s| s.name.as_str())
+            .unwrap_or(current_name.as_str());
+        let next_container = if self.space_manager.container_isolated {
+            let explicit = self.space_manager.container_input.text.trim();
+            let raw = if explicit.is_empty() {
+                effective_name
+            } else {
+                explicit
+            };
+            match SpaceContainer::normalize_id(raw) {
+                Some(id) => SpaceContainer::Isolated(id),
+                None => {
+                    self.space_manager.feedback =
+                        Some("Container ID needs letters or digits".to_string());
+                    return;
+                }
+            }
+        } else {
+            SpaceContainer::Shared
+        };
+        let container_changed = self.set_space_container_by_id(sid, next_container);
+        if renamed {
+            self.mark_dirty();
+        }
+        self.space_manager.feedback = Some(if renamed && container_changed {
+            "Saved Space name and container".to_string()
+        } else if container_changed {
+            "Updated Space container".to_string()
+        } else if renamed {
+            "Renamed Space".to_string()
+        } else {
+            "No changes to save".to_string()
+        });
+        self.sync_space_manager_inputs();
+    }
+
+    pub fn reorder_space_delta(&mut self, id: SpaceId, delta: i32) -> bool {
+        let prev = self.workspace.spaces.iter().position(|s| s.id == id);
+        if let Some(next) = self.workspace.move_space_delta(id, delta)
+            && Some(next) != prev
+        {
+            self.space_manager.feedback = Some("Updated Space order".to_string());
+            self.mark_dirty();
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_space_by_id(&mut self, id: SpaceId) -> bool {
+        let slat_ids: Vec<SlatId> = self
+            .workspace
+            .space(id)
+            .map(|sp| sp.slats.iter().map(|s| s.id).collect())
+            .unwrap_or_default();
+        if !self.workspace.delete_space(id) {
+            self.space_manager.feedback = Some("Cannot delete the last Space".to_string());
+            return false;
+        }
+        for slat_id in slat_ids {
+            self.conditional_passkeys.remove(&slat_id);
+            if self.passkey_prompt.open && self.passkey_prompt.slat_id == Some(slat_id) {
+                let req_id = self.passkey_prompt.request_id;
+                self.abort_active_passkey_task(Some(req_id));
+                self.passkey_prompt.open = false;
+                if self.input_mode == InputMode::PasskeyPrompt {
+                    self.input_mode = InputMode::Normal;
+                }
+            }
+            if self.created_slats.remove(&slat_id).is_some() {
+                self.engine.send(HostMsg::CloseSlat { slat_id });
+                self.engine.unregister_surface(slat_id);
+            }
+            self.surfaces.remove(&slat_id);
+            self.visibility_cache.remove(&slat_id);
+            self.login_forms.remove(&slat_id);
+            if self
+                .save_banner
+                .as_ref()
+                .is_some_and(|b| b.slat_id == slat_id)
+            {
+                self.save_banner = None;
+            }
+        }
+        self.target_strip_scroll_x = self.workspace.active_space().strip_scroll_x;
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        self.mark_dirty();
+
+        self.space_manager.confirm_delete = false;
+        self.space_manager.selected_space = Some(self.workspace.active_space);
+        self.space_manager.feedback = Some("Deleted Space".to_string());
+        self.sync_space_manager_inputs();
+        true
+    }
+
+    pub fn move_focused_slat_to_space(&mut self, target_space_id: SpaceId) -> bool {
+        let active_id = self.workspace.active_space;
+        if target_space_id == active_id {
+            return false;
+        }
+        let Some(slat_id) = self.workspace.active_space().focused_slat else {
+            return false;
+        };
+        let src_container = self.workspace.space(active_id).map(|s| s.container.clone());
+        let dst_container = self
+            .workspace
+            .space(target_space_id)
+            .map(|s| s.container.clone());
+        let slat_url = self.workspace.slat(slat_id).map(|(_, s)| s.url.clone());
+
+        if !self.workspace.move_slat_to_space(slat_id, target_space_id) {
+            return false;
+        }
+        let (vw, vh, scale) = self.last_viewport;
+        if src_container != dst_container && self.created_slats.contains_key(&slat_id) {
+            self.engine.send(HostMsg::CloseSlat { slat_id });
+            self.created_slats.remove(&slat_id);
+            if let Some(url) = slat_url {
+                self.create_slat_in_engine(slat_id, &url, vw, vh, scale);
+            }
+        }
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        self.mark_dirty();
+
+        let target_name = self
+            .workspace
+            .space(target_space_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Space".to_string());
+        self.space_manager.feedback = Some(format!("Moved focused Slat to \"{target_name}\""));
+        true
     }
 
     pub fn persist_config(&mut self, success_msg: &str) {
@@ -2824,7 +3145,10 @@ impl SlatApp {
             }
             RouteOutcome::PendingChord => true,
             RouteOutcome::ForwardToPage => {
-                if self.input_mode == InputMode::Settings {
+                if matches!(
+                    self.input_mode,
+                    InputMode::Settings | InputMode::SpaceManager
+                ) {
                     return false;
                 }
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
@@ -2977,6 +3301,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if state.settings.open {
         root = root.child(views::settings_panel::view(state, &palette, win_w, win_h));
+    }
+    if state.space_manager.open {
+        root = root.child(views::space_manager::view(state, &palette, win_w, win_h));
     }
 
     root
@@ -4045,5 +4372,187 @@ mod tests {
         rt.click("help-close-btn");
         assert!(!rt.state.help_open);
         assert_eq!(rt.state.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn headless_space_manager_crud_container_reorder_move_slat_and_zero_overflow() {
+        for size in [(1280.0_f32, 800.0_f32), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-spaces.db");
+            let rt_tokio = Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let store = Store::open(&db_path).unwrap();
+            let engine = MockEngineHost::new();
+            let sent_log = engine.sent_log();
+            let deadbolt: Arc<dyn DeadboltBackend> =
+                Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+            let app = SlatApp::with_backends(
+                Arc::clone(&rt_tokio),
+                Config::default(),
+                store,
+                Box::new(engine),
+                deadbolt,
+            );
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.overflow_warnings().is_empty());
+
+            let main_id = rt.state.workspace.spaces[0].id;
+
+            // Open Create modal via `+` rail button.
+            rt.click("space-new-btn");
+            assert!(rt.state.space_manager.open);
+            assert_eq!(rt.state.input_mode, InputMode::SpaceManager);
+            assert_eq!(rt.state.space_manager.mode, SpaceManagerMode::Create);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "space manager Create overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            rt.update(|app, _tx| {
+                app.space_manager.new_name_input = TextEdit::new("Work");
+            });
+            rt.click("space-mgr-new-container-isolated");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.overflow_warnings().is_empty());
+
+            let (cx, cy) = rt.find("space-mgr-pane-create").unwrap();
+            rt.set_wheel_glide(false);
+            rt.wheel(cx, cy, -160.0);
+            rt.frame(1.0 / 60.0);
+
+            rt.click("space-mgr-create-submit");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.workspace.spaces.len(), 2);
+            let work_id = rt.state.workspace.active_space;
+            assert_ne!(work_id, main_id);
+            assert_eq!(
+                rt.state.workspace.space(work_id).unwrap().container,
+                SpaceContainer::Isolated("work".into())
+            );
+            let work_slat_id = rt.state.workspace.active_space().focused_slat.unwrap();
+            assert!(
+                sent_log.lock().unwrap().iter().any(|m| matches!(
+                    m,
+                    HostMsg::CreateSlat {
+                        slat_id,
+                        container_id: Some(cid),
+                        ..
+                    } if *slat_id == work_slat_id && cid == "work"
+                )),
+                "expected CreateSlat with isolated container 'work'"
+            );
+            assert!(rt.overflow_warnings().is_empty());
+
+            // Rename selected Space in Manage mode.
+            rt.update(|app, _tx| {
+                app.space_manager.name_input = TextEdit::new("Engineering");
+            });
+            rt.click("space-mgr-save-btn");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state.workspace.space(work_id).unwrap().name,
+                "Engineering"
+            );
+
+            // Reorder `"Engineering"` left to index 0.
+            rt.click("space-mgr-move-up");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.workspace.spaces[0].id, work_id);
+            assert_eq!(rt.state.workspace.spaces[1].id, main_id);
+
+            // Scroll Manage pane if needed and move focused Slat to Main (cross-container recreate).
+            sent_log.lock().unwrap().clear();
+            let (sx, sy) = rt.find("space-mgr-content-scroll").unwrap();
+            rt.set_wheel_glide(false);
+            rt.wheel(sx, sy, -260.0);
+            rt.frame(1.0 / 60.0);
+            rt.click(&format!("space-mgr-move-slat-to-{}", main_id.0));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.workspace.space(work_id).unwrap().slats.is_empty());
+            assert!(
+                rt.state
+                    .workspace
+                    .space(main_id)
+                    .unwrap()
+                    .slats
+                    .iter()
+                    .any(|s| s.id == work_slat_id)
+            );
+            assert!(
+                sent_log.lock().unwrap().iter().any(|m| matches!(
+                    m,
+                    HostMsg::CreateSlat {
+                        slat_id,
+                        container_id: None,
+                        ..
+                    } if *slat_id == work_slat_id
+                )),
+                "expected moved slat to recreate under Shared container"
+            );
+
+            // Two-step delete `"Engineering"`.
+            let (sx, sy) = rt.find("space-mgr-content-scroll").unwrap();
+            rt.wheel(sx, sy, -240.0);
+            rt.frame(1.0 / 60.0);
+            rt.click("space-mgr-delete-btn");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.space_manager.confirm_delete);
+            let (sx, sy) = rt.find("space-mgr-content-scroll").unwrap();
+            rt.wheel(sx, sy, -120.0);
+            rt.frame(1.0 / 60.0);
+            rt.click("space-mgr-delete-confirm");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.workspace.spaces.len(), 1);
+            assert_eq!(rt.state.workspace.active_space, main_id);
+            assert!(!rt.state.delete_space_by_id(main_id));
+
+            // Recreate one more Space and close via `···` / close button to test persistence.
+            rt.click("space-mgr-footer-new");
+            rt.update(|app, _tx| {
+                app.space_manager.new_name_input = TextEdit::new("Design");
+            });
+            rt.click("space-mgr-create-submit");
+            rt.click("space-mgr-close-btn");
+            assert!(!rt.state.space_manager.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            // Re-open Manage directly via top-rail `···` button and verify zero overflow.
+            rt.click("space-manage-btn");
+            assert!(rt.state.space_manager.open);
+            assert_eq!(rt.state.space_manager.mode, SpaceManagerMode::Manage);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "space manager Manage overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.space_manager.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            rt.update(|app, _tx| app.flush_persistence());
+            drop(rt);
+
+            let reloaded = Store::open(&db_path)
+                .unwrap()
+                .load_workspace()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reloaded.spaces.len(), 2);
+            assert_eq!(reloaded.spaces[1].name, "Design");
+        }
     }
 }

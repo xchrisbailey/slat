@@ -16,6 +16,7 @@ pub enum InputMode {
     PasskeyPrompt,
     Help,
     Settings,
+    SpaceManager,
 }
 
 impl InputMode {
@@ -31,6 +32,7 @@ impl InputMode {
             Self::PasskeyPrompt => "PASSKEY",
             Self::Help => "HELP",
             Self::Settings => "SETTINGS",
+            Self::SpaceManager => "SPACES",
         }
     }
 }
@@ -175,7 +177,7 @@ impl KeyRouter {
             return RouteOutcome::ForwardToPage;
         }
 
-        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, PasskeyPrompt, Help, Settings) handle their own non-Cmd input.
+        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, PasskeyPrompt, Help, Settings, SpaceManager) handle their own non-Cmd input.
         if matches!(
             mode,
             InputMode::Hint
@@ -185,6 +187,7 @@ impl KeyRouter {
                 | InputMode::PasskeyPrompt
                 | InputMode::Help
                 | InputMode::Settings
+                | InputMode::SpaceManager
         ) {
             self.pending_prefix = None;
             if key == "Escape" {
@@ -474,6 +477,23 @@ mod tests {
         assert_eq!(
             router.route(InputMode::Settings, false, &KeyStroke::bare("a")),
             RouteOutcome::Ignore
+        );
+    }
+
+    #[test]
+    fn space_manager_key_routing() {
+        let mut router = KeyRouter::default();
+        assert_eq!(
+            router.route(InputMode::SpaceManager, false, &KeyStroke::bare("Escape")),
+            RouteOutcome::Action(Action::ExitToNormal)
+        );
+        assert_eq!(
+            router.route(InputMode::SpaceManager, false, &KeyStroke::bare("j")),
+            RouteOutcome::Ignore
+        );
+        assert_eq!(
+            router.route(InputMode::SpaceManager, false, &KeyStroke::cmd("1")),
+            RouteOutcome::Action(Action::SwitchSpace(1))
         );
     }
 }
