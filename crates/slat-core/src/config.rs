@@ -36,6 +36,7 @@ impl KeymapOverrides {
             "reload" => Some(Action::Reload),
             "toggle_shield" => Some(Action::ToggleShield),
             "toggle_help" => Some(Action::ToggleHelp),
+            "toggle_settings" => Some(Action::ToggleSettings),
             _ => None,
         }
     }
@@ -80,6 +81,30 @@ impl Config {
         };
         toml::from_str(&contents).unwrap_or_default()
     }
+
+    /// Serializes this [`Config`] to pretty TOML and atomically writes it to `path`.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, body)?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -109,5 +134,26 @@ widevine_cdm_path = "/tmp/widevine"
             cfg_wv.widevine_cdm_path,
             Some(PathBuf::from("/tmp/widevine"))
         );
+    }
+
+    #[test]
+    fn config_save_and_load_round_trip() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("slat/config.toml");
+        let mut cfg = Config {
+            theme: ThemeMode::Dark,
+            search_engine_url: "https://kagi.com/search?q={query}".to_string(),
+            default_new_slat_url: "about:blank".to_string(),
+            auto_update_filters: true,
+            widevine_cdm_path: Some(PathBuf::from("/opt/widevine/WidevineCdm")),
+            ..Config::default()
+        };
+        cfg.keybindings
+            .bare
+            .insert("S".to_string(), "toggle_settings".to_string());
+
+        cfg.save(&path).expect("save config.toml");
+        let loaded = Config::load_or_default(&path);
+        assert_eq!(loaded, cfg);
     }
 }

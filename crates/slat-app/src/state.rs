@@ -7,6 +7,7 @@ use crate::theme::{ThemePalette, color_scheme_of};
 use crate::views;
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
 use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
+use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
@@ -154,6 +155,7 @@ pub struct SlatApp {
     pub rt: Arc<Runtime>,
     pub workspace: WorkspaceState,
     pub config: Config,
+    pub config_path: Option<PathBuf>,
     pub store: Store,
     pub engine: Box<dyn EngineBackend>,
     pub deadbolt: Arc<dyn DeadboltBackend>,
@@ -171,6 +173,7 @@ pub struct SlatApp {
     pub conditional_passkeys: HashMap<SlatId, PendingConditionalPasskey>,
     pub active_passkey_task: Option<(u64, tokio::task::JoinHandle<()>)>,
     pub help_open: bool,
+    pub settings: SettingsPanelState,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
     pub target_strip_scroll_x: f32,
@@ -214,6 +217,7 @@ impl SlatApp {
             rt,
             workspace,
             config,
+            config_path: None,
             store,
             engine,
             deadbolt,
@@ -231,6 +235,7 @@ impl SlatApp {
             conditional_passkeys: HashMap::new(),
             active_passkey_task: None,
             help_open: false,
+            settings: SettingsPanelState::default(),
             save_banner: None,
             login_forms: HashMap::new(),
             target_strip_scroll_x,
@@ -260,8 +265,10 @@ impl SlatApp {
                 .build()
                 .map_err(|e| format!("tokio runtime: {e}"))?,
         );
-        let config = Config::default_path()
-            .map(|p| Config::load_or_default(&p))
+        let config_path = Config::default_path();
+        let config = config_path
+            .as_deref()
+            .map(Config::load_or_default)
             .unwrap_or_default();
         let store = match Store::default_db_path() {
             Some(p) => Store::open(&p).map_err(|e| format!("store open: {e}"))?,
@@ -275,7 +282,13 @@ impl SlatApp {
             let _guard = rt.enter();
             Arc::new(LiveDeadboltBackend::spawn_default())
         };
-        Ok(Self::with_backends(rt, config, store, engine, deadbolt))
+        let mut app = Self::with_backends(rt, config, store, engine, deadbolt);
+        app.config_path = config_path;
+        Ok(app)
+    }
+
+    pub fn set_config_path(&mut self, path: Option<PathBuf>) {
+        self.config_path = path;
     }
 
     fn ensure_initial_slats_created(&mut self) {
@@ -477,6 +490,7 @@ impl SlatApp {
 
     pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
         self.help_open = false;
+        self.settings.open = false;
         if self.passkey_prompt.open {
             self.cancel_passkey_prompt();
         }
@@ -682,14 +696,11 @@ impl SlatApp {
                     _ => None,
                 };
                 if let Some(mode) = next {
-                    self.config.theme = mode;
-                    if let Some(ref handle) = self.app_handle {
-                        handle.set_color_scheme(color_scheme_of(mode));
-                    }
-                    self.status_notice = Some(format!("Theme: {mode:?}"));
+                    self.set_theme_mode(mode);
                 }
             }
             "help" | "keys" => self.open_help(),
+            "settings" | "prefs" | "config" => self.open_settings(),
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
             }
@@ -863,6 +874,7 @@ impl SlatApp {
                         self.cancel_passkey_prompt();
                     }
                     self.help_open = false;
+                    self.settings.open = false;
                     self.hint_session = None;
                     self.hint_new_slat_pending = new_slat;
                     self.input_mode = InputMode::Hint;
@@ -874,6 +886,7 @@ impl SlatApp {
                     self.cancel_passkey_prompt();
                 }
                 self.help_open = false;
+                self.settings.open = false;
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
@@ -885,12 +898,14 @@ impl SlatApp {
                     || self.hint_session.is_some()
                     || self.deadbolt_picker.open
                     || self.help_open
+                    || self.settings.open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
                 self.hint_session = None;
                 self.deadbolt_picker.open = false;
                 self.help_open = false;
+                self.settings.open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -914,6 +929,7 @@ impl SlatApp {
                     self.cancel_passkey_prompt();
                 }
                 self.help_open = false;
+                self.settings.open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -922,6 +938,9 @@ impl SlatApp {
             }
             Action::ToggleHelp => {
                 self.toggle_help();
+            }
+            Action::ToggleSettings => {
+                self.toggle_settings();
             }
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 if let Some(slat) = self.workspace.active_space_mut().focused_mut() {
@@ -1221,6 +1240,7 @@ impl SlatApp {
             self.cancel_passkey_prompt();
         }
         self.help_open = false;
+        self.settings.open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1255,6 +1275,7 @@ impl SlatApp {
         self.find_bar.open = false;
         self.hint_session = None;
         self.deadbolt_picker.open = false;
+        self.settings.open = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1370,6 +1391,7 @@ impl SlatApp {
         self.hint_session = None;
         self.deadbolt_picker.open = false;
         self.help_open = false;
+        self.settings.open = false;
 
         let effective_rp_id = Self::effective_rp_id(&origin, rp_id.as_deref());
         let verify = PasskeyVerify::from_webauthn_str(user_verification.as_deref());
@@ -1481,6 +1503,7 @@ impl SlatApp {
         self.hint_session = None;
         self.deadbolt_picker.open = false;
         self.help_open = false;
+        self.settings.open = false;
 
         self.passkey_prompt = PasskeyPromptState {
             open: true,
@@ -1782,6 +1805,161 @@ impl SlatApp {
         } else {
             self.open_help();
         }
+    }
+
+    fn sync_settings_inputs(&mut self) {
+        self.settings.search_engine_input = TextEdit::new(&self.config.search_engine_url);
+        self.settings.new_slat_url_input = TextEdit::new(&self.config.default_new_slat_url);
+        let widevine = self
+            .config
+            .widevine_cdm_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.settings.widevine_path_input = TextEdit::new(&widevine);
+    }
+
+    pub fn open_settings(&mut self) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = true;
+        self.settings.feedback = None;
+        self.sync_settings_inputs();
+        self.vault_status = self.deadbolt.status();
+        self.input_mode = InputMode::Settings;
+    }
+
+    pub fn close_settings(&mut self) {
+        self.settings.open = false;
+        if self.input_mode == InputMode::Settings {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.settings.open {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+
+    pub fn set_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings.tab = tab;
+        if tab == SettingsTab::Deadbolt {
+            self.vault_status = self.deadbolt.status();
+        }
+    }
+
+    pub fn persist_config(&mut self, success_msg: &str) {
+        if let Some(ref path) = self.config_path {
+            match self.config.save(path) {
+                Ok(()) => {
+                    self.settings.feedback = Some(success_msg.to_string());
+                }
+                Err(err) => {
+                    self.settings.feedback = Some(format!("Save failed: {err}"));
+                }
+            }
+        } else {
+            self.settings.feedback = Some(success_msg.to_string());
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.config.theme = mode;
+        if let Some(ref handle) = self.app_handle {
+            handle.set_color_scheme(color_scheme_of(mode));
+        }
+        let msg = format!("Theme: {mode:?}");
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_search_engine_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.settings.feedback = Some("Search URL cannot be empty".to_string());
+            return;
+        }
+        self.config.search_engine_url = trimmed.to_string();
+        self.settings.search_engine_input = TextEdit::new(trimmed);
+        self.persist_config("Saved search engine URL");
+    }
+
+    pub fn save_search_engine_from_settings(&mut self) {
+        let next = self.settings.search_engine_input.text.clone();
+        self.set_search_engine_url(&next);
+    }
+
+    pub fn set_default_new_slat_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.settings.feedback = Some("Default Slat URL cannot be empty".to_string());
+            return;
+        }
+        self.config.default_new_slat_url = trimmed.to_string();
+        self.settings.new_slat_url_input = TextEdit::new(trimmed);
+        self.persist_config("Saved new Slat URL");
+    }
+
+    pub fn save_new_slat_url_from_settings(&mut self) {
+        let next = self.settings.new_slat_url_input.text.clone();
+        self.set_default_new_slat_url(&next);
+    }
+
+    pub fn toggle_auto_update_filters(&mut self) {
+        self.config.auto_update_filters = !self.config.auto_update_filters;
+        let msg = if self.config.auto_update_filters {
+            "Auto-update filters: On"
+        } else {
+            "Auto-update filters: Off"
+        };
+        self.persist_config(msg);
+    }
+
+    pub fn reload_filters_from_settings(&mut self) {
+        self.engine.send(HostMsg::ReloadFilters);
+        let msg = "Reloaded local filter lists";
+        self.status_notice = Some(msg.to_string());
+        self.settings.feedback = Some(msg.to_string());
+    }
+
+    pub fn save_widevine_path_from_settings(&mut self) {
+        let trimmed = self.settings.widevine_path_input.text.trim().to_string();
+        if trimmed.is_empty() {
+            self.clear_widevine_path_from_settings();
+            return;
+        }
+        self.config.widevine_cdm_path = Some(PathBuf::from(&trimmed));
+        self.settings.widevine_path_input = TextEdit::new(&trimmed);
+        self.persist_config("Saved Widevine CDM path (restart Slat Engine)");
+    }
+
+    pub fn clear_widevine_path_from_settings(&mut self) {
+        self.config.widevine_cdm_path = None;
+        self.settings.widevine_path_input = TextEdit::new("");
+        self.persist_config("Cleared Widevine CDM path");
+    }
+
+    pub fn reset_settings_to_defaults(&mut self) {
+        let defaults = Config::default();
+        self.config.theme = defaults.theme;
+        self.config.search_engine_url = defaults.search_engine_url;
+        self.config.default_new_slat_url = defaults.default_new_slat_url;
+        self.config.auto_update_filters = defaults.auto_update_filters;
+        self.config.widevine_cdm_path = defaults.widevine_cdm_path;
+        if let Some(ref handle) = self.app_handle {
+            handle.set_color_scheme(color_scheme_of(self.config.theme));
+        }
+        self.sync_settings_inputs();
+        self.persist_config("Reset settings to defaults");
     }
 
     fn load_deadbolt_logins(&mut self, origin: String) {
@@ -2554,6 +2732,9 @@ impl SlatApp {
             }
             RouteOutcome::PendingChord => true,
             RouteOutcome::ForwardToPage => {
+                if self.input_mode == InputMode::Settings {
+                    return false;
+                }
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(key_event_to_host_msg(slat_id, ev));
                 }
@@ -2688,6 +2869,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if state.help_open {
         root = root.child(views::help_overlay::view(&palette, win_w, win_h));
+    }
+    if state.settings.open {
+        root = root.child(views::settings_panel::view(state, &palette, win_w, win_h));
     }
 
     root
@@ -3453,5 +3637,127 @@ mod tests {
                 }
             )
         }));
+    }
+
+    #[test]
+    fn headless_settings_panel_tabs_persistence_and_zero_overflow_wide_and_narrow() {
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::NONE
+        };
+        for size in [(1280.0, 800.0), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-settings.db");
+            let cfg_path = tmp.path().join("config.toml");
+            let mut app = make_test_app(&db_path);
+            app.set_config_path(Some(cfg_path.clone()));
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "initial frame overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Open Settings via Cmd+,
+            rt.key(KeyEvent {
+                key: Key::Command(','),
+                mods: cmd,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.settings.open);
+            assert_eq!(rt.state.input_mode, InputMode::Settings);
+            assert_eq!(rt.state.settings.tab, SettingsTab::General);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings General tab overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Update settings on General tab and verify persistence.
+            rt.update(|app, _tx| {
+                app.set_theme_mode(ThemeMode::Dark);
+                app.set_search_engine_url("https://kagi.com/search?q={query}");
+                app.set_default_new_slat_url("about:blank");
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings General save overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Switch to Privacy tab, toggle auto_update_filters & Widevine path.
+            rt.update(|app, _tx| {
+                app.set_settings_tab(SettingsTab::Privacy);
+                app.toggle_auto_update_filters();
+                app.settings.widevine_path_input = TextEdit::new("/tmp/WidevineCdm");
+                app.save_widevine_path_from_settings();
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.settings.tab, SettingsTab::Privacy);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings Privacy tab overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Switch to Deadbolt tab.
+            rt.update(|app, _tx| {
+                app.set_settings_tab(SettingsTab::Deadbolt);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.settings.tab, SettingsTab::Deadbolt);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "settings Deadbolt tab overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            let saved = Config::load_or_default(&cfg_path);
+            assert_eq!(saved.theme, ThemeMode::Dark);
+            assert_eq!(saved.search_engine_url, "https://kagi.com/search?q={query}");
+            assert_eq!(saved.default_new_slat_url, "about:blank");
+            assert!(saved.auto_update_filters);
+            assert_eq!(
+                saved.widevine_cdm_path,
+                Some(PathBuf::from("/tmp/WidevineCdm"))
+            );
+
+            // Reset defaults persists cleanly and Escape closes.
+            rt.update(|app, _tx| {
+                app.reset_settings_to_defaults();
+            });
+            rt.frame(1.0 / 60.0);
+            let reset = Config::load_or_default(&cfg_path);
+            assert_eq!(reset, Config::default());
+
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.settings.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            // Re-open via :settings command and toggle closed via Cmd+,
+            rt.update(|app, _tx| {
+                app.submit_omnibar(":settings");
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.settings.open);
+            assert_eq!(rt.state.input_mode, InputMode::Settings);
+
+            rt.key(KeyEvent {
+                key: Key::Command(','),
+                mods: cmd,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.settings.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+        }
     }
 }

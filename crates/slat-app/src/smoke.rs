@@ -4,6 +4,7 @@ use crate::engine_host::MockEngineHost;
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp, app_spec};
 use crate::views::omnibar::OmnibarEntry;
 use crate::views::passkey_ui::PasskeyPromptKind;
+use crate::views::settings_panel::SettingsTab;
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use slat_core::{Config, InputMode, LayoutMode, Store, WidthPreset};
 use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
@@ -704,6 +705,25 @@ pub fn run_all() -> Result<(), String> {
             )
         }) {
             return Err("expected HostMsg::PasskeyReply(Assertion) in smoke suite".to_string());
+        }
+
+        // 6b. Settings panel opens cleanly across tabs with zero overflow warnings.
+        press_key(&mut rt, Key::Command(','), cmd, "open settings panel")?;
+        if !rt.state.settings.open || rt.state.input_mode != InputMode::Settings {
+            return Err("expected Settings panel open after Cmd+,".to_string());
+        }
+        for tab in [
+            SettingsTab::Privacy,
+            SettingsTab::Deadbolt,
+            SettingsTab::General,
+        ] {
+            rt.update(|app, _tx| app.set_settings_tab(tab));
+            rt.frame(1.0 / 60.0);
+            assert_no_overflow(&rt, &format!("settings tab {tab:?}"))?;
+        }
+        press_key(&mut rt, Key::Escape, Mods::NONE, "close settings panel")?;
+        if rt.state.settings.open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Settings panel closed after Esc".to_string());
         }
 
         // Ensure Strip/Space counts are persisted cleanly before restart check.

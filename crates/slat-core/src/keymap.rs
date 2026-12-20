@@ -15,6 +15,7 @@ pub enum InputMode {
     DeadboltPicker,
     PasskeyPrompt,
     Help,
+    Settings,
 }
 
 impl InputMode {
@@ -29,6 +30,7 @@ impl InputMode {
             Self::DeadboltPicker => "DEADBOLT",
             Self::PasskeyPrompt => "PASSKEY",
             Self::Help => "HELP",
+            Self::Settings => "SETTINGS",
         }
     }
 }
@@ -111,6 +113,7 @@ pub enum Action {
     ZoomReset,
     ToggleShield,
     ToggleHelp,
+    ToggleSettings,
     Quit,
 }
 
@@ -172,7 +175,7 @@ impl KeyRouter {
             return RouteOutcome::ForwardToPage;
         }
 
-        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, PasskeyPrompt, Help) handle their own non-Cmd input.
+        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, PasskeyPrompt, Help, Settings) handle their own non-Cmd input.
         if matches!(
             mode,
             InputMode::Hint
@@ -181,6 +184,7 @@ impl KeyRouter {
                 | InputMode::DeadboltPicker
                 | InputMode::PasskeyPrompt
                 | InputMode::Help
+                | InputMode::Settings
         ) {
             self.pending_prefix = None;
             if key == "Escape" {
@@ -285,6 +289,7 @@ impl KeyRouter {
             ("f", false) => Some(Action::OpenFind),
             ("p", true) => Some(Action::OpenDeadboltPicker),
             ("?", _) | ("/", true) => Some(Action::ToggleHelp),
+            (",", false) => Some(Action::ToggleSettings),
             ("[", false) => Some(Action::FocusSlatDelta(-1)),
             ("]", false) => Some(Action::FocusSlatDelta(1)),
             ("{", true) | ("[", true) => Some(Action::MoveSlatDelta(-1)),
@@ -439,6 +444,35 @@ mod tests {
         );
         assert_eq!(
             router.route(InputMode::Help, false, &KeyStroke::bare("j")),
+            RouteOutcome::Ignore
+        );
+    }
+
+    #[test]
+    fn settings_key_routing() {
+        let mut router = KeyRouter::default();
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::cmd(",")),
+            RouteOutcome::Action(Action::ToggleSettings)
+        );
+        assert_eq!(
+            router.route(InputMode::WebInput, true, &KeyStroke::cmd(",")),
+            RouteOutcome::Action(Action::ToggleSettings)
+        );
+        assert_eq!(
+            router.route(InputMode::PassThrough, false, &KeyStroke::cmd(",")),
+            RouteOutcome::Action(Action::ToggleSettings)
+        );
+        assert_eq!(
+            router.route(InputMode::Settings, false, &KeyStroke::cmd(",")),
+            RouteOutcome::Action(Action::ToggleSettings)
+        );
+        assert_eq!(
+            router.route(InputMode::Settings, false, &KeyStroke::bare("Escape")),
+            RouteOutcome::Action(Action::ExitToNormal)
+        );
+        assert_eq!(
+            router.route(InputMode::Settings, false, &KeyStroke::bare("a")),
             RouteOutcome::Ignore
         );
     }

@@ -142,6 +142,40 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 .color(mode_color),
         );
 
+    let settings_pill = el()
+        .key("settings-pill")
+        .role("button")
+        .h(22.0)
+        .px(7.0)
+        .radius(6.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(if state.settings.open {
+            palette.surface_active
+        } else {
+            palette.well
+        })
+        .border(
+            1.0,
+            if state.settings.open {
+                palette.accent
+            } else {
+                palette.border
+            },
+        )
+        .on_press_with(Mods::NONE, |app: &mut SlatApp, _tx: &mut Tx| {
+            app.toggle_settings();
+        })
+        .child(
+            text("Settings")
+                .font(badge_style)
+                .color(if state.settings.open {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                }),
+        );
+
     let help_pill = el()
         .key("help-pill")
         .role("button")
@@ -187,6 +221,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .child(layout_pill)
         .child(vault_pill)
         .child(mode_pill)
+        .child(settings_pill)
         .child(help_pill);
 
     let left_pad = if titlebar_inset > 0.0 {

@@ -31,6 +31,7 @@ const MODES_AND_DEADBOLT: BindingSection = BindingSection {
         ("i", "Pass-through mode (Esc exits)"),
         ("Esc", "Exit mode / blur web input"),
         ("Cmd+Shift+P", "Deadbolt autofill picker"),
+        ("Cmd+,", "Toggle Settings panel"),
         ("? / Cmd+?", "Toggle keybinding cheatsheet"),
         ("Cmd+Q", "Quit Slat"),
     ],
@@ -62,6 +63,7 @@ const OMNIBAR_COMMANDS: BindingSection = BindingSection {
         (":shield", "Toggle adblock & farbling shield"),
         (":update-filters", "Reload local filter lists"),
         (":theme <system|light|dark>", "Set UI theme"),
+        (":settings", "Open settings panel"),
         (":help", "Open this cheatsheet"),
     ],
 };
