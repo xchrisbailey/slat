@@ -6,6 +6,7 @@ pub mod downloads_toast;
 pub mod find_bar;
 pub mod help_overlay;
 pub mod hint_overlay;
+pub mod library_panel;
 pub mod omnibar;
 pub mod passkey_ui;
 pub mod settings_panel;

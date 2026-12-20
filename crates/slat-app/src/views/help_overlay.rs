@@ -133,6 +133,14 @@ fn build_navigation_and_scroll(overrides: &KeymapOverrides) -> BindingSection {
                 "Open Downloads manager",
             ),
             (
+                fmt_one(overrides, "toggle_bookmark"),
+                "Bookmark current page",
+            ),
+            (
+                fmt_pair(overrides, "open_bookmarks", "open_history"),
+                "Open Bookmarks / History manager",
+            ),
+            (
                 format!(
                     "{} / {} / {}",
                     fmt_one(overrides, "zoom_in"),
@@ -163,6 +171,8 @@ fn omnibar_commands_section() -> BindingSection {
             (":theme <system|light|dark>".to_string(), "Set UI theme"),
             (":downloads".to_string(), "Open Downloads manager"),
             (":devtools".to_string(), "Toggle DevTools"),
+            (":bookmark [folder]".to_string(), "Bookmark current page"),
+            (":bookmarks / :history".to_string(), "Open Library manager"),
             (":settings".to_string(), "Open settings panel"),
             (":help".to_string(), "Open this cheatsheet"),
         ],

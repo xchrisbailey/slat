@@ -26,6 +26,6 @@ pub use model::{
     SpaceState, WidthPreset, WorkspaceState,
 };
 pub use store::{
-    DownloadRecord, DownloadStatus, HistoryHit, ResolvedInput, SitePref, Store, StoreError,
-    resolve_omnibar_input,
+    BookmarkRecord, DownloadRecord, DownloadStatus, HistoryHit, ResolvedInput, SitePref, Store,
+    StoreError, resolve_omnibar_input,
 };

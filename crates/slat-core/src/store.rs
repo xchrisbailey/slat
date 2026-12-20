@@ -2,6 +2,8 @@ use crate::model::{
     LayoutMode, SlatId, SlatState, SpaceContainer, SpaceId, SpaceState, WidthPreset, WorkspaceState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use url::Url;
@@ -81,6 +83,17 @@ pub struct HistoryHit {
     pub visit_count: i64,
     pub last_visit_epoch: i64,
     pub frecency: f64,
+}
+
+/// Persisted bookmark stored in SQLite (`bookmarks` + `bookmarks_fts` tables).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkRecord {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub folder: String,
+    pub space_id: Option<SpaceId>,
+    pub created_at: i64,
 }
 
 /// Parsed Omnibar input classification.
@@ -255,6 +268,40 @@ impl Store {
                 error TEXT,
                 started_at_epoch INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                folder TEXT NOT NULL DEFAULT '',
+                space_id INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
+                title,
+                url,
+                folder,
+                content='bookmarks',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS bookmarks_ai AFTER INSERT ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(rowid, title, url, folder)
+                VALUES (new.id, new.title, new.url, new.folder);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS bookmarks_au AFTER UPDATE ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, url, folder)
+                VALUES ('delete', old.id, old.title, old.url, old.folder);
+                INSERT INTO bookmarks_fts(rowid, title, url, folder)
+                VALUES (new.id, new.title, new.url, new.folder);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS bookmarks_ad AFTER DELETE ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, url, folder)
+                VALUES ('delete', old.id, old.title, old.url, old.folder);
+            END;
             ",
         )?;
         self.ensure_spaces_container_column()?;
@@ -497,6 +544,225 @@ impl Store {
         Ok(hits)
     }
 
+    /// Deletes a single URL from history (and via trigger, `history_fts`).
+    pub fn delete_history_url(&self, url: &str) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url.trim()])?;
+        Ok(affected > 0)
+    }
+
+    /// Clears all persisted history entries.
+    pub fn clear_history(&self) -> Result<usize, StoreError> {
+        let affected = self.conn.execute("DELETE FROM history", [])?;
+        Ok(affected)
+    }
+
+    /// Inserts or updates a bookmark keyed by normalized URL.
+    pub fn upsert_bookmark(
+        &self,
+        title: &str,
+        url: &str,
+        folder: &str,
+        space_id: Option<SpaceId>,
+        created_at: i64,
+    ) -> Result<BookmarkRecord, StoreError> {
+        let trimmed_url = url.trim();
+        let display_title = if title.trim().is_empty() {
+            trimmed_url
+        } else {
+            title.trim()
+        };
+        let clean_folder = folder.trim();
+        self.conn.execute(
+            "INSERT INTO bookmarks (title, url, folder, space_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                folder = excluded.folder,
+                space_id = excluded.space_id",
+            params![
+                display_title,
+                trimmed_url,
+                clean_folder,
+                space_id.map(|s| s.0 as i64),
+                created_at
+            ],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1",
+                params![trimmed_url],
+                map_bookmark_record,
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn remove_bookmark_by_url(&self, url: &str) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url.trim()])?;
+        Ok(affected > 0)
+    }
+
+    pub fn remove_bookmark_by_id(&self, id: i64) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1",
+                params![url.trim()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_bookmarks(&self, limit: usize) -> Result<Vec<BookmarkRecord>, StoreError> {
+        let limit_i64 = (limit.max(1)) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, url, folder, space_id, created_at
+             FROM bookmarks
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], map_bookmark_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Searches bookmarks via FTS5 prefix tokens (or recent entries when `query` is blank).
+    pub fn search_bookmarks(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<BookmarkRecord>, StoreError> {
+        let tokens: Vec<String> = fts_prefix_tokens(query);
+        if tokens.is_empty() {
+            return self.list_bookmarks(limit);
+        }
+        let limit_i64 = (limit.max(1)) as i64;
+        let fts_query = tokens.join(" AND ");
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.title, b.url, b.folder, b.space_id, b.created_at
+             FROM bookmarks_fts
+             JOIN bookmarks b ON b.id = bookmarks_fts.rowid
+             WHERE bookmarks_fts MATCH ?1
+             ORDER BY b.created_at DESC, b.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, limit_i64], map_bookmark_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Exports all bookmarks in standard Netscape Bookmark HTML format.
+    pub fn export_bookmarks_html(&self) -> Result<String, StoreError> {
+        let items = self.list_bookmarks(10_000)?;
+        let mut by_folder: BTreeMap<String, Vec<BookmarkRecord>> = BTreeMap::new();
+        for item in items {
+            by_folder.entry(item.folder.clone()).or_default().push(item);
+        }
+
+        let mut out = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Bookmarks</TITLE>\n\
+             <H1>Bookmarks</H1>\n\
+             <DL><p>\n",
+        );
+        for (folder, records) in by_folder {
+            if folder.is_empty() {
+                for rec in records {
+                    out.push_str(&format!(
+                        "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                        html_escape(&rec.url),
+                        rec.created_at,
+                        html_escape(&rec.title),
+                    ));
+                }
+            } else {
+                out.push_str(&format!(
+                    "    <DT><H3>{}</H3>\n    <DL><p>\n",
+                    html_escape(&folder)
+                ));
+                for rec in records {
+                    out.push_str(&format!(
+                        "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                        html_escape(&rec.url),
+                        rec.created_at,
+                        html_escape(&rec.title),
+                    ));
+                }
+                out.push_str("    </DL><p>\n");
+            }
+        }
+        out.push_str("</DL><p>\n");
+        Ok(out)
+    }
+
+    /// Imports bookmarks from Netscape Bookmark HTML (`<H3>` folders and `<A HREF="...">Title</A>`).
+    pub fn import_bookmarks_html(&self, html: &str, now: i64) -> Result<usize, StoreError> {
+        let mut imported = 0_usize;
+        let mut current_folder = String::new();
+        let lower = html.to_ascii_lowercase();
+        let mut cursor = 0_usize;
+
+        while cursor < lower.len() {
+            if let Some(rel) = lower[cursor..].find('<') {
+                let tag_start = cursor + rel;
+                let Some(rel_end) = lower[tag_start..].find('>') else {
+                    break;
+                };
+                let tag_end = tag_start + rel_end;
+                let tag_lower = &lower[tag_start..=tag_end];
+                let tag_raw = &html[tag_start..=tag_end];
+
+                if tag_lower.starts_with("<h3") {
+                    if let Some(close_rel) = lower[tag_end + 1..].find("</h3>") {
+                        let name_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
+                        current_folder = html_unescape(name_raw.trim());
+                        cursor = tag_end + 1 + close_rel + 5;
+                        continue;
+                    }
+                } else if tag_lower.starts_with("</dl>") {
+                    current_folder.clear();
+                } else if tag_lower.starts_with("<a ")
+                    && let Some(href) = extract_html_attr(tag_raw, "href")
+                    && let Some(close_rel) = lower[tag_end + 1..].find("</a>")
+                {
+                    let title_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
+                    let url = html_unescape(href.trim());
+                    let title = html_unescape(title_raw.trim());
+                    if !url.is_empty()
+                        && (url.starts_with("http://") || url.starts_with("https://"))
+                    {
+                        self.upsert_bookmark(&title, &url, &current_folder, None, now)?;
+                        imported += 1;
+                    }
+                    cursor = tag_end + 1 + close_rel + 4;
+                    continue;
+                }
+                cursor = tag_end + 1;
+            } else {
+                break;
+            }
+        }
+        Ok(imported)
+    }
+
     /// Reads per-host preferences, returning defaults if none are stored.
     pub fn get_site_pref(&self, host: &str) -> Result<SitePref, StoreError> {
         let normalized = host.trim().to_ascii_lowercase();
@@ -616,6 +882,23 @@ impl Store {
     }
 }
 
+fn fts_prefix_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .filter_map(|tok| {
+            let cleaned: String = tok
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("\"{cleaned}\"*"))
+            }
+        })
+        .collect()
+}
+
 fn map_history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
     Ok(HistoryHit {
         url: row.get(0)?,
@@ -624,6 +907,57 @@ fn map_history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
         last_visit_epoch: row.get(3)?,
         frecency: row.get(4)?,
     })
+}
+
+fn map_bookmark_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRecord> {
+    let raw_space: Option<i64> = row.get(4)?;
+    Ok(BookmarkRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        url: row.get(2)?,
+        folder: row.get(3)?,
+        space_id: raw_space.and_then(|v| u64::try_from(v).ok()).map(SpaceId),
+        created_at: row.get(5)?,
+    })
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn html_unescape(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn extract_html_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr}=");
+    let pos = lower.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        Some(&after_q[..end])
+    } else if let Some(after_q) = rest.strip_prefix('\'') {
+        let end = after_q.find('\'')?;
+        Some(&after_q[..end])
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -789,5 +1123,72 @@ mod tests {
 
         assert!(store.delete_download(1).unwrap());
         assert!(store.list_downloads(50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bookmarks_store_crud_fts_and_html_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let b1 = store
+            .upsert_bookmark("Rust Lang", "https://www.rust-lang.org", "Dev", None, 100)
+            .unwrap();
+        let b2 = store
+            .upsert_bookmark(
+                "Rune Docs & Guide",
+                "https://github.com/anomalyco/rune",
+                "",
+                Some(SpaceId(2)),
+                200,
+            )
+            .unwrap();
+        assert_ne!(b1.id, b2.id);
+        assert!(store.is_bookmarked("https://www.rust-lang.org").unwrap());
+
+        let all = store.list_bookmarks(50).unwrap();
+        assert_eq!(all.len(), 2);
+
+        let hits = store.search_bookmarks("rune", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Rune Docs & Guide");
+
+        let html = store.export_bookmarks_html().unwrap();
+        assert!(html.contains("<H3>Dev</H3>"));
+        assert!(html.contains("Rune Docs &amp; Guide"));
+
+        let imported_store = Store::open_in_memory().unwrap();
+        let count = imported_store.import_bookmarks_html(&html, 500).unwrap();
+        assert_eq!(count, 2);
+        let dev_hits = imported_store.search_bookmarks("Dev", 20).unwrap();
+        assert_eq!(dev_hits.len(), 1);
+        assert_eq!(dev_hits[0].folder, "Dev");
+        assert!(
+            imported_store
+                .remove_bookmark_by_url("https://www.rust-lang.org")
+                .unwrap()
+        );
+        assert!(
+            !imported_store
+                .is_bookmarked("https://www.rust-lang.org")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn history_delete_and_clear() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_visit("https://example.org", "Example", 100)
+            .unwrap();
+        store
+            .record_visit("https://docs.rs", "Docs.rs", 200)
+            .unwrap();
+        assert_eq!(store.search_history("", 300, 10).unwrap().len(), 2);
+
+        assert!(store.delete_history_url("https://example.org").unwrap());
+        let left = store.search_history("", 300, 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://docs.rs");
+
+        assert_eq!(store.clear_history().unwrap(), 1);
+        assert!(store.search_history("", 300, 10).unwrap().is_empty());
     }
 }

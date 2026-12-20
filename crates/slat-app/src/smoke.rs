@@ -2,6 +2,7 @@
 
 use crate::engine_host::MockEngineHost;
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp, app_spec};
+use crate::views::library_panel::LibraryTab;
 use crate::views::omnibar::OmnibarEntry;
 use crate::views::passkey_ui::PasskeyPromptKind;
 use crate::views::settings_panel::SettingsTab;
@@ -810,6 +811,34 @@ pub fn run_all() -> Result<(), String> {
             && rt.state.devtools_open.contains(&sid)
         {
             return Err("expected DevTools closed for focused Slat".to_string());
+        }
+
+        // 6g. Bookmark toggle (Cmd+D) and Bookmarks/History Library (Cmd+Shift+B / Cmd+Y).
+        press_key(&mut rt, Key::Command('d'), Mods::CMD, "toggle bookmark")?;
+        press_key(
+            &mut rt,
+            Key::Command('b'),
+            cmd_shift,
+            "open bookmarks library",
+        )?;
+        if !rt.state.library.open
+            || rt.state.library.tab != LibraryTab::Bookmarks
+            || rt.state.input_mode != InputMode::Library
+        {
+            return Err("expected Library open on Bookmarks tab".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Command('y'),
+            Mods::CMD,
+            "open history library",
+        )?;
+        if rt.state.library.tab != LibraryTab::History {
+            return Err("expected Library switched to History tab".to_string());
+        }
+        press_key(&mut rt, Key::Escape, Mods::NONE, "close library")?;
+        if rt.state.library.open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Library closed after Esc".to_string());
         }
 
         // Ensure Strip/Space counts are persisted cleanly before restart check.

@@ -9,17 +9,18 @@ use crate::views::context_menu::{
     self, ContextMenuAction, ContextMenuState, actionable_count, nth_actionable,
 };
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
+use crate::views::library_panel::{LibraryPanelState, LibraryTab};
 use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
 use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
 use crate::views::space_manager::{SpaceManagerMode, SpaceManagerState};
 use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
 use slat_core::store::Store;
 use slat_core::{
-    AccentColor, Action, Config, CornerRadius, DownloadRecord, DownloadStatus, HintSession,
-    HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, KeymapOverrides, LayoutMode, Modifiers,
-    ResolvedInput, RouteOutcome, SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode,
-    UiFont, UiFontSize, WindowPadding, WorkspaceState, compute_strip_layout, compute_tile_layout,
-    ensure_focused_visible, resolve_omnibar_input,
+    AccentColor, Action, BookmarkRecord, Config, CornerRadius, DownloadRecord, DownloadStatus,
+    HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, KeymapOverrides,
+    LayoutMode, Modifiers, ResolvedInput, RouteOutcome, SlatGap, SlatId, SlatRect, SpaceContainer,
+    SpaceId, ThemeMode, UiFont, UiFontSize, WindowPadding, WorkspaceState, compute_strip_layout,
+    compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
 };
 use slat_deadbolt::{
     DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
@@ -58,6 +59,7 @@ pub struct OmnibarState {
     pub open: bool,
     pub mode: OmnibarMode,
     pub query: TextEdit,
+    pub bookmark_hits: Vec<BookmarkRecord>,
     pub history_hits: Vec<HistoryHit>,
     pub selected: usize,
 }
@@ -68,6 +70,7 @@ impl Default for OmnibarState {
             open: false,
             mode: OmnibarMode::NavigateCurrent,
             query: TextEdit::new(""),
+            bookmark_hits: Vec::new(),
             history_hits: Vec::new(),
             selected: 0,
         }
@@ -174,6 +177,10 @@ pub struct SlatApp {
     pub downloads: Vec<DownloadToast>,
     pub download_history: Vec<DownloadRecord>,
     pub downloads_open: bool,
+    pub library: LibraryPanelState,
+    pub library_bookmarks: Vec<BookmarkRecord>,
+    pub library_history: Vec<HistoryHit>,
+    pub bookmarked_urls: HashSet<String>,
     pub devtools_open: HashSet<SlatId>,
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
@@ -224,6 +231,11 @@ impl SlatApp {
             .unwrap_or(VaultStatus::NotRunning);
         let target_strip_scroll_x = workspace.active_space().strip_scroll_x;
         let download_history = store.list_downloads(100).unwrap_or_default();
+        let library_bookmarks = store.list_bookmarks(500).unwrap_or_default();
+        let library_history = store
+            .search_history("", now_epoch_secs(), 500)
+            .unwrap_or_default();
+        let bookmarked_urls = library_bookmarks.iter().map(|b| b.url.clone()).collect();
         let (deadbolt_msg_tx, deadbolt_msg_rx) = mpsc::channel();
 
         let mut app = Self {
@@ -243,6 +255,10 @@ impl SlatApp {
             downloads: Vec::new(),
             download_history,
             downloads_open: false,
+            library: LibraryPanelState::default(),
+            library_bookmarks,
+            library_history,
+            bookmarked_urls,
             devtools_open: HashSet::new(),
             hint_session: None,
             hint_new_slat_pending: false,
@@ -532,6 +548,7 @@ impl SlatApp {
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
         self.downloads_open = false;
+        self.library.open = false;
         if self.passkey_prompt.open {
             self.cancel_passkey_prompt();
         }
@@ -549,6 +566,7 @@ impl SlatApp {
     pub fn refresh_omnibar_hits(&mut self) {
         let q = self.omnibar.query.text.trim();
         let now = now_epoch_secs();
+        self.omnibar.bookmark_hits = self.store.search_bookmarks(q, 5).unwrap_or_default();
         self.omnibar.history_hits = self.store.search_history(q, now, 8).unwrap_or_default();
     }
 
@@ -737,6 +755,17 @@ impl SlatApp {
             "help" | "keys" => self.open_help(),
             "downloads" | "dl" => self.open_downloads_panel(),
             "devtools" | "inspect" => self.toggle_devtools_for_focused(),
+            "bookmark" | "bm" => {
+                if let Some(slat) = self.workspace.active_space().focused().cloned() {
+                    if args.is_empty() {
+                        self.toggle_bookmark_for_slat(slat.id);
+                    } else {
+                        self.save_bookmark_for_slat(slat.id, args);
+                    }
+                }
+            }
+            "bookmarks" | "bms" => self.open_library(LibraryTab::Bookmarks),
+            "history" | "hist" => self.open_library(LibraryTab::History),
             "settings" | "prefs" | "config" => self.open_settings(),
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
@@ -912,6 +941,7 @@ impl SlatApp {
                     }
                     self.help_open = false;
                     self.settings.open = false;
+                    self.library.open = false;
                     self.hint_session = None;
                     self.hint_new_slat_pending = new_slat;
                     self.input_mode = InputMode::Hint;
@@ -924,6 +954,7 @@ impl SlatApp {
                 }
                 self.help_open = false;
                 self.settings.open = false;
+                self.library.open = false;
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
@@ -939,6 +970,7 @@ impl SlatApp {
                     || self.space_manager.open
                     || self.context_menu.open
                     || self.downloads_open
+                    || self.library.open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
@@ -950,6 +982,7 @@ impl SlatApp {
                 self.space_manager.confirm_delete = false;
                 self.context_menu.open = false;
                 self.downloads_open = false;
+                self.library.open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -978,6 +1011,7 @@ impl SlatApp {
                 self.space_manager.confirm_delete = false;
                 self.context_menu.open = false;
                 self.downloads_open = false;
+                self.library.open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -992,6 +1026,23 @@ impl SlatApp {
             }
             Action::ToggleDevTools => {
                 self.toggle_devtools_for_focused();
+            }
+            Action::ToggleBookmark => {
+                self.toggle_bookmark_for_focused();
+            }
+            Action::OpenBookmarks => {
+                if self.library.open && self.library.tab == LibraryTab::Bookmarks {
+                    self.close_library();
+                } else {
+                    self.open_library(LibraryTab::Bookmarks);
+                }
+            }
+            Action::OpenHistory => {
+                if self.library.open && self.library.tab == LibraryTab::History {
+                    self.close_library();
+                } else {
+                    self.open_library(LibraryTab::History);
+                }
             }
             Action::ToggleSettings => {
                 self.toggle_settings();
@@ -1345,6 +1396,7 @@ impl SlatApp {
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
         self.downloads_open = false;
+        self.library.open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1384,6 +1436,7 @@ impl SlatApp {
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
         self.downloads_open = false;
+        self.library.open = false;
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1940,6 +1993,7 @@ impl SlatApp {
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
         self.downloads_open = false;
+        self.library.open = false;
         self.settings.open = true;
         self.settings.feedback = None;
         self.sync_settings_inputs();
@@ -2077,6 +2131,7 @@ impl SlatApp {
         self.settings.open = false;
         self.context_menu.open = false;
         self.downloads_open = false;
+        self.library.open = false;
         self.space_manager.open = true;
         self.space_manager.mode = SpaceManagerMode::Manage;
         self.space_manager.selected_space = space_id.or(Some(self.workspace.active_space));
@@ -2375,6 +2430,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.downloads_open = false;
+        self.library.open = false;
 
         if self
             .workspace
@@ -2531,6 +2587,7 @@ impl SlatApp {
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
+        self.library.open = false;
         self.downloads_open = true;
         self.download_history = self.store.list_downloads(100).unwrap_or_default();
         self.input_mode = InputMode::Downloads;
@@ -2548,6 +2605,214 @@ impl SlatApp {
             self.close_downloads_panel();
         } else {
             self.open_downloads_panel();
+        }
+    }
+
+    pub fn is_url_bookmarked(&self, url: &str) -> bool {
+        self.bookmarked_urls.contains(url.trim())
+    }
+
+    pub fn toggle_bookmark_for_focused(&mut self) {
+        if let Some(slat_id) = self.workspace.active_space().focused_slat {
+            self.toggle_bookmark_for_slat(slat_id);
+        }
+    }
+
+    pub fn toggle_bookmark_for_slat(&mut self, slat_id: SlatId) {
+        let Some((space, slat)) = self.workspace.slat(slat_id) else {
+            return;
+        };
+        let space_id = space.id;
+        let url = slat.url.trim().to_string();
+        if url.is_empty() || url == "about:blank" {
+            self.status_notice = Some("Cannot bookmark blank page".to_string());
+            return;
+        }
+        let title = if slat.title.trim().is_empty() {
+            url.clone()
+        } else {
+            slat.title.clone()
+        };
+        if self.bookmarked_urls.contains(&url) {
+            if let Ok(true) = self.store.remove_bookmark_by_url(&url) {
+                self.bookmarked_urls.remove(&url);
+                self.refresh_library();
+                self.status_notice = Some("Removed bookmark".to_string());
+            }
+        } else if let Ok(rec) =
+            self.store
+                .upsert_bookmark(&title, &url, "", Some(space_id), now_epoch_secs())
+        {
+            self.bookmarked_urls.insert(rec.url);
+            self.refresh_library();
+            self.status_notice = Some("Saved bookmark".to_string());
+        }
+    }
+
+    pub fn save_bookmark_for_slat(&mut self, slat_id: SlatId, folder: &str) {
+        let Some((space, slat)) = self.workspace.slat(slat_id) else {
+            return;
+        };
+        let space_id = space.id;
+        let url = slat.url.trim().to_string();
+        if url.is_empty() || url == "about:blank" {
+            self.status_notice = Some("Cannot bookmark blank page".to_string());
+            return;
+        }
+        let title = if slat.title.trim().is_empty() {
+            url.clone()
+        } else {
+            slat.title.clone()
+        };
+        if let Ok(rec) =
+            self.store
+                .upsert_bookmark(&title, &url, folder, Some(space_id), now_epoch_secs())
+        {
+            self.bookmarked_urls.insert(rec.url);
+            self.refresh_library();
+            self.status_notice = Some(if folder.trim().is_empty() {
+                "Saved bookmark".to_string()
+            } else {
+                format!("Saved bookmark to {}", folder.trim())
+            });
+        }
+    }
+
+    pub fn open_library(&mut self, tab: LibraryTab) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
+        self.downloads_open = false;
+        self.library.open = true;
+        self.library.tab = tab;
+        self.library.feedback = None;
+        self.refresh_library();
+        self.input_mode = InputMode::Library;
+    }
+
+    pub fn close_library(&mut self) {
+        self.library.open = false;
+        if self.input_mode == InputMode::Library {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn refresh_library(&mut self) {
+        let q = self.library.query.text.trim();
+        self.library_bookmarks = self.store.search_bookmarks(q, 500).unwrap_or_default();
+        self.library_history = self
+            .store
+            .search_history(q, now_epoch_secs(), 500)
+            .unwrap_or_default();
+        self.bookmarked_urls = self
+            .store
+            .list_bookmarks(2000)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.url)
+            .collect();
+    }
+
+    pub fn delete_bookmark(&mut self, id: i64) {
+        if let Ok(true) = self.store.remove_bookmark_by_id(id) {
+            self.refresh_library();
+            self.library.feedback = Some("Bookmark deleted".to_string());
+        }
+    }
+
+    pub fn delete_history_entry(&mut self, url: &str) {
+        if let Ok(true) = self.store.delete_history_url(url) {
+            self.refresh_library();
+            self.library.feedback = Some("Removed history entry".to_string());
+        }
+    }
+
+    pub fn clear_all_history(&mut self) {
+        match self.store.clear_history() {
+            Ok(count) => {
+                self.refresh_library();
+                self.library.feedback = Some(format!("Cleared {count} history entries"));
+            }
+            Err(err) => {
+                self.library.feedback = Some(format!("Clear history failed: {err}"));
+            }
+        }
+    }
+
+    pub fn default_bookmarks_html_path(&self) -> Option<PathBuf> {
+        if let Some(cfg) = &self.config_path
+            && let Some(parent) = cfg.parent()
+        {
+            return Some(parent.join("bookmarks.html"));
+        }
+        Config::default_path().and_then(|p| p.parent().map(|d| d.join("bookmarks.html")))
+    }
+
+    pub fn export_bookmarks_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let count = self
+            .store
+            .list_bookmarks(10_000)
+            .map_err(|e| e.to_string())?
+            .len();
+        let html = self
+            .store
+            .export_bookmarks_html()
+            .map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, html).map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
+    pub fn import_bookmarks_from_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let html = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let count = self
+            .store
+            .import_bookmarks_html(&html, now_epoch_secs())
+            .map_err(|e| e.to_string())?;
+        self.refresh_library();
+        Ok(count)
+    }
+
+    pub fn export_bookmarks_default(&mut self) {
+        let Some(path) = self.default_bookmarks_html_path() else {
+            self.library.feedback = Some("No export directory resolved".to_string());
+            return;
+        };
+        match self.export_bookmarks_to_path(&path) {
+            Ok(n) => {
+                self.library.feedback =
+                    Some(format!("Exported {n} bookmarks to {}", path.display()));
+            }
+            Err(err) => {
+                self.library.feedback = Some(format!("Export failed: {err}"));
+            }
+        }
+    }
+
+    pub fn import_bookmarks_default(&mut self) {
+        let Some(path) = self.default_bookmarks_html_path() else {
+            self.library.feedback = Some("No import directory resolved".to_string());
+            return;
+        };
+        match self.import_bookmarks_from_path(&path) {
+            Ok(n) => {
+                self.library.feedback =
+                    Some(format!("Imported {n} bookmarks from {}", path.display()));
+            }
+            Err(err) => {
+                self.library.feedback = Some(format!("Import failed: {err}"));
+            }
         }
     }
 
@@ -3666,7 +3931,10 @@ impl SlatApp {
             RouteOutcome::ForwardToPage => {
                 if matches!(
                     self.input_mode,
-                    InputMode::Settings | InputMode::SpaceManager | InputMode::Downloads
+                    InputMode::Settings
+                        | InputMode::SpaceManager
+                        | InputMode::Downloads
+                        | InputMode::Library
                 ) {
                     return false;
                 }
@@ -3834,6 +4102,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if state.downloads_open {
         root = root.child(views::downloads_panel::view(state, &palette, win_w, win_h));
+    }
+    if state.library.open {
+        root = root.child(views::library_panel::view(state, &palette, win_w, win_h));
     }
 
     root
@@ -5612,5 +5883,161 @@ mod tests {
         // 5. Closing the Slat clears its DevTools tracking.
         rt.update(|app, _tx| app.close_slat_by_id(focused));
         assert!(!rt.state.devtools_open.contains(&focused));
+    }
+
+    #[test]
+    fn headless_bookmarks_and_history_library_omnibar_and_zero_overflow() {
+        for size in [(1280.0_f32, 800.0_f32), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat-library.db");
+            let cfg_path = tmp.path().join("config.toml");
+            let mut app = make_test_app(&db_path);
+            app.set_config_path(Some(cfg_path));
+            let sid = app.workspace.active_space().focused_slat.unwrap();
+            let _ = app
+                .store
+                .record_visit("https://docs.rs/slat", "Slat Docs", 200);
+            let _ = app
+                .store
+                .record_visit("https://rust-lang.org", "Rust Lang", 300);
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.overflow_warnings().is_empty());
+
+            // Wait until initial MockEngineHost SlatMeta finishes draining, then set URL/title.
+            rt.update(|app, _tx| {
+                if let Some(slat) = app.workspace.slat_mut(sid) {
+                    slat.url = "https://github.com/anomalyco/rune".to_string();
+                    slat.title = "Rune Repo".to_string();
+                }
+            });
+            rt.frame(1.0 / 60.0);
+
+            // 1. Bookmark focused page via Cmd+D, then verify header star reflects state.
+            rt.key(KeyEvent {
+                key: Key::Command('d'),
+                mods: Mods::CMD,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.state
+                    .is_url_bookmarked("https://github.com/anomalyco/rune"),
+                "bookmark missing at {size:?}; notice={:?} mode={:?} urls={:?} focused={:?}",
+                rt.state.status_notice,
+                rt.state.input_mode,
+                rt.state.bookmarked_urls,
+                rt.state.workspace.active_space().focused().map(|s| &s.url),
+            );
+
+            // 2. Omnibar surfaces matching bookmark entry.
+            rt.update(|app, _tx| {
+                app.open_omnibar(OmnibarMode::NavigateCurrent, "rune");
+            });
+            rt.frame(1.0 / 60.0);
+            let entries = crate::views::omnibar::build_entries(&rt.state);
+            assert!(entries.iter().any(|e| matches!(
+                e,
+                crate::views::omnibar::OmnibarEntry::Bookmark { url, .. }
+                    if url == "https://github.com/anomalyco/rune"
+            )));
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "omnibar bookmarks overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+
+            // 3. Open Bookmarks manager via Cmd+Shift+B, export HTML, and switch to History.
+            let cmd_shift = Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::NONE
+            };
+            rt.key(KeyEvent {
+                key: Key::Command('b'),
+                mods: cmd_shift,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.library.open);
+            assert_eq!(rt.state.library.tab, LibraryTab::Bookmarks);
+            assert_eq!(rt.state.input_mode, InputMode::Library);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "library bookmarks overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            rt.click("library-export-html");
+            rt.frame(1.0 / 60.0);
+            let html_path = tmp.path().join("bookmarks.html");
+            assert!(html_path.exists());
+
+            // 4. Switch to History tab via Cmd+Y, delete one URL, then clear all history.
+            rt.key(KeyEvent {
+                key: Key::Command('y'),
+                mods: Mods::CMD,
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.library.tab, LibraryTab::History);
+            let hist_before = rt.state.library_history.len();
+            assert!(hist_before >= 2);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "library history overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            rt.click("library-hist-delete-0");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.library_history.len(), hist_before - 1);
+
+            rt.click("library-clear-history");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.library_history.is_empty());
+
+            // 5. Switch back to Bookmarks tab, delete bookmark, re-import HTML, close modal.
+            rt.click("library-tab-bookmarks");
+            rt.frame(1.0 / 60.0);
+            let bm_id = rt.state.library_bookmarks[0].id;
+            rt.click(&format!("library-bm-delete-{bm_id}"));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.library_bookmarks.is_empty());
+
+            rt.click("library-import-html");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.library_bookmarks.len(), 1);
+
+            // Click header star on Slat (outside modal after closing Library).
+            rt.click("library-panel-close");
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.library.open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            rt.click(&format!("slat-bookmark-{}", sid.0));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                !rt.state
+                    .is_url_bookmarked("https://github.com/anomalyco/rune")
+            );
+
+            // Re-bookmark and verify SQLite persistence across reload.
+            rt.click(&format!("slat-bookmark-{}", sid.0));
+            rt.frame(1.0 / 60.0);
+            drop(rt);
+
+            let reloaded = Store::open(&db_path).unwrap();
+            assert!(
+                reloaded
+                    .is_bookmarked("https://github.com/anomalyco/rune")
+                    .unwrap()
+            );
+        }
     }
 }

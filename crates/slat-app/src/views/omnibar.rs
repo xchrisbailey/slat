@@ -7,6 +7,11 @@ use rune::{Color, El, Family, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text,
 
 #[derive(Debug, Clone)]
 pub enum OmnibarEntry {
+    Bookmark {
+        title: String,
+        url: String,
+        folder: String,
+    },
     History {
         url: String,
         title: String,
@@ -49,6 +54,12 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":theme <system|light|dark>", "Set UI theme"),
             (":downloads", "Open Downloads manager"),
             (":devtools", "Toggle DevTools for focused Slat"),
+            (
+                ":bookmark [folder]",
+                "Toggle or save bookmark for focused page",
+            ),
+            (":bookmarks", "Open Bookmarks manager"),
+            (":history", "Open browsing History manager"),
             (":settings", "Open Slat settings panel"),
             (":help", "Show keybinding cheatsheet"),
         ];
@@ -87,7 +98,18 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
         }
     }
 
+    for bm in &state.omnibar.bookmark_hits {
+        out.push(OmnibarEntry::Bookmark {
+            title: bm.title.clone(),
+            url: bm.url.clone(),
+            folder: bm.folder.clone(),
+        });
+    }
+
     for hit in &state.omnibar.history_hits {
+        if state.omnibar.bookmark_hits.iter().any(|b| b.url == hit.url) {
+            continue;
+        }
         out.push(OmnibarEntry::History {
             url: hit.url.clone(),
             title: hit.title.clone(),
@@ -102,7 +124,7 @@ fn execute_selected(app: &mut SlatApp) -> bool {
     let entries = build_entries(app);
     if let Some(entry) = entries.get(app.omnibar.selected).cloned() {
         match entry {
-            OmnibarEntry::History { url, .. } => {
+            OmnibarEntry::Bookmark { url, .. } | OmnibarEntry::History { url, .. } => {
                 app.submit_omnibar(&url);
                 return true;
             }
@@ -227,6 +249,15 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
     for (idx, entry) in entries.into_iter().enumerate() {
         let is_sel = idx == selected;
         let (kind_tag, primary, secondary) = match &entry {
+            OmnibarEntry::Bookmark { title, url, folder } => (
+                "Bookmark",
+                title.clone(),
+                if folder.is_empty() {
+                    url.clone()
+                } else {
+                    format!("{folder} · {url}")
+                },
+            ),
             OmnibarEntry::History { title, url } => ("History", title.clone(), url.clone()),
             OmnibarEntry::Space { name, count, .. } => {
                 ("Space", name.clone(), format!("{count} slats"))
@@ -265,7 +296,9 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
             item.on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
                 app.omnibar.selected = idx;
                 match &entry_clone {
-                    OmnibarEntry::History { url, .. } => app.submit_omnibar(url),
+                    OmnibarEntry::Bookmark { url, .. } | OmnibarEntry::History { url, .. } => {
+                        app.submit_omnibar(url)
+                    }
                     OmnibarEntry::Space { id, .. } => {
                         app.omnibar.open = false;
                         app.input_mode = slat_core::InputMode::Normal;

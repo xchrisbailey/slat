@@ -149,6 +149,32 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                             .color(palette.fg_muted),
                     )
             }))
+            .child({
+                let starred = state.is_url_bookmarked(&slat.url);
+                el().key(format!("slat-bookmark-{}", sid.0))
+                    .role("button")
+                    .size(22.0, 22.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(palette.surface_hover)
+                    .press_fill(palette.surface_press)
+                    .press_scale(0.94)
+                    .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                        app.toggle_bookmark_for_slat(sid);
+                    })
+                    .child(
+                        text(if starred { "★" } else { "☆" })
+                            .font(compact_style)
+                            .color(if starred {
+                                palette.accent
+                            } else {
+                                palette.fg_subtle
+                            }),
+                    )
+            })
             .child(
                 el().key(format!("slat-key-{}", sid.0))
                     .role("button")

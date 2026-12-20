@@ -19,6 +19,7 @@ pub enum InputMode {
     SpaceManager,
     ContextMenu,
     Downloads,
+    Library,
 }
 
 impl InputMode {
@@ -37,6 +38,7 @@ impl InputMode {
             Self::SpaceManager => "SPACES",
             Self::ContextMenu => "MENU",
             Self::Downloads => "DOWNLOADS",
+            Self::Library => "LIBRARY",
         }
     }
 }
@@ -120,6 +122,9 @@ pub enum Action {
     ToggleShield,
     ToggleDownloads,
     ToggleDevTools,
+    ToggleBookmark,
+    OpenBookmarks,
+    OpenHistory,
     ToggleHelp,
     ToggleSettings,
     Quit,
@@ -200,6 +205,7 @@ impl KeyRouter {
                 | InputMode::SpaceManager
                 | InputMode::ContextMenu
                 | InputMode::Downloads
+                | InputMode::Library
         ) {
             self.pending_prefix = None;
             if key == "Escape" {
@@ -318,6 +324,9 @@ impl KeyRouter {
             ("t", true) => ("reopen_closed_slat_cmd", Action::ReopenClosedSlat),
             ("w", false) => ("close_slat_cmd", Action::CloseSlat),
             ("r", false) => ("reload", Action::Reload),
+            ("d", false) => ("toggle_bookmark", Action::ToggleBookmark),
+            ("b", true) => ("open_bookmarks", Action::OpenBookmarks),
+            ("y", false) => ("open_history", Action::OpenHistory),
             ("f", false) => ("open_find", Action::OpenFind),
             ("i", true) => ("toggle_devtools", Action::ToggleDevTools),
             ("j", true) => ("toggle_downloads", Action::ToggleDownloads),
