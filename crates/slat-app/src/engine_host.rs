@@ -1709,4 +1709,155 @@ mod tests {
         );
         assert_eq!(final_title, "PASS:WEBAUTHN");
     }
+
+    #[test]
+    #[ignore = "requires built Slat Engine.app bundle"]
+    fn live_devtools_open_and_close_without_crash() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let engine_bin = locate_engine_binary()
+            .expect("Slat Engine.app binary must exist for live devtools test");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let html = "<!doctype html><html><head><title>DT</title></head><body><h1>hello</h1></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("devtools-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&filter_dir);
+
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("spawn slat-engine: {e}"))
+        });
+
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .expect("start RealEngineHost");
+
+        let conn_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !host.is_connected() && std::time::Instant::now() < conn_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected(), "slat-engine failed to connect");
+
+        host.send(HostMsg::CreateSlat {
+            slat_id: SlatId(1),
+            url: format!("http://127.0.0.1:{port}/"),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 2.0,
+            container_id: None,
+        });
+
+        let load_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut loaded = false;
+        while std::time::Instant::now() < load_deadline {
+            for ev in host.drain_events() {
+                if matches!(ev, EngineMsg::SlatCrashed { .. }) {
+                    panic!("slat-engine crashed before opening DevTools");
+                }
+                if let EngineMsg::SlatMeta {
+                    slat_id: SlatId(1),
+                    title,
+                    ..
+                } = ev
+                    && title == "DT"
+                {
+                    loaded = true;
+                }
+            }
+            if loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(loaded, "timed out waiting for DT page title");
+
+        host.send(HostMsg::OpenDevTools {
+            slat_id: SlatId(1),
+            inspect_x: Some(40.0),
+            inspect_y: Some(40.0),
+        });
+        let open_until = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < open_until {
+            for ev in host.drain_events() {
+                if let EngineMsg::SlatCrashed { slat_id } = ev {
+                    panic!("slat-engine crashed opening DevTools for {slat_id:?}");
+                }
+            }
+            assert!(
+                host.is_connected(),
+                "slat-engine disconnected after OpenDevTools"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        host.send(HostMsg::CloseDevTools { slat_id: SlatId(1) });
+        let close_until = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < close_until {
+            for ev in host.drain_events() {
+                if let EngineMsg::SlatCrashed { slat_id } = ev {
+                    panic!("slat-engine crashed closing DevTools for {slat_id:?}");
+                }
+            }
+            assert!(
+                host.is_connected(),
+                "slat-engine disconnected after CloseDevTools"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        host.shutdown();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+    }
 }

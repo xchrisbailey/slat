@@ -76,10 +76,30 @@ fn init_ns_application() {
     unsafe {
         let app: Retained<SlatNsApplication> =
             msg_send![SlatNsApplication::class(), sharedApplication];
-        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let _ = mtm;
         let _ = ns_string!("slat-engine");
     }
+}
+
+#[allow(unsafe_code)]
+fn activate_for_devtools() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: Running on the macOS main thread after `init_ns_application`; `SlatNsApplication`
+    // inherits `NSApplication` and activates so the native DevTools window can appear & focus.
+    unsafe {
+        let app: Retained<SlatNsApplication> =
+            msg_send![SlatNsApplication::class(), sharedApplication];
+        let _: () = msg_send![&app, activateIgnoringOtherApps: Bool::YES];
+    }
+}
+
+wrap_client! {
+    struct DevToolsClient {}
+
+    impl Client {}
 }
 
 wrap_browser_process_handler! {
@@ -896,8 +916,15 @@ impl EngineRuntime {
                     let window_info = WindowInfo {
                         size: std::mem::size_of::<WindowInfo>(),
                         window_name: CefString::from(title.as_str()),
+                        bounds: Rect {
+                            x: 120,
+                            y: 120,
+                            width: 1024,
+                            height: 720,
+                        },
                         ..Default::default()
                     };
+                    let mut dt_client = DevToolsClient::new();
                     let settings = BrowserSettings {
                         size: std::mem::size_of::<BrowserSettings>(),
                         ..Default::default()
@@ -908,10 +935,11 @@ impl EngineRuntime {
                     });
                     host.show_dev_tools(
                         Some(&window_info),
-                        None,
+                        Some(&mut dt_client),
                         Some(&settings),
                         inspect_pt.as_ref(),
                     );
+                    activate_for_devtools();
                 }
             }
             HostMsg::CloseDevTools { slat_id } => {
@@ -1130,7 +1158,12 @@ fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc:
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => {
+                        Ok(None) => {
+                            let _ = in_tx.send(HostMsg::Shutdown);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!("slat-engine: IPC recv error: {err}");
                             let _ = in_tx.send(HostMsg::Shutdown);
                             break;
                         }
