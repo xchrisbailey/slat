@@ -409,15 +409,7 @@ impl EngineRuntime {
                 {
                     let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = reg.slats.get_mut(&slat_id) {
-                        let old_px = entry.viewport.expected_pixel_size();
-                        let mut next = SlatViewport::new(width_pt, height_pt, scale);
-                        if next.expected_pixel_size() != old_px {
-                            next.resize_pending = true;
-                            size_changed = true;
-                        } else {
-                            next.resize_pending = entry.viewport.resize_pending;
-                        }
-                        entry.viewport = next;
+                        size_changed = entry.viewport.apply_resize(width_pt, height_pt, scale);
                         entry.visible = visible;
                     }
                 }
@@ -788,7 +780,7 @@ impl EngineRuntime {
         window_info.shared_texture_enabled = 1;
         let browser_settings = BrowserSettings {
             size: std::mem::size_of::<BrowserSettings>(),
-            windowless_frame_rate: 60,
+            windowless_frame_rate: 120,
             ..Default::default()
         };
         let cef_url = CefString::from(url);
@@ -973,7 +965,9 @@ fn main() {
     };
 
     loop {
+        let mut drained = false;
         while let Ok(msg) = in_rx.try_recv() {
+            drained = true;
             if !runtime.handle_host_msg(msg) {
                 quit_message_loop();
                 shutdown();
@@ -981,6 +975,8 @@ fn main() {
             }
         }
         do_message_loop_work();
-        std::thread::sleep(Duration::from_millis(4));
+        if !drained {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

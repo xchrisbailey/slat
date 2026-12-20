@@ -242,6 +242,8 @@ pub fn locate_engine_binary() -> Option<PathBuf> {
     for rel in [
         "target/release/Slat Engine.app/Contents/MacOS/slat-engine",
         "target/debug/Slat Engine.app/Contents/MacOS/slat-engine",
+        "../../target/release/Slat Engine.app/Contents/MacOS/slat-engine",
+        "../../target/debug/Slat Engine.app/Contents/MacOS/slat-engine",
     ] {
         let p = Path::new(rel);
         if p.is_file() {
@@ -1044,5 +1046,161 @@ mod tests {
                 other => panic!("unexpected msg: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires built Slat Engine.app bundle"]
+    fn live_rapid_resize_iosurface_zero_stale_frames() {
+        let engine_bin = locate_engine_binary()
+            .expect("Slat Engine.app binary must exist for live rapid-resize IOSurface test");
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("resize-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&filter_dir);
+
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn slat-engine: {e}"))
+        });
+
+        let boot_start = std::time::Instant::now();
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .expect("start RealEngineHost");
+
+        let conn_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !host.is_connected() && std::time::Instant::now() < conn_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected(), "slat-engine failed to connect");
+
+        let slat_id = SlatId(1);
+        let surface = host.surface_for(slat_id);
+        let observed_sizes = Arc::new(Mutex::new(Vec::<(u64, [u32; 2])>::new()));
+        let obs_clone = Arc::clone(&observed_sizes);
+        let surf_clone = surface.clone();
+        host.set_waker(Arc::new(move || {
+            let rev = surf_clone.revision();
+            if let Some((_, size)) = surf_clone.latest_transfer_and_display_size() {
+                obs_clone.lock().unwrap().push((rev, size));
+            }
+        }));
+
+        // Animated page so Viz produces continuous IOSurface frames across rapid resizes.
+        let html = "<!doctype html><html><body style='margin:0;background:#1e293b'><div id='b' style='width:100vw;height:100vh'></div><script>let n=0;function f(){n++;document.getElementById('b').style.background=(n%2?'#0f172a':'#1e293b');requestAnimationFrame(f);}requestAnimationFrame(f);</script></body></html>";
+        host.send(HostMsg::CreateSlat {
+            slat_id,
+            url: format!("data:text/html,{html}"),
+            width_pt: 600.0,
+            height_pt: 400.0,
+            scale: 2.0,
+        });
+
+        let first_frame_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut initial_latency_ms = None;
+        while std::time::Instant::now() < first_frame_deadline {
+            let _ = host.drain_events();
+            let got = observed_sizes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, [w, h])| w.abs_diff(1200) <= 2 && h.abs_diff(800) <= 2);
+            if got {
+                initial_latency_ms = Some(boot_start.elapsed().as_millis());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cold_ms = initial_latency_ms.expect("timed out waiting for initial 1200x800 IOSurface");
+        println!("[slat-bench] cold-start to first 1200x800 IOSurface frame: {cold_ms} ms");
+
+        // Burst rapid Strip/Tile resizes ending at 800x600@2x (1600x1200).
+        let steps = [
+            (700.0, 450.0),
+            (900.0, 520.0),
+            (520.0, 680.0),
+            (1000.0, 600.0),
+            (640.0, 480.0),
+            (800.0, 600.0),
+        ];
+        for (i, (w, h)) in steps.iter().enumerate() {
+            host.send(HostMsg::SetVisibility {
+                slat_id,
+                visible: true,
+                width_pt: *w,
+                height_pt: *h,
+                scale: 2.0,
+            });
+            if i + 1 < steps.len() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        // Wait until slat-engine converges to (1600, 1200), then observe for 350ms to confirm
+        // zero stale pre-resize frames sneak through afterwards.
+        let mut converged_idx = None;
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < settle_deadline {
+            let _ = host.drain_events();
+            let guard = observed_sizes.lock().unwrap();
+            if let Some(pos) = guard
+                .iter()
+                .rposition(|(_, [w, h])| w.abs_diff(1600) <= 2 && h.abs_diff(1200) <= 2)
+            {
+                converged_idx = Some(pos);
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start_check = converged_idx.expect("timed out waiting for final 1600x1200 IOSurface");
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = host.drain_events();
+
+        let post_resize_sizes: Vec<[u32; 2]> = observed_sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(start_check)
+            .map(|(_, s)| *s)
+            .collect();
+        assert!(
+            !post_resize_sizes.is_empty(),
+            "expected post-resize IOSurface frames"
+        );
+        for [w, h] in &post_resize_sizes {
+            assert!(
+                w.abs_diff(1600) <= 2 && h.abs_diff(1200) <= 2,
+                "stale mismatched IOSurface frame after resize convergence: {w}x{h} (expected 1600x1200); stream={post_resize_sizes:?}"
+            );
+        }
+        println!(
+            "[slat-bench] rapid-resize IOSurface verified ({} post-convergence frames, 0 stale)",
+            post_resize_sizes.len()
+        );
+
+        host.shutdown();
     }
 }

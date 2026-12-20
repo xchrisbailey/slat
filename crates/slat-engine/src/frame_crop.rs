@@ -1,12 +1,14 @@
-//! Transient resize frame crop/filter logic for CEF accelerated OSR paints.
+//! Transient resize frame crop/filter logic and generation tracking for CEF accelerated OSR paints.
 
-/// Desired viewport dimensions and HiDPI scale for a Slat.
+/// Desired viewport dimensions, HiDPI scale, and resize generation for a Slat.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SlatViewport {
     pub width_pt: f32,
     pub height_pt: f32,
     pub scale: f32,
     pub resize_pending: bool,
+    pub resize_generation: u64,
+    pub last_accepted_generation: u64,
 }
 
 impl SlatViewport {
@@ -16,6 +18,24 @@ impl SlatViewport {
             height_pt: sanitize_positive(height_pt, 1.0),
             scale: sanitize_positive(scale, 1.0),
             resize_pending: false,
+            resize_generation: 0,
+            last_accepted_generation: 0,
+        }
+    }
+
+    /// Updates target viewport geometry, incrementing `resize_generation` and marking
+    /// `resize_pending` whenever the backing pixel size changes.
+    pub fn apply_resize(&mut self, width_pt: f32, height_pt: f32, scale: f32) -> bool {
+        let prev_px = self.expected_pixel_size();
+        self.width_pt = sanitize_positive(width_pt, 1.0);
+        self.height_pt = sanitize_positive(height_pt, 1.0);
+        self.scale = sanitize_positive(scale, 1.0);
+        if self.expected_pixel_size() != prev_px {
+            self.resize_generation = self.resize_generation.saturating_add(1);
+            self.resize_pending = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -53,22 +73,35 @@ fn sanitize_positive(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Evaluates whether an incoming `IOSurface` frame of `actual_px` should be forwarded
-/// given `viewport`, cropping minor 1–2 px HiDPI rounding excess or dropping stale pre-resize frames.
-pub fn evaluate_accelerated_frame(viewport: SlatViewport, actual_px: (u32, u32)) -> FrameDecision {
-    let (actual_w, actual_h) = actual_px;
-    if actual_w == 0 || actual_h == 0 {
+fn within_tolerance((aw, ah): (u32, u32), (ew, eh): (u32, u32)) -> bool {
+    aw.abs_diff(ew) <= 2 && ah.abs_diff(eh) <= 2
+}
+
+/// Evaluates whether an incoming `IOSurface` frame of `coded_px` and optional `content_px` should
+/// be forwarded given `viewport`, dropping stale or letterboxed pre-resize frames.
+pub fn evaluate_accelerated_frame_with_content(
+    viewport: SlatViewport,
+    coded_px: (u32, u32),
+    content_px: Option<(u32, u32)>,
+) -> FrameDecision {
+    let (coded_w, coded_h) = coded_px;
+    if coded_w == 0 || coded_h == 0 {
         return FrameDecision::DropTransientMismatch;
     }
 
-    let (exp_w, exp_h) = viewport.expected_pixel_size();
-    let dw = actual_w.abs_diff(exp_w);
-    let dh = actual_h.abs_diff(exp_h);
+    let exp = viewport.expected_pixel_size();
+    let effective = match content_px {
+        Some((cw, ch)) if cw > 0 && ch > 0 => (cw, ch),
+        _ => (coded_w, coded_h),
+    };
 
-    if dw <= 2 && dh <= 2 {
+    let coded_matches = within_tolerance((coded_w, coded_h), exp);
+    let content_matches = within_tolerance(effective, exp);
+
+    if coded_matches && content_matches {
         return FrameDecision::Accept {
-            width: actual_w.min(exp_w),
-            height: actual_h.min(exp_h),
+            width: coded_w.min(exp.0),
+            height: coded_h.min(exp.1),
             clear_resize_pending: true,
         };
     }
@@ -77,13 +110,18 @@ pub fn evaluate_accelerated_frame(viewport: SlatViewport, actual_px: (u32, u32))
         return FrameDecision::DropTransientMismatch;
     }
 
-    // Outside an active resize transition, clamp to the smaller extent if slightly oversized,
-    // or accept exact actual dimensions when CEF resized autonomously.
+    // Outside an active resize transition, clamp slightly oversized dimensions cleanly.
     FrameDecision::Accept {
-        width: actual_w.min(exp_w.max(actual_w)),
-        height: actual_h.min(exp_h.max(actual_h)),
+        width: coded_w.min(exp.0.max(coded_w)),
+        height: coded_h.min(exp.1.max(coded_h)),
         clear_resize_pending: false,
     }
+}
+
+/// Evaluates whether an incoming `IOSurface` frame of `actual_px` should be forwarded
+/// given `viewport`, cropping minor 1–2 px HiDPI rounding excess or dropping stale pre-resize frames.
+pub fn evaluate_accelerated_frame(viewport: SlatViewport, actual_px: (u32, u32)) -> FrameDecision {
+    evaluate_accelerated_frame_with_content(viewport, actual_px, None)
 }
 
 #[cfg(test)]
@@ -92,13 +130,12 @@ mod tests {
 
     #[test]
     fn exact_and_one_px_rounding_frames_are_accepted() {
-        let vp = SlatViewport {
-            width_pt: 800.0,
-            height_pt: 600.0,
-            scale: 2.0,
-            resize_pending: true,
-        };
+        let mut vp = SlatViewport::new(600.0, 400.0, 2.0);
+        assert!(vp.apply_resize(800.0, 600.0, 2.0));
+        assert_eq!(vp.resize_generation, 1);
+        assert!(vp.resize_pending);
         assert_eq!(vp.expected_pixel_size(), (1600, 1200));
+
         assert_eq!(
             evaluate_accelerated_frame(vp, (1600, 1200)),
             FrameDecision::Accept {
@@ -118,20 +155,24 @@ mod tests {
     }
 
     #[test]
-    fn transient_mismatch_is_dropped_while_resize_pending() {
-        let vp = SlatViewport {
-            width_pt: 1000.0,
-            height_pt: 700.0,
-            scale: 2.0,
-            resize_pending: true,
-        };
+    fn transient_and_letterboxed_mismatch_are_dropped_while_resize_pending() {
+        let mut vp = SlatViewport::new(800.0, 600.0, 2.0);
+        assert!(vp.apply_resize(1000.0, 700.0, 2.0));
+        assert_eq!(vp.resize_generation, 1);
         assert_eq!(
             evaluate_accelerated_frame(vp, (1600, 1200)),
+            FrameDecision::DropTransientMismatch
+        );
+        assert_eq!(
+            evaluate_accelerated_frame_with_content(vp, (2000, 1400), Some((1600, 1200))),
             FrameDecision::DropTransientMismatch
         );
         assert_eq!(
             evaluate_accelerated_frame(vp, (0, 1200)),
             FrameDecision::DropTransientMismatch
         );
+        // Same-size SetVisibility does not increment generation.
+        assert!(!vp.apply_resize(1000.0, 700.0, 2.0));
+        assert_eq!(vp.resize_generation, 1);
     }
 }

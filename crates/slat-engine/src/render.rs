@@ -1,7 +1,7 @@
 //! Multi-slat OSR RenderHandler, DisplayHandler, FindHandler, and DownloadHandler.
 
 use crate::bridge::MsgSink;
-use crate::frame_crop::{FrameDecision, SlatViewport, evaluate_accelerated_frame};
+use crate::frame_crop::{FrameDecision, SlatViewport, evaluate_accelerated_frame_with_content};
 use crate::mach_tx::MachTransmitter;
 use cef::*;
 use slat_ipc::{CursorKind, EngineMsg, SlatId};
@@ -154,24 +154,30 @@ wrap_render_handler! {
                 }
                 let coded_w = info.extra.coded_size.width.max(0) as u32;
                 let coded_h = info.extra.coded_size.height.max(0) as u32;
-                let (actual_w, actual_h) = if coded_w > 0 && coded_h > 0 {
+                let coded_px = if coded_w > 0 && coded_h > 0 {
                     (coded_w, coded_h)
                 } else {
-                    let cw = info.extra.content_rect.width.max(0) as u32;
-                    let ch = info.extra.content_rect.height.max(0) as u32;
-                    if cw > 0 && ch > 0 {
-                        (cw, ch)
-                    } else {
-                        entry.viewport.expected_pixel_size()
-                    }
+                    entry.viewport.expected_pixel_size()
                 };
-                let decision = evaluate_accelerated_frame(entry.viewport, (actual_w, actual_h));
+                let cw = info.extra.content_rect.width.max(0) as u32;
+                let ch = info.extra.content_rect.height.max(0) as u32;
+                let content_px = if cw > 0 && ch > 0 {
+                    Some((cw, ch))
+                } else {
+                    None
+                };
+                let decision = evaluate_accelerated_frame_with_content(
+                    entry.viewport,
+                    coded_px,
+                    content_px,
+                );
                 if let FrameDecision::Accept {
                     clear_resize_pending: true,
                     ..
                 } = decision
                 {
                     entry.viewport.resize_pending = false;
+                    entry.viewport.last_accepted_generation = entry.viewport.resize_generation;
                 }
                 (decision, entry.viewport.scale_x100(), guard.mach_tx.clone())
             };
