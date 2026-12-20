@@ -145,6 +145,7 @@ pub struct SlatApp {
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
     pub deadbolt_picker: DeadboltPickerState,
+    pub help_open: bool,
     pub save_banner: Option<SaveLoginBanner>,
     pub login_forms: HashMap<SlatId, LoginFormContext>,
     pub target_strip_scroll_x: f32,
@@ -201,6 +202,7 @@ impl SlatApp {
             hint_session: None,
             hint_new_slat_pending: false,
             deadbolt_picker: DeadboltPickerState::default(),
+            help_open: false,
             save_banner: None,
             login_forms: HashMap::new(),
             target_strip_scroll_x,
@@ -446,6 +448,7 @@ impl SlatApp {
     }
 
     pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
+        self.help_open = false;
         self.omnibar.open = true;
         self.omnibar.mode = mode;
         self.omnibar.query = TextEdit::new(prefill);
@@ -646,6 +649,7 @@ impl SlatApp {
                     self.status_notice = Some(format!("Theme: {mode:?}"));
                 }
             }
+            "help" | "keys" => self.open_help(),
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
             }
@@ -815,6 +819,7 @@ impl SlatApp {
             }
             Action::EnterHintMode { new_slat } => {
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
+                    self.help_open = false;
                     self.hint_session = None;
                     self.hint_new_slat_pending = new_slat;
                     self.input_mode = InputMode::Hint;
@@ -822,6 +827,7 @@ impl SlatApp {
                 }
             }
             Action::EnterPassThrough => {
+                self.help_open = false;
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
@@ -829,11 +835,13 @@ impl SlatApp {
                     || self.find_bar.open
                     || self.hint_session.is_some()
                     || self.deadbolt_picker.open
+                    || self.help_open
                     || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
                 self.hint_session = None;
                 self.deadbolt_picker.open = false;
+                self.help_open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
                     if !had_chrome_mode {
@@ -853,11 +861,15 @@ impl SlatApp {
                 self.input_mode = InputMode::Normal;
             }
             Action::OpenFind => {
+                self.help_open = false;
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
             Action::OpenDeadboltPicker => {
                 self.open_deadbolt_picker();
+            }
+            Action::ToggleHelp => {
+                self.toggle_help();
             }
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 if let Some(slat) = self.workspace.active_space_mut().focused_mut() {
@@ -1076,6 +1088,7 @@ impl SlatApp {
         let Some(slat_id) = self.workspace.active_space().focused_slat else {
             return;
         };
+        self.help_open = false;
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1099,6 +1112,30 @@ impl SlatApp {
         self.deadbolt_picker.open = false;
         if self.input_mode == InputMode::DeadboltPicker {
             self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn open_help(&mut self) {
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = true;
+        self.input_mode = InputMode::Help;
+    }
+
+    pub fn close_help(&mut self) {
+        self.help_open = false;
+        if self.input_mode == InputMode::Help {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn toggle_help(&mut self) {
+        if self.help_open {
+            self.close_help();
+        } else {
+            self.open_help();
         }
     }
 
@@ -1528,6 +1565,20 @@ impl SlatApp {
         }
     }
 
+    fn handle_help_key(&mut self, ev: &KeyEvent) -> bool {
+        match &ev.key {
+            Key::Escape => {
+                self.close_help();
+                true
+            }
+            Key::Text(s) if s == "?" || s == "q" => {
+                self.close_help();
+                true
+            }
+            _ => true,
+        }
+    }
+
     pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let stroke = rune_key_to_stroke(ev);
         let page_focused = self
@@ -1536,11 +1587,12 @@ impl SlatApp {
             .focused()
             .is_some_and(|s| s.input_focused);
 
-        // Cmd chords always preempt modal overlays (Hint, DeadboltPicker, etc.).
+        // Cmd chords always preempt modal overlays (Hint, DeadboltPicker, Help, etc.).
         if !stroke.modifiers.cmd {
             match self.input_mode {
                 InputMode::Hint => return self.handle_hint_key(ev),
                 InputMode::DeadboltPicker => return self.handle_deadbolt_picker_key(ev),
+                InputMode::Help => return self.handle_help_key(ev),
                 _ => {}
             }
         }
@@ -1690,6 +1742,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     }
     if !state.downloads.is_empty() {
         root = root.child(views::downloads_toast::view(state, &palette));
+    }
+    if state.help_open {
+        root = root.child(views::help_overlay::view(&palette, win_w, win_h));
     }
 
     root
@@ -1980,5 +2035,65 @@ mod tests {
         }
         assert!(rt.state.save_banner.is_some());
         assert!(rt.overflow_warnings().is_empty());
+    }
+
+    #[test]
+    fn headless_help_cheatsheet_zero_overflow_wide_and_narrow() {
+        for size in [(1280.0, 800.0), (720.0, 480.0)] {
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join("slat.db");
+            let app_state = make_test_app(&db_path);
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app_state)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            rt.key(KeyEvent {
+                key: Key::Text("?".to_string()),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::NONE
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.help_open);
+            assert_eq!(rt.state.input_mode, InputMode::Help);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "help overlay overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // `?` again closes the overlay back to Normal.
+            rt.key(KeyEvent {
+                key: Key::Text("?".to_string()),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::NONE
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.help_open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+            // `:help` opens it and `Escape` closes it.
+            rt.update(|app, _tx| app.submit_omnibar(":help"));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.help_open);
+            assert_eq!(rt.state.input_mode, InputMode::Help);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "help overlay via :help overflow at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.help_open);
+            assert_eq!(rt.state.input_mode, InputMode::Normal);
+        }
     }
 }

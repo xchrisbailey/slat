@@ -38,11 +38,16 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
         let commands = [
             (":space new <name>", "Create a new Space"),
             (":space rename <name>", "Rename active Space"),
+            (
+                ":space container <shared|name>",
+                "Set Space cookie container",
+            ),
             (":tile", "Switch active Space to Tile mode"),
             (":strip", "Switch active Space to Strip mode"),
             (":shield", "Toggle adblock shield for current site"),
             (":update-filters", "Reload local filter lists"),
             (":theme <system|light|dark>", "Set UI theme"),
+            (":help", "Show keybinding cheatsheet"),
         ];
         for (cmd, desc) in commands {
             if q_lower == ":" || cmd.contains(&q_lower) {

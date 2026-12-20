@@ -445,6 +445,47 @@ pub fn run_all() -> Result<(), String> {
         });
         rt.frame(1.0 / 60.0);
         assert_no_overflow(&rt, "omnibar commands :shield/:theme/:space container")?;
+
+        // Help cheatsheet via `?`, toggle off, reopen via `:help`, and close via `Esc`.
+        press_key(
+            &mut rt,
+            Key::Text("?".to_string()),
+            Mods {
+                shift: true,
+                ..Mods::NONE
+            },
+            "open help cheatsheet with ?",
+        )?;
+        if !rt.state.help_open || rt.state.input_mode != InputMode::Help {
+            return Err("expected ? to open keybinding cheatsheet".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Text("?".to_string()),
+            Mods {
+                shift: true,
+                ..Mods::NONE
+            },
+            "close help cheatsheet with ?",
+        )?;
+        if rt.state.help_open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected second ? to close keybinding cheatsheet".to_string());
+        }
+        rt.update(|app, _tx| app.submit_omnibar(":help"));
+        rt.frame(1.0 / 60.0);
+        assert_no_overflow(&rt, "help cheatsheet via :help")?;
+        if !rt.state.help_open || rt.state.input_mode != InputMode::Help {
+            return Err("expected :help to open keybinding cheatsheet".to_string());
+        }
+        press_key(
+            &mut rt,
+            Key::Escape,
+            Mods::NONE,
+            "Esc closes help cheatsheet",
+        )?;
+        if rt.state.help_open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Esc to close keybinding cheatsheet".to_string());
+        }
         if rt.state.workspace.active_space().container.isolated_id() != Some("work") {
             return Err("expected :space container work to isolate active Space".to_string());
         }

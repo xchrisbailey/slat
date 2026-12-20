@@ -13,6 +13,7 @@ pub enum InputMode {
     Omnibar,
     Find,
     DeadboltPicker,
+    Help,
 }
 
 impl InputMode {
@@ -25,6 +26,7 @@ impl InputMode {
             Self::Omnibar => "OMNIBAR",
             Self::Find => "FIND",
             Self::DeadboltPicker => "DEADBOLT",
+            Self::Help => "HELP",
         }
     }
 }
@@ -106,6 +108,7 @@ pub enum Action {
     ZoomOut,
     ZoomReset,
     ToggleShield,
+    ToggleHelp,
     Quit,
 }
 
@@ -167,14 +170,21 @@ impl KeyRouter {
             return RouteOutcome::ForwardToPage;
         }
 
-        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker) handle their own non-Cmd input.
+        // Modal overlays (Hint, Omnibar, Find, DeadboltPicker, Help) handle their own non-Cmd input.
         if matches!(
             mode,
-            InputMode::Hint | InputMode::Omnibar | InputMode::Find | InputMode::DeadboltPicker
+            InputMode::Hint
+                | InputMode::Omnibar
+                | InputMode::Find
+                | InputMode::DeadboltPicker
+                | InputMode::Help
         ) {
             self.pending_prefix = None;
             if key == "Escape" {
                 return RouteOutcome::Action(Action::ExitToNormal);
+            }
+            if mode == InputMode::Help && key == "?" {
+                return RouteOutcome::Action(Action::ToggleHelp);
             }
             return RouteOutcome::Ignore;
         }
@@ -253,6 +263,7 @@ impl KeyRouter {
             "f" => RouteOutcome::Action(Action::EnterHintMode { new_slat: false }),
             "F" => RouteOutcome::Action(Action::EnterHintMode { new_slat: true }),
             "i" => RouteOutcome::Action(Action::EnterPassThrough),
+            "?" => RouteOutcome::Action(Action::ToggleHelp),
             "Escape" => RouteOutcome::Action(Action::ExitToNormal),
             _ => RouteOutcome::ForwardToPage,
         }
@@ -270,6 +281,7 @@ impl KeyRouter {
             ("r", false) => Some(Action::Reload),
             ("f", false) => Some(Action::OpenFind),
             ("p", true) => Some(Action::OpenDeadboltPicker),
+            ("?", _) | ("/", true) => Some(Action::ToggleHelp),
             ("[", false) => Some(Action::FocusSlatDelta(-1)),
             ("]", false) => Some(Action::FocusSlatDelta(1)),
             ("{", true) | ("[", true) => Some(Action::MoveSlatDelta(-1)),
@@ -384,6 +396,47 @@ mod tests {
         assert_eq!(
             router.route(InputMode::WebInput, true, &KeyStroke::bare("Escape")),
             RouteOutcome::Action(Action::BlurPageInput)
+        );
+    }
+
+    #[test]
+    fn help_cheatsheet_key_routing() {
+        let mut router = KeyRouter::default();
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::bare("?")),
+            RouteOutcome::Action(Action::ToggleHelp)
+        );
+        assert_eq!(
+            router.route(InputMode::WebInput, false, &KeyStroke::bare("?")),
+            RouteOutcome::ForwardToPage
+        );
+        assert_eq!(
+            router.route(InputMode::Normal, true, &KeyStroke::bare("?")),
+            RouteOutcome::ForwardToPage
+        );
+        assert_eq!(
+            router.route(InputMode::PassThrough, false, &KeyStroke::bare("?")),
+            RouteOutcome::ForwardToPage
+        );
+        assert_eq!(
+            router.route(InputMode::WebInput, true, &KeyStroke::cmd("?")),
+            RouteOutcome::Action(Action::ToggleHelp)
+        );
+        assert_eq!(
+            router.route(InputMode::PassThrough, false, &KeyStroke::cmd_shift("/")),
+            RouteOutcome::Action(Action::ToggleHelp)
+        );
+        assert_eq!(
+            router.route(InputMode::Help, false, &KeyStroke::bare("Escape")),
+            RouteOutcome::Action(Action::ExitToNormal)
+        );
+        assert_eq!(
+            router.route(InputMode::Help, false, &KeyStroke::bare("?")),
+            RouteOutcome::Action(Action::ToggleHelp)
+        );
+        assert_eq!(
+            router.route(InputMode::Help, false, &KeyStroke::bare("j")),
+            RouteOutcome::Ignore
         );
     }
 }

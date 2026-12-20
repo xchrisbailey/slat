@@ -35,6 +35,7 @@ impl KeymapOverrides {
             "enter_pass_through" => Some(Action::EnterPassThrough),
             "reload" => Some(Action::Reload),
             "toggle_shield" => Some(Action::ToggleShield),
+            "toggle_help" => Some(Action::ToggleHelp),
             _ => None,
         }
     }
