@@ -37,6 +37,9 @@ fn main() -> ExitCode {
     handle.update(move |state, _tx| {
         state.app_handle = Some(h_clone);
     });
+    if let Err(err) = slat_app::install_app_icon() {
+        eprintln!("slat-app: failed to set app icon: {err}");
+    }
     app.run();
     ExitCode::SUCCESS
 }

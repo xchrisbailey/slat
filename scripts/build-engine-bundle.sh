@@ -10,6 +10,7 @@ OUT_DIR="${SLAT_ENGINE_BUNDLE_OUT:-$ROOT_DIR/target/$PROFILE}"
 APP_DIR="$OUT_DIR/$APP_NAME"
 VERSION="158.0.7"
 BUNDLE_ID="dev.slat.engine"
+ICON_SRC="$ROOT_DIR/crates/slat-app/assets/icons/AppIcon.icns"
 
 RELEASE_ENV="$ROOT_DIR/scripts/cef-release.env"
 
@@ -132,6 +133,11 @@ write_plist() {
   local plist_path="$1"
   local exe_name="$2"
   local bundle_id="$3"
+  local icon_name="${4:-}"
+  local icon_entry=""
+  if [[ -n "$icon_name" ]]; then
+    icon_entry=$'\n\t<key>CFBundleIconFile</key>\n\t<string>'"$icon_name"$'</string>'
+  fi
   cat >"$plist_path" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -142,7 +148,7 @@ write_plist() {
 	<key>CFBundleDisplayName</key>
 	<string>$exe_name</string>
 	<key>CFBundleExecutable</key>
-	<string>$exe_name</string>
+	<string>$exe_name</string>${icon_entry}
 	<key>CFBundleIdentifier</key>
 	<string>$bundle_id</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -178,7 +184,12 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Conte
 
 cp "$MAIN_BIN" "$APP_DIR/Contents/MacOS/slat-engine"
 chmod +x "$APP_DIR/Contents/MacOS/slat-engine"
-write_plist "$APP_DIR/Contents/Info.plist" "slat-engine" "$BUNDLE_ID"
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$APP_DIR/Contents/Resources/AppIcon.icns"
+  write_plist "$APP_DIR/Contents/Info.plist" "slat-engine" "$BUNDLE_ID" "AppIcon"
+else
+  write_plist "$APP_DIR/Contents/Info.plist" "slat-engine" "$BUNDLE_ID"
+fi
 
 FRAMEWORK_DST="$APP_DIR/Contents/Frameworks/Chromium Embedded Framework.framework"
 cp -R "$FRAMEWORK_SRC" "$FRAMEWORK_DST"

@@ -3593,6 +3593,14 @@ mod tests {
     }
 
     #[test]
+    fn app_icon_icns_is_valid_and_accepted_by_rune() {
+        assert!(crate::APP_ICON_ICNS.starts_with(b"icns"));
+        assert!(crate::APP_ICON_ICNS.len() > 1024);
+        assert!(crate::install_app_icon().is_ok());
+        let _ = rune::set_app_icon_choice(rune::AppIcon::Bundle);
+    }
+
+    #[test]
     fn passkey_create_accepts_direct_attestation_and_opens_modal() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("slat-passkey-direct.db");
