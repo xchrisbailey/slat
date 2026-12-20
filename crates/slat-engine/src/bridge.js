@@ -236,4 +236,5 @@
   } else {
     scanLoginForms();
   }
+  reportFocus();
 })();

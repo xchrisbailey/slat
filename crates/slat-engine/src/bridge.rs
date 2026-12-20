@@ -114,6 +114,16 @@ pub fn parse_binding_payload(
     }
 }
 
+/// Builds a CDP `Runtime.enable` JSON command so `Runtime.bindingCalled` events are delivered.
+pub fn cdp_runtime_enable_command(id: i32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "id": id,
+        "method": "Runtime.enable",
+        "params": {}
+    }))
+    .unwrap_or_default()
+}
+
 /// Builds a CDP `Runtime.addBinding` JSON command.
 pub fn cdp_add_binding_command(id: i32, binding_name: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
@@ -245,8 +255,9 @@ pub fn install_isolated_world_for_frame(
     let Some(host) = browser.host() else {
         return;
     };
-    let (bind_id, world_id) = {
+    let (enable_id, bind_id, world_id) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let enable_id = guard.alloc_cdp_id();
         let bind_id = guard.alloc_cdp_id();
         let world_id = guard.alloc_cdp_id();
         guard.register_pending_world(
@@ -258,8 +269,11 @@ pub fn install_isolated_world_for_frame(
                 cosmetic_css,
             },
         );
-        (bind_id, world_id)
+        (enable_id, bind_id, world_id)
     };
+
+    let enable_runtime = cdp_runtime_enable_command(enable_id);
+    let _ = host.send_dev_tools_message(Some(&enable_runtime));
 
     let add_binding = cdp_add_binding_command(bind_id, BRIDGE_BINDING_NAME);
     let _ = host.send_dev_tools_message(Some(&add_binding));

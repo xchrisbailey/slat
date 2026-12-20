@@ -1,6 +1,8 @@
 //! Top-level `SlatApp` state, action dispatch, persistence, and Rune `AppSpec`.
 
-use crate::engine_host::{EngineBackend, RealEngineHost, key_event_to_host_msg, rune_mods_to_ipc};
+use crate::engine_host::{
+    EngineBackend, RealEngineHost, escape_key_host_msg, key_event_to_host_msg, rune_mods_to_ipc,
+};
 use crate::theme::{ThemePalette, color_scheme_of};
 use crate::views;
 use crate::views::deadbolt_ui::{DeadboltPickerState, SaveLoginBanner};
@@ -254,6 +256,12 @@ impl SlatApp {
             self.create_slat_in_engine(slat_id, &url, vw, vh, scale);
         }
         self.sync_visibility(vw, vh, scale);
+        if let Some(slat_id) = self.workspace.active_space().focused_slat {
+            self.engine.send(HostMsg::FocusSlat {
+                slat_id,
+                focused: true,
+            });
+        }
     }
 
     fn create_slat_in_engine(&mut self, slat_id: SlatId, url: &str, vw: f32, vh: f32, scale: f32) {
@@ -751,17 +759,26 @@ impl SlatApp {
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
+                let had_chrome_mode = self.omnibar.open
+                    || self.find_bar.open
+                    || self.hint_session.is_some()
+                    || self.deadbolt_picker.open
+                    || self.input_mode != InputMode::Normal;
                 self.omnibar.open = false;
                 self.find_bar.open = false;
                 self.hint_session = None;
                 self.deadbolt_picker.open = false;
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
                     self.engine.send(HostMsg::StopFind { slat_id });
+                    if !had_chrome_mode {
+                        self.engine.send(escape_key_host_msg(slat_id));
+                    }
                 }
                 self.input_mode = InputMode::Normal;
             }
             Action::BlurPageInput => {
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
+                    self.engine.send(escape_key_host_msg(slat_id));
                     if let Some(slat) = self.workspace.slat_mut(slat_id) {
                         slat.input_focused = false;
                     }

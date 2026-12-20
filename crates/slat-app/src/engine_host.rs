@@ -78,14 +78,58 @@ pub fn wheel_event_to_host_msg(slat_id: SlatId, ev: WheelEvent) -> HostMsg {
     }
 }
 
+/// Maps an ASCII character to its Windows virtual-key (`VK_*`) code expected by CEF.
+pub fn char_to_windows_vk(ch: char) -> u32 {
+    match ch {
+        'a'..='z' => ch.to_ascii_uppercase() as u32,
+        'A'..='Z' | '0'..='9' | ' ' => ch as u32,
+        '!' => b'1' as u32,
+        '@' => b'2' as u32,
+        '#' => b'3' as u32,
+        '$' => b'4' as u32,
+        '%' => b'5' as u32,
+        '^' => b'6' as u32,
+        '&' => b'7' as u32,
+        '*' => b'8' as u32,
+        '(' => b'9' as u32,
+        ')' => b'0' as u32,
+        ';' | ':' => 0xBA,
+        '=' | '+' => 0xBB,
+        ',' | '<' => 0xBC,
+        '-' | '_' => 0xBD,
+        '.' | '>' => 0xBE,
+        '/' | '?' => 0xBF,
+        '`' | '~' => 0xC0,
+        '[' | '{' => 0xDB,
+        '\\' | '|' => 0xDC,
+        ']' | '}' => 0xDD,
+        '\'' | '"' => 0xDE,
+        _ => ch as u32,
+    }
+}
+
+/// Builds a synthetic `Escape` key event for `slat_id` (e.g. closing web modals/search bars).
+pub fn escape_key_host_msg(slat_id: SlatId) -> HostMsg {
+    HostMsg::KeyEvent {
+        slat_id,
+        kind: KeyEventKind::KeyDown,
+        key: "Escape".to_string(),
+        text: None,
+        key_code: 0x1B,
+        native_key_code: 53,
+        modifiers: Modifiers::default(),
+        is_repeat: false,
+    }
+}
+
 /// Translates a Rune `KeyEvent` into a `HostMsg::KeyEvent` for Pass-through / WebInput forwarding.
 pub fn key_event_to_host_msg(slat_id: SlatId, ev: &KeyEvent) -> HostMsg {
     let (key_name, text, key_code) = match &ev.key {
         Key::Text(s) => {
-            let code = s.chars().next().map(|c| c as u32).unwrap_or(0);
+            let code = s.chars().next().map(char_to_windows_vk).unwrap_or(0);
             (s.clone(), Some(s.clone()), code)
         }
-        Key::Command(c) => (c.to_string(), None, *c as u32),
+        Key::Command(c) => (c.to_string(), None, char_to_windows_vk(*c)),
         Key::Enter => ("Enter".to_string(), Some("\r".to_string()), 0x0D),
         Key::Backspace => ("Backspace".to_string(), None, 0x08),
         Key::Delete => ("Delete".to_string(), None, 0x2E),

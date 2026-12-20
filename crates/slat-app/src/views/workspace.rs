@@ -1,12 +1,12 @@
 //! Strip & adaptive Tile spatial workspace canvas with zero-copy `El::native_surface`.
 
-use crate::engine_host::{pointer_event_to_host_msg, wheel_event_to_host_msg};
+use crate::engine_host::{pointer_event_to_host_msg, rune_mods_to_ipc, wheel_event_to_host_msg};
 use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
 use crate::views::{deadbolt_ui, hint_overlay};
 use rune::{
-    Align, Color, El, Family, MagnifyEvent, Mods, PointerEvent, SurfaceFit, TextStyle, Tx,
-    WheelEvent, col, el, row, text,
+    Align, Color, Drag, El, Family, MagnifyEvent, Mods, Phase, PointerEvent, SurfaceFit, TextStyle,
+    Tx, WheelEvent, col, el, row, text,
 };
 use slat_core::{Action, InputMode, LayoutMode, SlatId, SlatRect};
 use slat_ipc::HostMsg;
@@ -247,35 +247,70 @@ fn build_surface_view(
         .h_full()
         .fill(Color::TRANSPARENT)
         .on_pointer_move_local(move |app: &mut SlatApp, ev: PointerEvent, _tx: &mut Tx| {
+            let button = ev.pressing.then_some(MouseButton::Left);
             app.engine.send(pointer_event_to_host_msg(
                 sid,
                 PointerEventKind::Move,
                 ev,
-                None,
+                button,
                 0,
                 Mods::NONE,
             ));
         })
-        .on_press_with(Mods::NONE, move |app: &mut SlatApp, _tx: &mut Tx| {
+        .on_drag(move |app: &mut SlatApp, drag: &mut Drag, _tx: &mut Tx| {
+            let kind = match drag.phase {
+                Phase::Down => {
+                    app.focus_slat(sid);
+                    PointerEventKind::Down
+                }
+                Phase::Move => PointerEventKind::Move,
+                Phase::Up => PointerEventKind::Up,
+            };
+            app.engine.send(HostMsg::PointerEvent {
+                slat_id: sid,
+                kind,
+                x: drag.x.max(0.0),
+                y: drag.y.max(0.0),
+                button: Some(MouseButton::Left),
+                click_count: drag.clicks.max(1),
+                modifiers: rune_mods_to_ipc(drag.press_mods),
+            });
+        })
+        .on_secondary_press_local(move |app: &mut SlatApp, ev: PointerEvent, _tx: &mut Tx| {
             app.focus_slat(sid);
+            let x = ev.x.max(0.0);
+            let y = ev.y.max(0.0);
             app.engine.send(HostMsg::PointerEvent {
                 slat_id: sid,
                 kind: PointerEventKind::Down,
-                x: 10.0,
-                y: 10.0,
-                button: Some(MouseButton::Left),
+                x,
+                y,
+                button: Some(MouseButton::Right),
                 click_count: 1,
                 modifiers: slat_core::Modifiers::default(),
             });
             app.engine.send(HostMsg::PointerEvent {
                 slat_id: sid,
                 kind: PointerEventKind::Up,
-                x: 10.0,
-                y: 10.0,
-                button: Some(MouseButton::Left),
+                x,
+                y,
+                button: Some(MouseButton::Right),
                 click_count: 1,
                 modifiers: slat_core::Modifiers::default(),
             });
+        })
+        .on_hover_change(move |app: &mut SlatApp, inside: bool, _tx: &mut Tx| {
+            if !inside {
+                app.engine.send(HostMsg::PointerEvent {
+                    slat_id: sid,
+                    kind: PointerEventKind::Leave,
+                    x: 0.0,
+                    y: 0.0,
+                    button: None,
+                    click_count: 0,
+                    modifiers: slat_core::Modifiers::default(),
+                });
+            }
         })
         .on_wheel(move |app: &mut SlatApp, ev: WheelEvent, _tx: &mut Tx| {
             if app.workspace.active_space().layout_mode == LayoutMode::Strip

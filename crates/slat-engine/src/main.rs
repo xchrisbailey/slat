@@ -409,10 +409,18 @@ impl EngineRuntime {
                 modifiers,
             } => {
                 if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
+                    let mut event_mods = cef_modifiers(modifiers);
+                    if let Some(b) = button {
+                        event_mods |= match b {
+                            MouseButton::Left => 1 << 4,
+                            MouseButton::Middle => 1 << 5,
+                            MouseButton::Right => 1 << 6,
+                        };
+                    }
                     let event = MouseEvent {
                         x: x.round() as i32,
                         y: y.round() as i32,
-                        modifiers: cef_modifiers(modifiers),
+                        modifiers: event_mods,
                     };
                     let btn = match button.unwrap_or(MouseButton::Left) {
                         MouseButton::Left => MouseButtonType::LEFT,
@@ -422,12 +430,15 @@ impl EngineRuntime {
                     match kind {
                         PointerEventKind::Move => host.send_mouse_move_event(Some(&event), 0),
                         PointerEventKind::Leave => host.send_mouse_move_event(Some(&event), 1),
-                        PointerEventKind::Down => host.send_mouse_click_event(
-                            Some(&event),
-                            btn,
-                            0,
-                            click_count.max(1) as i32,
-                        ),
+                        PointerEventKind::Down => {
+                            host.set_focus(1);
+                            host.send_mouse_click_event(
+                                Some(&event),
+                                btn,
+                                0,
+                                click_count.max(1) as i32,
+                            );
+                        }
                         PointerEventKind::Up => host.send_mouse_click_event(
                             Some(&event),
                             btn,
@@ -466,31 +477,59 @@ impl EngineRuntime {
                 key_code,
                 native_key_code,
                 modifiers,
-                is_repeat: _,
+                is_repeat,
             } => {
                 if let Some(host) = self.browser(slat_id).and_then(|b| b.host()) {
                     let ch = text
                         .as_deref()
                         .and_then(|t| t.encode_utf16().next())
                         .unwrap_or(0);
-                    let event_type = match kind {
-                        KeyEventKind::RawKeyDown => KeyEventType::RAWKEYDOWN,
-                        KeyEventKind::KeyDown => KeyEventType::KEYDOWN,
-                        KeyEventKind::KeyUp => KeyEventType::KEYUP,
-                        KeyEventKind::Char => KeyEventType::CHAR,
-                    };
-                    let event = KeyEvent {
+                    let mut cef_mods = cef_modifiers(modifiers);
+                    if is_repeat {
+                        cef_mods |= 1 << 13;
+                    }
+                    let make_ev = |event_type, wk_code, c_unit| KeyEvent {
                         size: std::mem::size_of::<KeyEvent>(),
                         type_: event_type,
-                        modifiers: cef_modifiers(modifiers),
-                        windows_key_code: key_code as i32,
+                        modifiers: cef_mods,
+                        windows_key_code: wk_code,
                         native_key_code: native_key_code as i32,
                         is_system_key: 0,
-                        character: ch,
-                        unmodified_character: ch,
+                        character: c_unit,
+                        unmodified_character: c_unit,
                         focus_on_editable_field: 0,
                     };
-                    host.send_key_event(Some(&event));
+
+                    match kind {
+                        KeyEventKind::KeyDown | KeyEventKind::RawKeyDown => {
+                            let down = make_ev(KeyEventType::RAWKEYDOWN, key_code as i32, ch);
+                            host.send_key_event(Some(&down));
+                            if !modifiers.cmd
+                                && !modifiers.ctrl
+                                && let Some(ref txt) = text
+                            {
+                                for unit in txt.encode_utf16() {
+                                    let wk = if unit == b'\r' as u16 {
+                                        key_code as i32
+                                    } else {
+                                        unit as i32
+                                    };
+                                    let char_ev = make_ev(KeyEventType::CHAR, wk, unit);
+                                    host.send_key_event(Some(&char_ev));
+                                }
+                            }
+                            let up = make_ev(KeyEventType::KEYUP, key_code as i32, ch);
+                            host.send_key_event(Some(&up));
+                        }
+                        KeyEventKind::Char => {
+                            let ev = make_ev(KeyEventType::CHAR, key_code as i32, ch);
+                            host.send_key_event(Some(&ev));
+                        }
+                        KeyEventKind::KeyUp => {
+                            let ev = make_ev(KeyEventType::KEYUP, key_code as i32, ch);
+                            host.send_key_event(Some(&ev));
+                        }
+                    }
                 }
             }
             HostMsg::FocusSlat { slat_id, focused } => {
@@ -672,6 +711,7 @@ impl EngineRuntime {
             if let Some(host) = browser.host() {
                 let mut observer = SlatDevToolsObserver::new(slat_id, bridge_ref, emit_ref);
                 observers_pending = host.add_dev_tools_message_observer(Some(&mut observer));
+                host.set_focus(1);
             }
             browsers_ref
                 .lock()

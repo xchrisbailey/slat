@@ -337,9 +337,57 @@ pub fn run_all() -> Result<(), String> {
         {
             return Err("expected WebInput to forward 'j' to CEF".to_string());
         }
+        sent_log.lock().unwrap().clear();
         press_key(&mut rt, Key::Escape, Mods::NONE, "WebInput Esc blurs")?;
         if rt.state.input_mode != InputMode::Normal {
             return Err("expected Esc in WebInput to blur back to Normal".to_string());
+        }
+        {
+            let log = sent_log.lock().unwrap();
+            let sent_esc = log.iter().any(
+                |m| matches!(m, HostMsg::KeyEvent { key, key_code: 0x1B, .. } if key == "Escape"),
+            );
+            let sent_blur = log
+                .iter()
+                .any(|m| matches!(m, HostMsg::BlurActiveInput { .. }));
+            if !sent_esc || !sent_blur {
+                return Err(format!(
+                    "expected Esc in WebInput to send Escape KeyEvent + BlurActiveInput, got: {log:?}"
+                ));
+            }
+        }
+
+        // Verify surface pointer clicks forward real local coordinates (not hardcoded 10,10).
+        if let Some(surf_el) = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("slat-surface-{}", focused_slat.0)))
+        {
+            let click_x = surf_el.rect[0] + 120.0;
+            let click_y = surf_el.rect[1] + 90.0;
+            sent_log.lock().unwrap().clear();
+            rt.pointer_down(click_x, click_y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(click_x, click_y);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflow(&rt, "surface pointer click")?;
+            let log = sent_log.lock().unwrap();
+            let has_real_down = log.iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::PointerEvent {
+                        kind: slat_ipc::protocol::PointerEventKind::Down,
+                        x,
+                        y,
+                        ..
+                    } if (*x - 120.0).abs() < 2.0 && (*y - 90.0).abs() < 2.0
+                )
+            });
+            if !has_real_down {
+                return Err(format!(
+                    "expected PointerEvent::Down at local ~(120, 90), got: {log:?}"
+                ));
+            }
         }
 
         press_key(
