@@ -228,6 +228,14 @@ pub enum HostMsg {
     CancelDownload {
         download_id: u64,
     },
+    OpenDevTools {
+        slat_id: SlatId,
+        inspect_x: Option<f32>,
+        inspect_y: Option<f32>,
+    },
+    CloseDevTools {
+        slat_id: SlatId,
+    },
     Shutdown,
 }
 
@@ -593,10 +601,16 @@ mod tests {
                 command: EditCommand::Copy,
             },
             HostMsg::CancelDownload { download_id: 11 },
+            HostMsg::OpenDevTools {
+                slat_id: s1,
+                inspect_x: Some(120.0),
+                inspect_y: Some(240.0),
+            },
+            HostMsg::CloseDevTools { slat_id: s1 },
             HostMsg::Shutdown,
         ];
 
-        assert_eq!(cases.len(), 34);
+        assert_eq!(cases.len(), 36);
         for msg in cases {
             let line = msg.to_ndjson_line().expect("serialize HostMsg");
             assert!(line.ends_with('\n'));

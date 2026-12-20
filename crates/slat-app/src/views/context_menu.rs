@@ -20,6 +20,7 @@ pub enum ContextMenuAction {
     GoForward,
     Reload,
     CopyPageUrl(String),
+    InspectElement { x: i32, y: i32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +229,19 @@ pub fn build_entries(
         });
     }
     push_section(&mut out, page_items);
+
+    push_section(
+        &mut out,
+        vec![ContextMenuItem {
+            key: "inspect".to_string(),
+            label: "Inspect Element".to_string(),
+            shortcut: Some("Cmd+Shift+I"),
+            action: ContextMenuAction::InspectElement {
+                x: ctx.x.round() as i32,
+                y: ctx.y.round() as i32,
+            },
+        }],
+    );
 
     out
 }

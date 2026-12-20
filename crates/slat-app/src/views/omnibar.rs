@@ -48,6 +48,7 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":update-filters", "Reload local filter lists"),
             (":theme <system|light|dark>", "Set UI theme"),
             (":downloads", "Open Downloads manager"),
+            (":devtools", "Toggle DevTools for focused Slat"),
             (":settings", "Open Slat settings panel"),
             (":help", "Show keybinding cheatsheet"),
         ];

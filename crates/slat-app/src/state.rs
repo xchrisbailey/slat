@@ -32,7 +32,7 @@ use slat_ipc::{
     ContextMenuContext, EngineMsg, HostMsg, PasskeyAssertionPayload, PasskeyCreatedPayload,
     PasskeyReplyPayload,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -174,6 +174,7 @@ pub struct SlatApp {
     pub downloads: Vec<DownloadToast>,
     pub download_history: Vec<DownloadRecord>,
     pub downloads_open: bool,
+    pub devtools_open: HashSet<SlatId>,
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
     pub deadbolt_picker: DeadboltPickerState,
@@ -242,6 +243,7 @@ impl SlatApp {
             downloads: Vec::new(),
             download_history,
             downloads_open: false,
+            devtools_open: HashSet::new(),
             hint_session: None,
             hint_new_slat_pending: false,
             deadbolt_picker: DeadboltPickerState::default(),
@@ -563,6 +565,7 @@ impl SlatApp {
     pub fn close_slat_by_id(&mut self, slat_id: SlatId) {
         if self.workspace.close_slat(slat_id).is_some() {
             self.conditional_passkeys.remove(&slat_id);
+            self.devtools_open.remove(&slat_id);
             if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
                 self.close_context_menu();
             }
@@ -733,6 +736,7 @@ impl SlatApp {
             }
             "help" | "keys" => self.open_help(),
             "downloads" | "dl" => self.open_downloads_panel(),
+            "devtools" | "inspect" => self.toggle_devtools_for_focused(),
             "settings" | "prefs" | "config" => self.open_settings(),
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
@@ -985,6 +989,9 @@ impl SlatApp {
             }
             Action::ToggleDownloads => {
                 self.toggle_downloads_panel();
+            }
+            Action::ToggleDevTools => {
+                self.toggle_devtools_for_focused();
             }
             Action::ToggleSettings => {
                 self.toggle_settings();
@@ -2276,6 +2283,7 @@ impl SlatApp {
         }
         for slat_id in slat_ids {
             self.conditional_passkeys.remove(&slat_id);
+            self.devtools_open.remove(&slat_id);
             if self.context_menu.open && self.context_menu.slat_id == Some(slat_id) {
                 self.close_context_menu();
             }
@@ -2461,7 +2469,40 @@ impl SlatApp {
                     self.engine.send(HostMsg::Reload { slat_id });
                 }
             }
+            ContextMenuAction::InspectElement { x, y } => {
+                if let Some(slat_id) = target_slat {
+                    self.inspect_element_at(slat_id, x as f32, y as f32);
+                }
+            }
         }
+    }
+
+    pub fn toggle_devtools_for_focused(&mut self) {
+        let Some(slat_id) = self.workspace.active_space().focused_slat else {
+            return;
+        };
+        if self.devtools_open.remove(&slat_id) {
+            self.engine.send(HostMsg::CloseDevTools { slat_id });
+            self.status_notice = Some("Closed DevTools".to_string());
+        } else {
+            self.devtools_open.insert(slat_id);
+            self.engine.send(HostMsg::OpenDevTools {
+                slat_id,
+                inspect_x: None,
+                inspect_y: None,
+            });
+            self.status_notice = Some("Opened DevTools".to_string());
+        }
+    }
+
+    pub fn inspect_element_at(&mut self, slat_id: SlatId, x: f32, y: f32) {
+        self.devtools_open.insert(slat_id);
+        self.engine.send(HostMsg::OpenDevTools {
+            slat_id,
+            inspect_x: Some(x),
+            inspect_y: Some(y),
+        });
+        self.status_notice = Some("Inspecting element in DevTools".to_string());
     }
 
     fn sync_download_record(&mut self, rec: DownloadRecord) {
@@ -5451,5 +5492,125 @@ mod tests {
             assert_eq!(reloaded.len(), 1);
             assert_eq!(reloaded[0].filename, "persist.tar.zst");
         }
+    }
+
+    #[test]
+    fn headless_devtools_shortcut_command_and_context_menu_inspect() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slat-devtools.db");
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open(&db_path).unwrap();
+        let engine = MockEngineHost::new();
+        let sent_log = engine.sent_log();
+        let incoming = engine.incoming_handle();
+        let deadbolt: Arc<dyn DeadboltBackend> =
+            Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+        let app = SlatApp::with_backends(
+            Arc::clone(&rt_tokio),
+            Config::default(),
+            store,
+            Box::new(engine),
+            deadbolt,
+        );
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+
+        let focused = rt.state.workspace.active_space().focused_slat.unwrap();
+        sent_log.lock().unwrap().clear();
+
+        // 1. Cmd+Shift+I opens DevTools for the focused Slat.
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        rt.key(KeyEvent {
+            key: Key::Command('i'),
+            mods: cmd_shift,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devtools_open.contains(&focused));
+        assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
+            m,
+            HostMsg::OpenDevTools {
+                slat_id,
+                inspect_x: None,
+                inspect_y: None
+            } if *slat_id == focused
+        )));
+
+        // 2. Cmd+Shift+I again closes DevTools.
+        sent_log.lock().unwrap().clear();
+        rt.key(KeyEvent {
+            key: Key::Command('i'),
+            mods: cmd_shift,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.devtools_open.contains(&focused));
+        assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
+            m,
+            HostMsg::CloseDevTools { slat_id } if *slat_id == focused
+        )));
+
+        // 3. :devtools command opens DevTools again.
+        sent_log.lock().unwrap().clear();
+        rt.update(|app, _tx| app.submit_omnibar(":devtools"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devtools_open.contains(&focused));
+        assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
+            m,
+            HostMsg::OpenDevTools {
+                slat_id,
+                inspect_x: None,
+                inspect_y: None
+            } if *slat_id == focused
+        )));
+
+        // 4. Context menu "Inspect Element" sends coordinates.
+        incoming
+            .lock()
+            .unwrap()
+            .push_back(EngineMsg::ContextMenuRequested(
+                slat_ipc::ContextMenuContext {
+                    slat_id: focused,
+                    x: 312.0,
+                    y: 198.0,
+                    link_url: None,
+                    src_url: None,
+                    selection_text: None,
+                    is_editable: false,
+                    has_image: false,
+                    page_url: Some("https://example.org".to_string()),
+                    frame_url: Some("https://example.org".to_string()),
+                    can_go_back: false,
+                    can_go_forward: false,
+                },
+            ));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.context_menu.open);
+        sent_log.lock().unwrap().clear();
+        rt.click("ctx-menu-item-inspect");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.context_menu.open);
+        assert!(sent_log.lock().unwrap().iter().any(|m| matches!(
+            m,
+            HostMsg::OpenDevTools {
+                slat_id,
+                inspect_x: Some(x),
+                inspect_y: Some(y),
+            } if *slat_id == focused && (*x - 312.0).abs() < 1.0 && (*y - 198.0).abs() < 1.0
+        )));
+
+        // 5. Closing the Slat clears its DevTools tracking.
+        rt.update(|app, _tx| app.close_slat_by_id(focused));
+        assert!(!rt.state.devtools_open.contains(&focused));
     }
 }

@@ -495,6 +495,13 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         is_cmd: false,
     },
     KeybindingSpec {
+        id: "toggle_devtools",
+        category: KeybindingCategory::ModesAndPrivacy,
+        label: "Toggle DevTools",
+        default_key: "cmd+shift+i",
+        is_cmd: true,
+    },
+    KeybindingSpec {
         id: "toggle_settings",
         category: KeybindingCategory::ModesAndPrivacy,
         label: "Open / toggle Settings",
@@ -554,6 +561,7 @@ impl KeymapOverrides {
             "enter_pass_through" => Some(Action::EnterPassThrough),
             "open_deadbolt_picker" => Some(Action::OpenDeadboltPicker),
             "toggle_shield" => Some(Action::ToggleShield),
+            "toggle_devtools" => Some(Action::ToggleDevTools),
             "toggle_help" => Some(Action::ToggleHelp),
             "toggle_settings" => Some(Action::ToggleSettings),
             _ => None,

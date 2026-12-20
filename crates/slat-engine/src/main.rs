@@ -478,6 +478,9 @@ impl EngineRuntime {
                     .remove(&slat_id)
                     && let Some(host) = browser.host()
                 {
+                    if host.has_dev_tools() != 0 {
+                        host.close_dev_tools();
+                    }
                     host.close_browser(1);
                 }
                 self.observers
@@ -880,6 +883,44 @@ impl EngineRuntime {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(download_id);
+            }
+            HostMsg::OpenDevTools {
+                slat_id,
+                inspect_x,
+                inspect_y,
+            } => {
+                if let Some(browser) = self.browser(slat_id)
+                    && let Some(host) = browser.host()
+                {
+                    let title = format!("DevTools — Slat {}", slat_id.0);
+                    let window_info = WindowInfo {
+                        size: std::mem::size_of::<WindowInfo>(),
+                        window_name: CefString::from(title.as_str()),
+                        ..Default::default()
+                    };
+                    let settings = BrowserSettings {
+                        size: std::mem::size_of::<BrowserSettings>(),
+                        ..Default::default()
+                    };
+                    let inspect_pt = inspect_x.zip(inspect_y).map(|(x, y)| Point {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                    });
+                    host.show_dev_tools(
+                        Some(&window_info),
+                        None,
+                        Some(&settings),
+                        inspect_pt.as_ref(),
+                    );
+                }
+            }
+            HostMsg::CloseDevTools { slat_id } => {
+                if let Some(browser) = self.browser(slat_id)
+                    && let Some(host) = browser.host()
+                    && host.has_dev_tools() != 0
+                {
+                    host.close_dev_tools();
+                }
             }
             HostMsg::Shutdown => {
                 return false;

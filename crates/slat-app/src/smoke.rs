@@ -796,6 +796,22 @@ pub fn run_all() -> Result<(), String> {
             return Err("expected Downloads manager closed after Esc".to_string());
         }
 
+        // 6f. DevTools toggles cleanly via Cmd+Shift+I with zero overflow warnings.
+        let focused = rt.state.workspace.active_space().focused_slat;
+        press_key(&mut rt, Key::Command('i'), cmd_shift, "open devtools")?;
+        if let Some(sid) = focused
+            && !rt.state.devtools_open.contains(&sid)
+        {
+            return Err("expected DevTools marked open for focused Slat".to_string());
+        }
+        assert_no_overflow(&rt, "devtools open")?;
+        press_key(&mut rt, Key::Command('i'), cmd_shift, "close devtools")?;
+        if let Some(sid) = focused
+            && rt.state.devtools_open.contains(&sid)
+        {
+            return Err("expected DevTools closed for focused Slat".to_string());
+        }
+
         // Ensure Strip/Space counts are persisted cleanly before restart check.
         rt.update(|app, _tx| app.flush_persistence());
     }

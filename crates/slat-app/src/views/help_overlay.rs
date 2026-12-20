@@ -74,6 +74,7 @@ fn build_modes_and_deadbolt(overrides: &KeymapOverrides) -> BindingSection {
                 fmt_one(overrides, "open_deadbolt_picker"),
                 "Deadbolt autofill picker",
             ),
+            (fmt_one(overrides, "toggle_devtools"), "Toggle DevTools"),
             (
                 fmt_one(overrides, "toggle_settings"),
                 "Toggle Settings panel",
@@ -161,6 +162,7 @@ fn omnibar_commands_section() -> BindingSection {
             (":update-filters".to_string(), "Reload local filter lists"),
             (":theme <system|light|dark>".to_string(), "Set UI theme"),
             (":downloads".to_string(), "Open Downloads manager"),
+            (":devtools".to_string(), "Toggle DevTools"),
             (":settings".to_string(), "Open settings panel"),
             (":help".to_string(), "Open this cheatsheet"),
         ],
