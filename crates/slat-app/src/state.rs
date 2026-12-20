@@ -2694,10 +2694,21 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     root
 }
 
+const UI_FONT_FAMILY: &str = "OpenMono";
+
+static UI_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
+];
+
 /// Builds the Rune [`AppSpec`] for `SlatApp`.
 pub fn app_spec(init: fn() -> SlatApp) -> AppSpec<SlatApp> {
     AppSpec {
         min_size: Some((720.0, 480.0)),
+        fonts: UI_FONTS,
+        families: (UI_FONT_FAMILY, UI_FONT_FAMILY),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -3348,6 +3359,17 @@ mod tests {
                     } if name == "NotAllowedError"
                 )
             }));
+        }
+    }
+
+    #[test]
+    fn app_spec_bundles_openmono_ui_font() {
+        let spec = app_spec(|| unreachable!());
+        assert_eq!(spec.families, ("OpenMono", "OpenMono"));
+        assert_eq!(spec.fonts.len(), 4);
+        for font in spec.fonts {
+            assert!(!font.is_empty());
+            assert_eq!(&font[..4], &[0x00, 0x01, 0x00, 0x00]);
         }
     }
 }
