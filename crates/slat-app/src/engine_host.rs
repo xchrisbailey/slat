@@ -1835,10 +1835,29 @@ mod tests {
         });
         let frame_deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut frame_size = None;
+        let mut dt_urls: Vec<String> = Vec::new();
+        let mut dt_titles: Vec<String> = Vec::new();
         while std::time::Instant::now() < frame_deadline {
             for ev in host.drain_events() {
                 if let EngineMsg::SlatCrashed { slat_id } = ev {
                     panic!("slat-engine crashed opening DevTools for {slat_id:?}");
+                }
+                if let EngineMsg::SlatMeta {
+                    slat_id,
+                    url,
+                    title,
+                    ..
+                } = ev
+                    && slat_id == dt_id
+                {
+                    if !url.is_empty() && dt_urls.last().map(String::as_str) != Some(url.as_str()) {
+                        dt_urls.push(url);
+                    }
+                    if !title.is_empty()
+                        && dt_titles.last().map(String::as_str) != Some(title.as_str())
+                    {
+                        dt_titles.push(title);
+                    }
                 }
             }
             assert!(
@@ -1850,18 +1869,36 @@ mod tests {
                 && h > 0
             {
                 frame_size = Some([w, h]);
+            }
+            let has_frontend_url = dt_urls.iter().any(|u| {
+                (u.contains("inspector.html") || u.contains("devtools_app.html"))
+                    && u.contains("ws=127.0.0.1:")
+            });
+            let has_devtools_title = dt_titles.iter().any(|t| t.contains("DevTools"));
+            if frame_size.is_some() && has_frontend_url && has_devtools_title {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         eprintln!(
-            "live_devtools: revision={} size={frame_size:?}",
+            "live_devtools: revision={} size={frame_size:?} urls={dt_urls:?} titles={dt_titles:?}",
             dt_surface.revision()
         );
         assert!(
             frame_size.is_some(),
             "timed out waiting for non-empty DevTools IOSurface frame (revision={})",
             dt_surface.revision()
+        );
+        assert!(
+            dt_urls.iter().any(|u| {
+                (u.contains("inspector.html") || u.contains("devtools_app.html"))
+                    && u.contains("ws=127.0.0.1:")
+            }),
+            "expected DevTools frontend URL, got {dt_urls:?}"
+        );
+        assert!(
+            dt_titles.iter().any(|t| t.contains("DevTools")),
+            "expected DevTools frontend title, got {dt_titles:?}"
         );
 
         host.send(HostMsg::CloseDevTools { slat_id: SlatId(1) });

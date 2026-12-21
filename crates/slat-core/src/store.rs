@@ -471,6 +471,7 @@ impl Store {
         if trimmed_url.is_empty()
             || trimmed_url == "about:blank"
             || trimmed_url.starts_with("devtools://")
+            || trimmed_url.starts_with("https://chrome-devtools-frontend.appspot.com/")
             || (trimmed_url.starts_with("http://127.0.0.1:") && trimmed_url.contains("/devtools/"))
         {
             return Ok(());

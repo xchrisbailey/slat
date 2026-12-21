@@ -61,7 +61,16 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             slat.title.clone()
         };
 
-        let proto_indicator = if is_https {
+        let is_devtools = state.devtools_target_for(sid).is_some();
+        let proto_indicator = if is_devtools {
+            el().key(format!("slat-proto-{}", sid.0))
+                .px(5.0)
+                .py(1.0)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(palette.accent_soft)
+                .child(text("DEV").font(badge_style).color(palette.accent))
+        } else if is_https {
             chrome::status_dot(
                 if rect.focused {
                     palette.success

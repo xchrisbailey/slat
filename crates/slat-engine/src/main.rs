@@ -189,7 +189,7 @@ wrap_app! {
             cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
             if self.debug_port != 0 {
                 let origins = format!(
-                    "http://127.0.0.1:{},devtools://devtools",
+                    "http://127.0.0.1:{},devtools://devtools,https://chrome-devtools-frontend.appspot.com",
                     self.debug_port
                 );
                 cmd.append_switch_with_value(
@@ -468,6 +468,7 @@ struct EngineRuntime {
     container_contexts: HashMap<String, RequestContext>,
     filter_dir: PathBuf,
     debug_port: u16,
+    host_tx: mpsc::Sender<HostMsg>,
     emit: MsgSink,
 }
 
@@ -981,8 +982,6 @@ impl EngineRuntime {
                     .and_then(|b| b.main_frame())
                     .map(|f| CefString::from(&f.url()).to_string())
                     .unwrap_or_default();
-                let frontend_url = fetch_devtools_frontend_url(self.debug_port, &target_url)
-                    .unwrap_or_else(|| format!("http://127.0.0.1:{}/", self.debug_port));
 
                 let browsers_ref = Arc::clone(&self.browsers);
                 let on_created: slat_engine::request::BrowserCreatedCallback =
@@ -1021,7 +1020,7 @@ impl EngineRuntime {
                     windowless_frame_rate: 120,
                     ..Default::default()
                 };
-                let cef_url = CefString::from(frontend_url.as_str());
+                let cef_url = CefString::from("about:blank");
                 if let Some(dt_browser) = browser_host_create_browser_sync(
                     Some(&window_info),
                     Some(&mut dt_client),
@@ -1039,6 +1038,28 @@ impl EngineRuntime {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(devtools_slat_id, dt_browser);
                 }
+
+                // Resolve /json/list off the CEF UI thread so Chromium's UI loop can answer
+                // the HTTP request without self-deadlocking, then Navigate the DevTools Slat.
+                let port = self.debug_port;
+                let host_tx = self.host_tx.clone();
+                std::thread::spawn(move || {
+                    for attempt in 0..8 {
+                        if let Some(url) = fetch_devtools_frontend_url(port, &target_url) {
+                            let _ = host_tx.send(HostMsg::Navigate {
+                                slat_id: devtools_slat_id,
+                                url,
+                            });
+                            return;
+                        }
+                        if attempt < 7 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    eprintln!(
+                        "slat-engine: timed out resolving DevTools frontend URL on 127.0.0.1:{port}"
+                    );
+                });
             }
             HostMsg::CloseDevTools { slat_id } => {
                 if let Some(dt_id) = self.devtools_for_target.remove(&slat_id) {
@@ -1336,7 +1357,13 @@ fn fetch_devtools_frontend_url(port: u16, target_url: &str) -> Option<String> {
     let _ = stream.read_to_end(&mut raw);
     let text = String::from_utf8_lossy(&raw);
     let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
-    let list: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let list: serde_json::Value = match serde_json::from_str(body.trim()) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("slat-engine: failed to parse /json/list ({err}): {body}");
+            return None;
+        }
+    };
     let items = list.as_array()?;
 
     let target_norm = target_url.trim_end_matches('/');
@@ -1345,7 +1372,7 @@ fn fetch_devtools_frontend_url(port: u16, target_url: &str) -> Option<String> {
             && !v
                 .get("url")
                 .and_then(|u| u.as_str())
-                .is_some_and(|u| u.contains("/devtools/"))
+                .is_some_and(|u| u.contains("/devtools/") || u.starts_with("devtools://"))
     };
 
     let chosen = items
@@ -1364,7 +1391,9 @@ fn fetch_devtools_frontend_url(port: u16, target_url: &str) -> Option<String> {
         .map(str::to_string)
         .or_else(|| {
             chosen.get("id").and_then(|id| id.as_str()).map(|id| {
-                format!("/devtools/inspector.html?ws=127.0.0.1:{port}/devtools/page/{id}")
+                format!(
+                    "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{port}/devtools/page/{id}"
+                )
             })
         })?;
 
@@ -1445,6 +1474,7 @@ fn main() {
     }
 
     let (in_tx, in_rx) = mpsc::channel::<HostMsg>();
+    let host_tx = in_tx.clone();
     let out_tx = spawn_ipc_thread(socket_path, in_tx);
     let emit: MsgSink = Arc::new(move |msg| {
         let _ = out_tx.send(msg);
@@ -1462,6 +1492,7 @@ fn main() {
         container_contexts: HashMap::new(),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
         debug_port,
+        host_tx,
         emit,
     };
 
