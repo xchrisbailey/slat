@@ -2853,6 +2853,7 @@ dependencies = [
  "slat-deadbolt",
  "slat-ipc",
  "slat-privacy",
+ "tear-pbt",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

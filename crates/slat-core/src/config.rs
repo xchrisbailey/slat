@@ -984,4 +984,39 @@ widevine_cdm_path = "/tmp/widevine"
         assert_eq!(km.effective_key_for("reload"), "cmd+r");
         assert!(!km.has_override_for("reload"));
     }
+
+    #[test]
+    fn keymap_validate_rejects_option_chords_pbt() {
+        use tear_pbt::r#gen as pbt_gen;
+        use tear_pbt::prelude::*;
+
+        let key_gen = pbt_gen::one_of([
+            pbt_gen::constant("1"),
+            pbt_gen::constant("h"),
+            pbt_gen::constant("j"),
+            pbt_gen::constant("k"),
+            pbt_gen::constant("l"),
+            pbt_gen::constant("d"),
+            pbt_gen::constant("i"),
+            pbt_gen::constant("Space"),
+            pbt_gen::constant("Escape"),
+        ]);
+
+        property(
+            pbt_gen::tuple((key_gen, pbt_gen::bool(), pbt_gen::bool(), pbt_gen::bool())),
+            |_cx, (key, cmd, shift, ctrl)| {
+                let stroke = KeyStroke {
+                    key: key.to_string(),
+                    modifiers: Modifiers {
+                        cmd,
+                        opt: true,
+                        shift,
+                        ctrl,
+                    },
+                };
+                prop_assert!(KeymapOverrides::validate_stroke(&stroke).is_err());
+            },
+        )
+        .check();
+    }
 }

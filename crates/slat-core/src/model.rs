@@ -686,4 +686,160 @@ mod tests {
         );
         assert_eq!(ws.move_space_delta(SpaceId(999), 1), None);
     }
+
+    #[test]
+    fn workspace_space_and_slat_state_machine_pbt() {
+        use std::collections::HashSet;
+        use tear_pbt::r#gen as pbt_gen;
+        use tear_pbt::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            CreateSpace(String),
+            RenameSpace(usize, String),
+            DeleteSpace(usize),
+            MoveSpaceDelta(usize, i32),
+            SetContainer(usize, Option<String>),
+            OpenSlat(usize),
+            CloseSlat(usize),
+            ReopenClosed,
+            MoveSlat(usize, usize),
+            SwitchSpace(usize),
+            FocusDelta(i32),
+            ToggleLayout,
+        }
+
+        let name_gen = pbt_gen::one_of([
+            pbt_gen::constant("Work".to_string()),
+            pbt_gen::constant("Dev / 2".to_string()),
+            pbt_gen::constant("  ".to_string()),
+            pbt_gen::constant("Docs".to_string()),
+        ]);
+        let container_gen = pbt_gen::one_of([
+            pbt_gen::constant(None),
+            pbt_gen::constant(Some("work".to_string())),
+            pbt_gen::constant(Some("Personal Labs".to_string())),
+            pbt_gen::constant(Some("shared".to_string())),
+            pbt_gen::constant(Some("///".to_string())),
+        ]);
+        let idx_gen = pbt_gen::usize_range(0..=5);
+        let delta_gen = pbt_gen::one_of([
+            pbt_gen::constant(-2),
+            pbt_gen::constant(-1),
+            pbt_gen::constant(0),
+            pbt_gen::constant(1),
+            pbt_gen::constant(2),
+        ]);
+
+        let op_gen = pbt_gen::one_of([
+            name_gen.clone().map(Op::CreateSpace),
+            pbt_gen::tuple((idx_gen.clone(), name_gen)).map(|(i, n)| Op::RenameSpace(i, n)),
+            idx_gen.clone().map(Op::DeleteSpace),
+            pbt_gen::tuple((idx_gen.clone(), delta_gen.clone()))
+                .map(|(i, d)| Op::MoveSpaceDelta(i, d)),
+            pbt_gen::tuple((idx_gen.clone(), container_gen)).map(|(i, c)| Op::SetContainer(i, c)),
+            idx_gen.clone().map(Op::OpenSlat),
+            idx_gen.clone().map(Op::CloseSlat),
+            pbt_gen::constant(Op::ReopenClosed),
+            pbt_gen::tuple((idx_gen.clone(), idx_gen.clone())).map(|(s, t)| Op::MoveSlat(s, t)),
+            idx_gen.map(Op::SwitchSpace),
+            delta_gen.map(Op::FocusDelta),
+            pbt_gen::constant(Op::ToggleLayout),
+        ]);
+
+        property(pbt_gen::vec(op_gen, 1..=35), |_cx, ops| {
+            let mut ws = WorkspaceState::new_with_initial_slat("https://example.org");
+
+            for op in ops {
+                let space_ids: Vec<SpaceId> = ws.spaces.iter().map(|s| s.id).collect();
+                let all_slat_ids: Vec<SlatId> = ws
+                    .spaces
+                    .iter()
+                    .flat_map(|sp| sp.slats.iter().map(|sl| sl.id))
+                    .collect();
+
+                match op {
+                    Op::CreateSpace(name) => {
+                        ws.create_space(name);
+                    }
+                    Op::RenameSpace(i, name) => {
+                        let id = space_ids[i % space_ids.len()];
+                        ws.rename_space(id, name);
+                    }
+                    Op::DeleteSpace(i) => {
+                        let id = space_ids[i % space_ids.len()];
+                        ws.delete_space(id);
+                    }
+                    Op::MoveSpaceDelta(i, d) => {
+                        let id = space_ids[i % space_ids.len()];
+                        ws.move_space_delta(id, d);
+                    }
+                    Op::SetContainer(i, raw) => {
+                        let id = space_ids[i % space_ids.len()];
+                        let container = match raw.as_deref().and_then(SpaceContainer::normalize_id)
+                        {
+                            Some(norm) => {
+                                prop_assert_eq!(
+                                    SpaceContainer::normalize_id(&norm),
+                                    Some(norm.clone())
+                                );
+                                SpaceContainer::Isolated(norm)
+                            }
+                            None => SpaceContainer::Shared,
+                        };
+                        ws.set_space_container(id, container);
+                    }
+                    Op::OpenSlat(i) => {
+                        let target = space_ids[i % space_ids.len()];
+                        ws.open_slat_adjacent(Some(target), "https://rust-lang.org", i % 2 == 0);
+                    }
+                    Op::CloseSlat(i) => {
+                        if !all_slat_ids.is_empty() {
+                            let sid = all_slat_ids[i % all_slat_ids.len()];
+                            ws.close_slat(sid);
+                        }
+                    }
+                    Op::ReopenClosed => {
+                        ws.reopen_closed_slat();
+                    }
+                    Op::MoveSlat(si, ti) => {
+                        if !all_slat_ids.is_empty() {
+                            let sid = all_slat_ids[si % all_slat_ids.len()];
+                            let tid = space_ids[ti % space_ids.len()];
+                            ws.move_slat_to_space(sid, tid);
+                        }
+                    }
+                    Op::SwitchSpace(i) => {
+                        let id = space_ids[i % space_ids.len()];
+                        ws.switch_space(id);
+                    }
+                    Op::FocusDelta(d) => {
+                        ws.focus_slat_delta(d);
+                    }
+                    Op::ToggleLayout => {
+                        ws.toggle_layout_mode();
+                    }
+                }
+
+                // State machine invariants checked after every step:
+                prop_assert!(!ws.spaces.is_empty());
+                prop_assert!(ws.space(ws.active_space).is_some());
+                prop_assert!(ws.closed_slats.len() <= CLOSED_SLAT_CAP);
+
+                let mut seen_spaces = HashSet::new();
+                let mut seen_slats = HashSet::new();
+                for sp in &ws.spaces {
+                    prop_assert!(seen_spaces.insert(sp.id));
+                    match sp.focused_slat {
+                        None => prop_assert!(sp.slats.is_empty()),
+                        Some(f) => prop_assert!(sp.slats.iter().any(|s| s.id == f)),
+                    }
+                    for sl in &sp.slats {
+                        prop_assert!(seen_slats.insert(sl.id));
+                    }
+                }
+            }
+        })
+        .check();
+    }
 }

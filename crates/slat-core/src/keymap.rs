@@ -427,6 +427,106 @@ mod tests {
     }
 
     #[test]
+    fn key_router_modal_and_override_invariants_pbt() {
+        let modal_gen = pbt_gen::one_of([
+            pbt_gen::constant(InputMode::Hint),
+            pbt_gen::constant(InputMode::Omnibar),
+            pbt_gen::constant(InputMode::Find),
+            pbt_gen::constant(InputMode::DeadboltPicker),
+            pbt_gen::constant(InputMode::PasskeyPrompt),
+            pbt_gen::constant(InputMode::Help),
+            pbt_gen::constant(InputMode::Settings),
+            pbt_gen::constant(InputMode::SpaceManager),
+            pbt_gen::constant(InputMode::ContextMenu),
+            pbt_gen::constant(InputMode::Downloads),
+            pbt_gen::constant(InputMode::Library),
+        ]);
+        let key_gen = pbt_gen::one_of([
+            pbt_gen::constant("a"),
+            pbt_gen::constant("b"),
+            pbt_gen::constant("d"),
+            pbt_gen::constant("i"),
+            pbt_gen::constant("j"),
+            pbt_gen::constant("l"),
+            pbt_gen::constant("y"),
+            pbt_gen::constant("?"),
+            pbt_gen::constant("Escape"),
+        ]);
+        let rebind_target_gen = pbt_gen::one_of([
+            pbt_gen::constant(("scroll_down", "j", Action::ScrollBy { dx: 0, dy: 80 })),
+            pbt_gen::constant(("cycle_width_preset", "r", Action::CycleWidthPreset)),
+            pbt_gen::constant(("open_omnibar", "o", Action::OpenOmnibar)),
+            pbt_gen::constant(("toggle_shield", "", Action::ToggleShield)),
+        ]);
+        let unused_bare_gen = pbt_gen::one_of([
+            pbt_gen::constant("z"),
+            pbt_gen::constant("q"),
+            pbt_gen::constant("m"),
+        ]);
+
+        property(
+            pbt_gen::tuple((
+                modal_gen,
+                key_gen,
+                pbt_gen::bool(),
+                rebind_target_gen,
+                unused_bare_gen,
+            )),
+            |_cx, (modal, key, shift, (action_id, old_default, expected_action), new_key)| {
+                let mut overrides = KeymapOverrides::default();
+                overrides
+                    .set_binding(action_id, new_key)
+                    .expect("valid rebind");
+                let mut router = KeyRouter::new(overrides);
+
+                // 1. Spaceman WM compatibility: Option chords always pass through in every modal.
+                let opt_stroke = KeyStroke {
+                    key: key.to_string(),
+                    modifiers: Modifiers {
+                        opt: true,
+                        shift,
+                        ..Modifiers::default()
+                    },
+                };
+                prop_assert_eq!(
+                    router.route(modal, true, &opt_stroke),
+                    RouteOutcome::ForwardToPage
+                );
+
+                // 2. Non-Cmd keys in modals: Escape exits, Help '?' toggles, nothing leaks to page.
+                let bare = KeyStroke {
+                    key: key.to_string(),
+                    modifiers: Modifiers {
+                        shift,
+                        ..Modifiers::default()
+                    },
+                };
+                let outcome = router.route(modal, true, &bare);
+                if key == "Escape" {
+                    prop_assert_eq!(outcome, RouteOutcome::Action(Action::ExitToNormal));
+                } else if modal == InputMode::Help && key == "?" {
+                    prop_assert_eq!(outcome, RouteOutcome::Action(Action::ToggleHelp));
+                } else {
+                    prop_assert_eq!(outcome, RouteOutcome::Ignore);
+                }
+
+                // 3. Rebinding suppresses old default and activates the new key in Normal mode.
+                prop_assert_eq!(
+                    router.route(InputMode::Normal, false, &KeyStroke::bare(new_key)),
+                    RouteOutcome::Action(expected_action)
+                );
+                if !old_default.is_empty() {
+                    prop_assert_eq!(
+                        router.route(InputMode::Normal, false, &KeyStroke::bare(old_default)),
+                        RouteOutcome::ForwardToPage
+                    );
+                }
+            },
+        )
+        .check();
+    }
+
+    #[test]
     fn two_key_sequences_and_passthrough_escape() {
         let mut router = KeyRouter::default();
         assert_eq!(

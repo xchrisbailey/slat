@@ -1196,4 +1196,108 @@ mod tests {
         assert_eq!(store.clear_history().unwrap(), 1);
         assert!(store.search_history("", 300, 10).unwrap().is_empty());
     }
+
+    #[test]
+    fn bookmarks_html_round_trip_pbt() {
+        use std::collections::HashMap;
+        use tear_pbt::r#gen as pbt_gen;
+        use tear_pbt::prelude::*;
+
+        let safe_char = pbt_gen::one_of([
+            pbt_gen::char_range('a'..='z'),
+            pbt_gen::char_range('A'..='Z'),
+            pbt_gen::char_range('0'..='9'),
+            pbt_gen::constant(' '),
+            pbt_gen::constant('&'),
+            pbt_gen::constant('<'),
+            pbt_gen::constant('>'),
+            pbt_gen::constant('"'),
+            pbt_gen::constant('\''),
+            pbt_gen::constant('/'),
+            pbt_gen::constant('-'),
+        ]);
+        let title_gen = pbt_gen::string_of(safe_char.clone(), 0..=18);
+        let folder_gen = pbt_gen::one_of([
+            pbt_gen::constant(String::new()),
+            pbt_gen::string_of(safe_char, 1..=12),
+        ]);
+        let slug_gen = pbt_gen::string_of(pbt_gen::char_range('a'..='h'), 1..=6);
+        let row_gen = pbt_gen::tuple((title_gen, slug_gen, folder_gen));
+
+        property(pbt_gen::vec(row_gen, 0..=8), |_cx, entries| {
+            let store = Store::open_in_memory().expect("open_in_memory");
+            let mut expected: HashMap<String, (String, String)> = HashMap::new();
+
+            for (idx, (title, slug, folder)) in entries.into_iter().enumerate() {
+                let url = format!("https://example.org/{slug}");
+                let trimmed_title = title.trim();
+                let exp_title = if trimmed_title.is_empty() {
+                    url.clone()
+                } else {
+                    trimmed_title.to_string()
+                };
+                let exp_folder = folder.trim().to_string();
+                store
+                    .upsert_bookmark(&title, &url, &folder, None, (idx as i64) + 100)
+                    .expect("upsert_bookmark");
+                expected.insert(url, (exp_title, exp_folder));
+            }
+
+            let html = store
+                .export_bookmarks_html()
+                .expect("export_bookmarks_html");
+            let imported = Store::open_in_memory().expect("open_in_memory");
+            let count = imported
+                .import_bookmarks_html(&html, 1000)
+                .expect("import_bookmarks_html");
+            prop_assert_eq!(count, expected.len());
+
+            let actual = imported.list_bookmarks(500).expect("list_bookmarks");
+            prop_assert_eq!(actual.len(), expected.len());
+            for rec in actual {
+                let exp = expected.get(&rec.url).expect("exported URL present");
+                prop_assert_eq!(&rec.title, &exp.0);
+                prop_assert_eq!(&rec.folder, &exp.1);
+            }
+        })
+        .check();
+    }
+
+    #[test]
+    fn fts5_search_never_errors_on_arbitrary_queries_pbt() {
+        use tear_pbt::r#gen as pbt_gen;
+        use tear_pbt::prelude::*;
+
+        let store = Store::open_in_memory().expect("open_in_memory");
+        store
+            .upsert_bookmark("Rust Docs", "https://docs.rs/slat", "Dev", None, 100)
+            .unwrap();
+        store
+            .record_visit("https://github.com/anomalyco/rune", "Rune UI", 200)
+            .unwrap();
+
+        let query_char = pbt_gen::one_of([
+            pbt_gen::char_range('a'..='z'),
+            pbt_gen::char_range('A'..='Z'),
+            pbt_gen::char_range('0'..='9'),
+            pbt_gen::constant(' '),
+            pbt_gen::constant('"'),
+            pbt_gen::constant('*'),
+            pbt_gen::constant(':'),
+            pbt_gen::constant('-'),
+            pbt_gen::constant('_'),
+            pbt_gen::constant('('),
+            pbt_gen::constant(')'),
+            pbt_gen::constant('/'),
+            pbt_gen::constant('\\'),
+            pbt_gen::constant('\''),
+        ]);
+        let query_gen = pbt_gen::string_of(query_char, 0..=40);
+
+        property(query_gen, |_cx, q| {
+            prop_assert!(store.search_bookmarks(&q, 20).is_ok());
+            prop_assert!(store.search_history(&q, 500, 20).is_ok());
+        })
+        .check();
+    }
 }

@@ -368,3 +368,91 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, win_w: f32, win_h: f32) -> 
         })
         .child(popover)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use tear_pbt::r#gen as pbt_gen;
+    use tear_pbt::prelude::*;
+
+    #[test]
+    fn context_menu_entries_invariants_pbt() {
+        let opt_url = pbt_gen::one_of([
+            pbt_gen::constant(None),
+            pbt_gen::constant(Some("  ".to_string())),
+            pbt_gen::constant(Some("https://example.org/item".to_string())),
+        ]);
+        let opt_sel = pbt_gen::one_of([
+            pbt_gen::constant(None),
+            pbt_gen::constant(Some("  hello world  ".to_string())),
+            pbt_gen::constant(Some(
+                "a_very_long_selection_string_over_twenty_chars".to_string(),
+            )),
+        ]);
+
+        property(
+            pbt_gen::tuple((
+                pbt_gen::tuple((opt_url.clone(), opt_url.clone(), pbt_gen::bool(), opt_sel)),
+                pbt_gen::tuple((
+                    pbt_gen::bool(),
+                    opt_url.clone(),
+                    pbt_gen::bool(),
+                    pbt_gen::bool(),
+                    opt_url,
+                )),
+            )),
+            |_cx,
+             (
+                (link_url, src_url, has_image, selection_text),
+                (is_editable, page_url, can_go_back, can_go_forward, fallback_url),
+            )| {
+                let ctx = ContextMenuContext {
+                    slat_id: SlatId(1),
+                    x: 42.0,
+                    y: 84.0,
+                    link_url,
+                    src_url,
+                    has_image,
+                    selection_text,
+                    is_editable,
+                    page_url,
+                    frame_url: None,
+                    can_go_back,
+                    can_go_forward,
+                };
+                let entries = build_entries(&ctx, fallback_url.as_deref());
+                prop_assert!(!entries.is_empty());
+                prop_assert!(!matches!(
+                    entries.first(),
+                    Some(ContextMenuEntry::Separator)
+                ));
+                prop_assert!(!matches!(entries.last(), Some(ContextMenuEntry::Separator)));
+
+                for win in entries.windows(2) {
+                    prop_assert!(
+                        !(matches!(win[0], ContextMenuEntry::Separator)
+                            && matches!(win[1], ContextMenuEntry::Separator))
+                    );
+                }
+
+                let mut keys = HashSet::new();
+                for entry in &entries {
+                    if let ContextMenuEntry::Item(item) = entry {
+                        prop_assert!(keys.insert(item.key.clone()));
+                    }
+                }
+                prop_assert!(keys.contains("reload"));
+                prop_assert!(keys.contains("inspect"));
+
+                let count = actionable_count(&entries);
+                prop_assert!(count >= 2);
+                for idx in 0..count {
+                    prop_assert!(nth_actionable(&entries, idx).is_some());
+                }
+                prop_assert!(nth_actionable(&entries, count).is_none());
+            },
+        )
+        .check();
+    }
+}
