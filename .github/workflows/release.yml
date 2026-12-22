@@ -1,0 +1,231 @@
+name: Release
+
+# Ships a Developer ID signed + notarized Slat DMG as a GitHub prerelease whenever the
+# [workspace.package] version in Cargo.toml reaches main with no matching v<version> tag yet.
+# Runs after CI passes on main so a red commit never ships. PRs that touch the release pipeline
+# run the full sign + notarize path without publishing.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/build-app-bundle.sh
+      - scripts/build-engine-bundle.sh
+      - scripts/package-dmg.sh
+      - scripts/cef-release.env
+      - scripts/entitlements/**
+      - scripts/lib/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TEAM_ID: 5U2B7W5F39
+
+jobs:
+  plan:
+    name: Detect version bump
+    runs-on: ubuntu-latest
+    # Fork PRs get no secrets; workflow_run also fires for CI on PRs and for failed runs.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') ||
+      github.event_name == 'workflow_dispatch'
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Resolve commit
+        id: sha
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "sha=${RUN_SHA:-${PR_SHA:-$GITHUB_SHA}}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+
+      - name: Read version and check for an existing tag
+        id: meta
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          version=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+
+          tag_exists=false
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            tag_exists=true
+          fi
+
+          publish=false
+          build=false
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              build=true ;;
+            workflow_run)
+              if [ "$tag_exists" = false ]; then build=true; publish=true; fi ;;
+            workflow_dispatch)
+              build=true
+              if [ "$GITHUB_REF" = refs/heads/main ] && [ "$tag_exists" = false ]; then publish=true; fi ;;
+          esac
+
+          echo "Version $version, tag exists: $tag_exists, build: $build, publish: $publish"
+          {
+            echo "sha=$SHA"
+            echo "version=$version"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build, sign, notarize & publish DMG
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build tools
+        run: brew install ninja zstd
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Cache pinned slat-chromium framework
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/slat/cef
+          key: slat-cef-${{ hashFiles('scripts/cef-release.env') }}
+
+      - name: Import Developer ID certificate into ephemeral keychain
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          if [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ]; then
+            echo "::error::CSC_LINK and CSC_KEY_PASSWORD secrets are required"
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/slat-signing.keychain-db"
+          keychain_pass=$(uuidgen)
+          p12="$RUNNER_TEMP/cert.p12"
+          echo "$CSC_LINK" | base64 --decode > "$p12"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security import "$p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+          rm -f "$p12"
+
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | grep "Developer ID Application: .*($TEAM_ID)" | head -n1 | awk '{print $2}')
+          if [ -z "$identity" ]; then
+            echo "::error::No 'Developer ID Application' identity for team $TEAM_ID in CSC_LINK"
+            exit 1
+          fi
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "SLAT_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Write App Store Connect API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          echo "APPLE_API_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Build and sign Slat.app
+        env:
+          SLAT_BUILD_PROFILE: release
+          SLAT_REBUILD_ENGINE: "1"
+          SLAT_CEF_REQUIRE_PINNED: "1"
+        run: scripts/build-app-bundle.sh
+
+      - name: Notarize and package DMG
+        env:
+          SLAT_BUILD_PROFILE: release
+          SLAT_NOTARIZE: "1"
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: scripts/package-dmg.sh
+
+      - name: Verify signatures, Gatekeeper, and packaged smoke test
+        run: |
+          app="target/release/Slat.app"
+          engine="$app/Contents/Resources/Slat Engine.app"
+          dmg="dist/Slat-$VERSION-arm64.dmg"
+
+          plist_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          if [ "$plist_version" != "$VERSION" ]; then
+            echo "::error::Info.plist version $plist_version != Cargo.toml $VERSION"
+            exit 1
+          fi
+
+          for bundle in "$app" "$engine" "$engine/Contents/Frameworks/slat-engine Helper (Renderer).app"; do
+            signature=$(codesign -dvv "$bundle" 2>&1)
+            echo "$signature" | grep '^Authority=Developer ID Application:'
+            echo "$signature" | grep "^TeamIdentifier=$TEAM_ID"
+            echo "$signature" | grep 'flags=.*(runtime)'
+          done
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute -vv "$app"
+          spctl --assess --type open --context context:primary-signature -vv "$dmg"
+          xcrun stapler validate "$app"
+          xcrun stapler validate "$dmg"
+          "$app/Contents/MacOS/slat-app" --smoke
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slat-${{ needs.plan.outputs.version }}-macos-arm64
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub prerelease
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/*.dmg dist/*.sha256 \
+            --target "$SHA" \
+            --title "Slat $VERSION" \
+            --prerelease \
+            --generate-notes
