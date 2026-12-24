@@ -15,6 +15,7 @@ on:
       - scripts/build-app-bundle.sh
       - scripts/build-engine-bundle.sh
       - scripts/package-dmg.sh
+      - scripts/verify-packaged-engine.py
       - scripts/cef-release.env
       - scripts/entitlements/**
       - scripts/lib/**
@@ -202,6 +203,7 @@ jobs:
           xcrun stapler validate "$app"
           xcrun stapler validate "$dmg"
           "$app/Contents/MacOS/slat-app" --smoke
+          python3 scripts/verify-packaged-engine.py "$app"
 
       - name: Clean up ephemeral signing credentials
         if: always()
