@@ -12,6 +12,9 @@ REBUILD_ENGINE="${SLAT_REBUILD_ENGINE:-0}"
 BUNDLE_ID="dev.slat.browser"
 ICON_SRC="$ROOT_DIR/crates/slat-app/assets/icons/AppIcon.icns"
 
+# shellcheck source=lib/codesign.sh
+source "$ROOT_DIR/scripts/lib/codesign.sh"
+
 VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
 if [[ -z "$VERSION" ]]; then
   VERSION="0.1.0"
@@ -88,8 +91,8 @@ cat >"$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc sign the outer app bundle (inner Slat Engine.app is already signed with ditto preserving symlinks/signatures).
-codesign --force --sign - "$APP_DIR"
+# Sign the outer app bundle (inner Slat Engine.app keeps its own signature; ditto preserves it).
+slat_sign "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Built and signed: $APP_DIR"

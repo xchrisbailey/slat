@@ -13,12 +13,19 @@ BUNDLE_ID="dev.slat.engine"
 ICON_SRC="$ROOT_DIR/crates/slat-app/assets/icons/AppIcon.icns"
 
 RELEASE_ENV="$ROOT_DIR/scripts/cef-release.env"
+ENTITLEMENTS="$ROOT_DIR/scripts/entitlements/engine.plist"
+# Release builds set this so a failed download can't silently ship stock CEF (no codecs or privacy patches).
+REQUIRE_PINNED="${SLAT_CEF_REQUIRE_PINNED:-0}"
+
+# shellcheck source=lib/codesign.sh
+source "$ROOT_DIR/scripts/lib/codesign.sh"
 
 resolve_custom_release_framework() {
   if [[ "${SLAT_CEF_SKIP_DOWNLOAD:-0}" == "1" || ! -f "$RELEASE_ENV" ]]; then
     return 1
   fi
   if ! command -v curl >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
+    echo "warning: curl and zstd are needed to fetch the pinned slat-chromium framework" >&2
     return 1
   fi
   # shellcheck source=cef-release.env
@@ -64,6 +71,14 @@ resolve_custom_release_framework() {
 }
 
 resolve_cef_framework() {
+  if [[ "$REQUIRE_PINNED" == "1" ]]; then
+    if resolve_custom_release_framework; then
+      return 0
+    fi
+    echo "error: SLAT_CEF_REQUIRE_PINNED=1 but the pinned slat-chromium framework could not be fetched or verified" >&2
+    return 1
+  fi
+
   if [[ -n "${CEF_PATH:-}" ]]; then
     if [[ -d "$CEF_PATH/Chromium Embedded Framework.framework" ]]; then
       echo "$CEF_PATH/Chromium Embedded Framework.framework"
@@ -224,12 +239,12 @@ for suffix in "${HELPERS[@]}"; do
   write_plist "$helper_app/Contents/Info.plist" "$helper_exe" "$BUNDLE_ID.$slug"
 done
 
-# Ad-hoc sign inner bundles/framework first, then the outer app bundle.
-codesign --force --sign - "$FRAMEWORK_DST"
+# Sign inside-out: framework, helpers, then the outer app bundle.
+slat_sign_framework "$FRAMEWORK_DST"
 for suffix in "${HELPERS[@]}"; do
-  codesign --force --sign - "$APP_DIR/Contents/Frameworks/slat-engine $suffix.app"
+  slat_sign "$APP_DIR/Contents/Frameworks/slat-engine $suffix.app" "$ENTITLEMENTS"
 done
-codesign --force --sign - "$APP_DIR"
+slat_sign "$APP_DIR" "$ENTITLEMENTS"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Built and signed: $APP_DIR"

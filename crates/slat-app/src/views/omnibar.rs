@@ -61,6 +61,7 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":bookmarks", "Open Bookmarks manager"),
             (":history", "Open browsing History manager"),
             (":settings", "Open Slat settings panel"),
+            (":update", "Check for or install Slat updates"),
             (":help", "Show keybinding cheatsheet"),
         ];
         for (cmd, desc) in commands {

@@ -236,7 +236,7 @@ pub fn locate_engine_binary() -> Option<PathBuf> {
             dir.join("slat-engine"),
         ] {
             if candidate.is_file() {
-                return Some(candidate);
+                return Some(candidate.canonicalize().unwrap_or(candidate));
             }
         }
     }

@@ -804,6 +804,7 @@ pub struct Config {
     pub search_engine_url: String,
     pub default_new_slat_url: String,
     pub auto_update_filters: bool,
+    pub auto_check_updates: bool,
     pub widevine_cdm_path: Option<PathBuf>,
     pub keybindings: KeymapOverrides,
 }
@@ -821,6 +822,7 @@ impl Default for Config {
             search_engine_url: "https://duckduckgo.com/?q={query}".to_string(),
             default_new_slat_url: "https://duckduckgo.com".to_string(),
             auto_update_filters: false,
+            auto_check_updates: true,
             widevine_cdm_path: None,
             keybindings: KeymapOverrides::default(),
         }
@@ -883,6 +885,7 @@ auto_update_filters = false
         let cfg: Config = toml::from_str(raw).expect("valid config toml");
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert!(!cfg.auto_update_filters);
+        assert!(cfg.auto_check_updates);
         assert_eq!(cfg.widevine_cdm_path, None);
         assert_eq!(cfg.keybindings.lookup_bare("s"), Some(Action::ToggleShield));
 
@@ -911,6 +914,7 @@ widevine_cdm_path = "/tmp/widevine"
             search_engine_url: "https://kagi.com/search?q={query}".to_string(),
             default_new_slat_url: "about:blank".to_string(),
             auto_update_filters: true,
+            auto_check_updates: false,
             widevine_cdm_path: Some(PathBuf::from("/opt/widevine/WidevineCdm")),
             ..Config::default()
         };

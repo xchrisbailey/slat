@@ -2,7 +2,9 @@
 
 use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
+use crate::updater::UpdateState;
 use crate::views::chrome;
+use crate::views::settings_panel::SettingsTab;
 use rune::{Color, El, Family, PointerEvent, Tx, col, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode};
 use slat_deadbolt::VaultStatus;
@@ -357,6 +359,58 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 },
             ));
         right_pills = right_pills.child(downloads_pill);
+    }
+
+    let update_label = match &state.update_state {
+        UpdateState::Available(r) => Some((format!("↑ v{}", r.version), true)),
+        UpdateState::Downloading {
+            progress_pct: Some(pct),
+            ..
+        } => Some((format!("Updating {pct}%"), false)),
+        UpdateState::Downloading {
+            progress_pct: None, ..
+        } => Some(("Updating…".to_string(), false)),
+        UpdateState::Verifying { .. } => Some(("Verifying…".to_string(), false)),
+        UpdateState::Installing { .. } => Some(("Restarting…".to_string(), false)),
+        UpdateState::Idle
+        | UpdateState::Checking
+        | UpdateState::UpToDate { .. }
+        | UpdateState::Error(_) => None,
+    };
+    if let Some((label, is_available)) = update_label {
+        let mut update_pill = row()
+            .key("update-pill")
+            .role("button")
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(7.0)
+            .continuous_corners()
+            .center_y()
+            .shrink_by(0.0)
+            .press_scale(0.96)
+            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                app.open_settings_tab(SettingsTab::General);
+            });
+        if is_available {
+            update_pill = update_pill
+                .fill(palette.accent_soft)
+                .border(1.0, palette.border_focus)
+                .hover_brightness(1.05)
+                .press_brightness(0.95);
+        } else {
+            update_pill = update_pill
+                .fill(palette.surface)
+                .border(1.0, palette.border_subtle);
+        }
+        update_pill = update_pill
+            .child(chrome::status_dot(palette.accent, 6.0))
+            .child(text(label).font(compact_style).color(if is_available {
+                palette.accent
+            } else {
+                palette.fg_muted
+            }));
+        right_pills = right_pills.child(update_pill);
     }
 
     right_pills = right_pills

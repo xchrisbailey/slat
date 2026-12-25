@@ -1444,16 +1444,27 @@ fn main() {
         std::process::exit(exit_code);
     }
 
-    let helper_path = exe
-        .parent()
-        .map(|p| p.join("../Frameworks/slat-engine Helper.app/Contents/MacOS/slat-engine Helper"))
-        .and_then(|p| p.canonicalize().ok())
-        .unwrap_or_else(|| exe.clone());
+    let bundle_paths = slat_engine::bundle::resolve_engine_bundle_paths(&exe);
 
     let settings = Settings {
         size: std::mem::size_of::<Settings>(),
         no_sandbox: 0,
-        browser_subprocess_path: CefString::from(helper_path.to_string_lossy().as_ref()),
+        browser_subprocess_path: CefString::from(
+            bundle_paths
+                .browser_subprocess_path
+                .to_string_lossy()
+                .as_ref(),
+        ),
+        framework_dir_path: bundle_paths
+            .framework_dir_path
+            .as_deref()
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default(),
+        main_bundle_path: bundle_paths
+            .main_bundle_path
+            .as_deref()
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default(),
         external_message_pump: 1,
         windowless_rendering_enabled: 1,
         remote_debugging_port: i32::from(debug_port),

@@ -10,6 +10,7 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
 
 - [GLOSSARY.md](GLOSSARY.md): authoritative terminology (**Space**, **Strip**, **Tile mode**, **Slat**, **Hint mode**, **Vault**, **Filter list**).
 - [docs/agents/rune.md](docs/agents/rune.md): Rune UI, OKLCH theming, zero-overflow, and headless smoke conventions.
+- [docs/agents/releasing.md](docs/agents/releasing.md): version-bump releases, Developer ID signing, notarization, and CI secrets.
 - ADRs in `docs/adr/`:
   - [0001-rust-rune-and-cef-osr-sidecar.md](docs/adr/0001-rust-rune-and-cef-osr-sidecar.md)
   - [0002-spatial-strip-and-adaptive-tile-layout.md](docs/adr/0002-spatial-strip-and-adaptive-tile-layout.md)
