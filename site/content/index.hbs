@@ -1,0 +1,296 @@
+---
+title: "Slat — Spatial browsing, keyboard first"
+summary: "A native macOS browser built in Rust and Rune with a minimal CEF 158 off-screen engine, niri-style Strip and adaptive Tile layouts, built-in privacy hardening, and direct Deadbolt autofill."
+body_class: "surface-dark"
+---
+<section class="hero">
+  <marrow:image src="img/neo-tokyo-hero.jpg" widths="800,1344" sizes="100vw" placeholder="blur" loading="eager" fetchpriority="high" class="hero-art" alt="Hand-inked rain-slicked Neo-Tokyo elevated expressway and architectural glass towers at midnight with subtle crimson taillights" />
+  <div class="hero-vignette" aria-hidden="true"></div>
+
+  {{#partial src="nav" surface="dark"}}
+
+  <div class="hero-body">
+    <div class="hero-stack">
+      <div class="masthead-row">
+        <svg class="masthead-svg" viewBox="0 0 360 144" fill="none" role="img" aria-label="SLAT">
+          <defs>
+            <mask id="slat-cut-mask">
+              <rect x="0" y="0" width="360" height="144" fill="#FFFFFF" />
+              <polygon points="0,98 360,76 360,81.5 0,103.5" fill="#000000" />
+            </mask>
+          </defs>
+          <g mask="url(#slat-cut-mask)">
+            <text x="0" y="128" fill="#D91E2A" font-family="'DIN Condensed','Avenir Next Condensed','Impact','Arial Narrow',sans-serif" font-weight="900" font-size="162" letter-spacing="8">SLAT</text>
+          </g>
+          <rect x="0" y="138" width="322" height="2" fill="#EFE9DD" opacity="0.24" />
+          <rect x="0" y="138" width="112" height="2" fill="#EFE9DD" />
+          <rect x="120" y="138" width="28" height="2" fill="#E5A93C" />
+        </svg>
+        <div class="hanko-seal" aria-hidden="true"><span>スラット</span></div>
+      </div>
+
+      <h1 class="hero-headline">Spatial Browsing. Keyboard First.</h1>
+      <p class="hero-lead">A native macOS daily-driver browser built in Rust and Rune over a minimal CEF 158 off-screen engine. Scrollable Strip and adaptive Tile layouts, prefix-free Hint mode, request-layer adblocking, and direct Deadbolt autofill — with zero extensions.</p>
+
+      <div class="hero-actions">
+        <a class="btn-primary" href="{{ $site.base_path }}/docs/getting-started/">Get Started &rarr;</a>
+        <a class="btn-ghost" href="#spatial-modes">Spatial Modes</a>
+      </div>
+
+      <div class="install-bar">
+        <code><span class="install-prompt">$</span>{{ $site.build_cmd }}</code>
+        <button type="button" class="copy-btn" data-copy="{{ $site.build_cmd }}" data-label="Copy">Copy</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="stat-strip" aria-label="Architecture summary">
+  <div class="stat-strip-inner">
+    <div class="stat-cell">
+      <div class="stat-label">Strip Widths</div>
+      <div class="stat-value">50·75·100<span class="stat-unit">%</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Adaptive Tile Cap</div>
+      <div class="stat-value">4<span class="stat-unit">PANES</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Locked Features</div>
+      <div class="stat-value">34<span class="stat-unit">FLAGS</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Unsafe-Free Crates</div>
+      <div class="stat-value">4/6<span class="stat-unit">RUST</span></div>
+    </div>
+  </div>
+</section>
+
+<main class="bone-band">
+  <div class="bone-band-inner">
+
+    <section aria-labelledby="plate-arch">
+      <div class="plate-head">
+        <div>
+          <div class="eyebrow">Plate 01 // Architecture</div>
+          <h2 id="plate-arch" class="plate-title">Zero-Copy Spatial Engine</h2>
+        </div>
+        <p class="plate-desc">Native Rune GPU chrome runs isolated from Chromium 158 off-screen rendering. Frames travel over Mach IOSurface handles; control and DOM geometry flow over AF_UNIX NDJSON.</p>
+      </div>
+
+      <figure class="cutaway-fig">
+        <div class="cutaway-frame">
+          <marrow:image src="img/slat-cutaway.jpg" widths="640,1200" sizes="(max-width: 1200px) 100vw, 1200px" placeholder="blur" alt="Hand-inked cutaway blueprint of three spatial viewport slats mounted on a machined track linked via a vermilion bus to an isolated engine core" />
+        </div>
+        <figcaption class="cutaway-cap">
+          <span><strong>FIG. 01</strong> — Upper rail: Rune native slats (<code>#![forbid(unsafe_code)]</code>) · Lower core: <code>Slat Engine.app</code> (CEF 158 OSR)</span>
+          <span>Frame pipe: <span class="accent">Mach IOSurface</span> zero-copy</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="spatial-modes" aria-labelledby="plate-spatial" data-layout-root>
+      <div class="plate-head plate-head-strong">
+        <div>
+          <div class="eyebrow">Plate 02 // Spatial Workspace</div>
+          <h2 id="plate-spatial" class="plate-title">Strip &amp; Adaptive Tile</h2>
+        </div>
+        <div class="layout-toggle" role="group" aria-label="Workspace layout mode">
+          <button type="button" class="layout-btn is-active" data-layout-btn="strip" aria-pressed="true">Strip</button>
+          <button type="button" class="layout-btn" data-layout-btn="tile-2" aria-pressed="false">Tile 1&times;2</button>
+          <button type="button" class="layout-btn" data-layout-btn="tile-3" aria-pressed="false">Tile 1+2</button>
+          <button type="button" class="layout-btn" data-layout-btn="tile-4" aria-pressed="false">Tile 2&times;2</button>
+          <button type="button" class="layout-btn" data-layout-btn="tile-5" aria-pressed="false">Tile 5+</button>
+        </div>
+      </div>
+
+      <div class="layout-stage" data-layout-stage data-layout-mode="strip">
+        <div class="layout-meta-bar">
+          <div class="layout-meta-left">
+            <span class="layout-mode-badge" data-layout-label>STRIP MODE</span>
+            <span data-layout-summary>Horizontal scrolling rail · widths 50% / 75% / 100% · &plusmn;1 preload margin</span>
+          </div>
+          <span class="layout-pagination-pill" data-layout-pill hidden>2–5 of 7</span>
+        </div>
+
+        <div class="layout-viewport-wrap">
+          <div class="layout-viewport">
+            <div class="layout-slat" data-slot="1">
+              <div class="slat-top">
+                <span class="slat-pip" aria-hidden="true"></span>
+                <span class="slat-state" data-slat-state>VISIBLE</span>
+              </div>
+              <div class="slat-body">
+                <div class="slat-title" data-slat-title>Issue Queue</div>
+                <div class="slat-url" data-slat-url>linear.app/team/inbox</div>
+                <div class="slat-bars" aria-hidden="true"><span></span><span></span><span></span></div>
+              </div>
+              <div class="slat-foot">
+                <span data-slat-meta>50% preset</span>
+                <span data-slat-badge>SHIELD ON</span>
+              </div>
+            </div>
+
+            <div class="layout-slat is-focused" data-slot="2">
+              <div class="slat-top">
+                <span class="slat-pip" aria-hidden="true"></span>
+                <span class="slat-state" data-slat-state>FOCUSED</span>
+              </div>
+              <div class="slat-body">
+                <div class="slat-title" data-slat-title>Slat Architecture</div>
+                <div class="slat-url" data-slat-url>github.com/xchrisbailey/slat</div>
+                <div class="slat-bars" aria-hidden="true"><span></span><span></span><span></span></div>
+              </div>
+              <div class="slat-foot">
+                <span data-slat-meta>75% preset</span>
+                <span data-slat-badge>SHIELD ON</span>
+              </div>
+            </div>
+
+            <div class="layout-slat is-preload" data-slot="3">
+              <div class="slat-top">
+                <span class="slat-pip" aria-hidden="true"></span>
+                <span class="slat-state" data-slat-state>PRELOAD &plusmn;1</span>
+              </div>
+              <div class="slat-body">
+                <div class="slat-title" data-slat-title>CEF 158 Docs</div>
+                <div class="slat-url" data-slat-url>docs.example/cef-osr</div>
+                <div class="slat-bars" aria-hidden="true"><span></span><span></span><span></span></div>
+              </div>
+              <div class="slat-foot">
+                <span data-slat-meta>100% preset</span>
+                <span data-slat-badge>AWAKE</span>
+              </div>
+            </div>
+
+            <div class="layout-slat is-culled" data-slot="4">
+              <div class="slat-top">
+                <span class="slat-pip" aria-hidden="true"></span>
+                <span class="slat-state" data-slat-state>CULLED</span>
+              </div>
+              <div class="slat-body">
+                <div class="slat-title" data-slat-title>Archive Notes</div>
+                <div class="slat-url" data-slat-url>notes.example/archive</div>
+                <div class="slat-bars" aria-hidden="true"><span></span><span></span><span></span></div>
+              </div>
+              <div class="slat-foot">
+                <span data-slat-meta>75% preset</span>
+                <span data-slat-badge>HIDDEN</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="layout-legend">
+          <div>
+            <span class="legend-key"><span class="legend-swatch focused"></span>Focused</span>
+            <span class="legend-key"><span class="legend-swatch preload"></span>Preload &plusmn;1</span>
+            <span class="legend-key"><span class="legend-swatch culled"></span>Culled (<code>was_hidden(1)</code>)</span>
+          </div>
+          <span>Toggle with <code>t</code> · cycle width with <code>r</code></span>
+        </div>
+      </div>
+
+      <div class="spec-grid">
+        <div class="spec-card">
+          <div class="spec-card-label">Framing</div>
+          <div class="spec-card-val">Smooth Strip Rail</div>
+          <p>Focus changes scroll <code>strip_scroll_x</code> so the active Slat sits fully inside the viewport.</p>
+        </div>
+        <div class="spec-card">
+          <div class="spec-card-label">Residency</div>
+          <div class="spec-card-val">&plusmn;1 Preload Margin</div>
+          <p>Off-screen Slats past the neighbor margin are hidden in CEF to cap GPU and RAM overhead.</p>
+        </div>
+        <div class="spec-card">
+          <div class="spec-card-label">Containers</div>
+          <div class="spec-card-val">Shared or Isolated</div>
+          <p>Spaces share cookies by default or isolate storage per Space via <code>:space container</code>.</p>
+        </div>
+        <div class="spec-card">
+          <div class="spec-card-label">Invariants</div>
+          <div class="spec-card-val">tear-pbt Checked</div>
+          <p>Pure geometry in <code>slat-core::layout</code> proves zero overlap and viewport containment.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="split-plate" aria-labelledby="plate-cap">
+      <div>
+        <div class="eyebrow">Plate 03 // Capabilities</div>
+        <h2 id="plate-cap" class="plate-title">Built for the Keyboard.</h2>
+
+        <div class="index-list">
+          <div class="index-item">
+            <span class="index-num">01</span>
+            <div>
+              <h4>Dual-Layer KeyRouter &amp; Spaceman WM Safe</h4>
+              <p><code>Cmd</code> chords preempt everything; Vimium keys auto-yield inside page inputs and <code>PassThrough</code> (<code>i</code> / <code>Esc</code>). <code>Option</code> chords and 3-finger swipes stay untouched.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">02</span>
+            <div>
+              <h4>Prefix-Free Hint Mode in Native Rune</h4>
+              <p>Press <code>f</code> or <code>F</code> to draw Kraft-optimal home-row badges (<code>sadfjklewcmpgh</code>) over CEF's isolated-world hit geometry — zero DOM chrome injected.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">03</span>
+            <div>
+              <h4>Request-Layer Privacy &amp; slat-chromium 158</h4>
+              <p>34 disabled Chromium telemetry/AI features, 23 locked prefs, local <code>adblock-rust</code> rules, <code>Sec-GPC: 1</code>, tracking-param stripping, and HTTPS-First upgrades with local dev exemptions.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">04</span>
+            <div>
+              <h4>Direct Deadbolt Daemon &amp; Passkeys</h4>
+              <p>Connects to <code>daemon.sock</code> with Touch ID unlock and zeroized secret filling. Vault passphrases never enter Slat, and credentials never touch SQLite.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="eyebrow">Configuration // config.toml</div>
+        <h2 class="plate-title">Explicit Config.</h2>
+        <div class="code-plate">
+          <div class="code-plate-head">
+            <span>~/.config/slat/config.toml</span>
+            <span class="code-plate-tag">TOML</span>
+          </div>
+          <pre><code>theme             = <span class="s">"dark"</span>
+ui_font           = <span class="s">"open_mono"</span>
+accent_color      = <span class="s">"rose"</span>
+slat_gap          = <span class="s">"default"</span>
+corner_radius     = <span class="s">"rounded"</span>
+search_engine_url = <span class="s">"https://duckduckgo.com/?q={query}"</span>
+
+<span class="c"># Override bare Normal-mode bindings</span>
+[keybindings.bare]
+<span class="s">"s"</span> = <span class="s">"toggle_shield"</span>
+
+<span class="c"># Override Cmd chords (Option stays free)</span>
+[keybindings.cmd]
+<span class="s">"cmd+shift+r"</span> = <span class="s">"reload"</span></code></pre>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<section class="cta-strip">
+  <div class="cta-strip-inner">
+    <div>
+      <h3>Build and read the handbook.</h3>
+      <p>Package <code>Slat.app</code> locally on Apple Silicon or browse all six technical chapters.</p>
+    </div>
+    <div class="hero-actions">
+      <a class="btn-primary" href="{{ $site.base_path }}/docs/">Read the Handbook &rarr;</a>
+    </div>
+  </div>
+</section>
+
+{{#partial src="footer"}}

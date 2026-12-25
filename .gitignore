@@ -7,3 +7,5 @@
 Slat Engine.app/
 Slat.app/
 *.dat
+site/public/
+site/.marrow/

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="{{ $site.lang }}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{#if $page.path == '/'}}{{ $page.title }}{{#else}}{{ $page.title }} — {{ $site.title }}{{/if}}</title>
+<marrow:seo />
+<marrow:og-image template="og-card" width="1200" height="630" />
+<link rel="icon" href="<marrow:asset src='img/favicon.svg' />" type="image/svg+xml" />
+<marrow:style src="styles/slat.css" />
+</head>
+<body class="{{ $page.params.body_class | default("surface-bone") }}">
+{{{ $page.content }}}
+<marrow:script src="scripts/site.js" />
+</body>
+</html>

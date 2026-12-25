@@ -1,0 +1,26 @@
+<footer class="site-footer">
+  <div class="site-footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="{{ $site.base_path }}/">
+        <span class="brand-mark"><marrow:inline src="icons/logo-dark.svg" /></span>
+        <span class="brand-word">SLAT</span>
+      </a>
+      <p class="footer-copy">Spatial browsing, keyboard first. Built in Rust with <a href="https://github.com/anomalyco/rune" rel="noopener">Rune</a> and an isolated CEF 158 off-screen engine.</p>
+    </div>
+
+    <div class="footer-links">
+      <a href="{{ $site.base_path }}/docs/getting-started/">Getting Started</a>
+      <a href="{{ $site.base_path }}/docs/spaces-and-slats/">Spaces &amp; Slats</a>
+      <a href="{{ $site.base_path }}/docs/keybindings/">Keybindings</a>
+      <a href="{{ $site.base_path }}/docs/privacy-and-deadbolt/">Privacy &amp; Deadbolt</a>
+      <a href="{{ $site.base_path }}/docs/configuration/">Configuration</a>
+      <a href="{{ $site.base_path }}/docs/architecture/">Architecture</a>
+      <a href="{{ $site.repo }}" rel="noopener">GitHub</a>
+      <a href="{{ $site.chromium_repo }}" rel="noopener">slat-chromium</a>
+    </div>
+  </div>
+  <div class="site-footer-bar">
+    <span>Slat v{{ $site.version }} — Rust · Rune · CEF 158</span>
+    <span>Built with Marrow · macOS Apple Silicon</span>
+  </div>
+</footer>

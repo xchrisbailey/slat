@@ -1,0 +1,98 @@
+name: Deploy Site
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Site
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Install Marrow CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          MARROW_VERSION="v0.3.0"
+          mkdir -p "$RUNNER_TEMP/marrow"
+          curl -fsSL "https://raw.githubusercontent.com/xchrisbailey/marrow/main/install.sh" \
+            | sh -s -- --version "$MARROW_VERSION" --dir "$RUNNER_TEMP/marrow" --no-modify-path --no-completions
+          echo "$RUNNER_TEMP/marrow" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/marrow/marrow" --version
+
+      - name: Configure site URL and base_path for Pages
+        shell: bash
+        env:
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PAGES_ORIGIN: ${{ steps.pages.outputs.origin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          base_path = (os.environ.get("PAGES_BASE_PATH") or "").rstrip("/")
+          origin = (os.environ.get("PAGES_ORIGIN") or "https://xchrisbailey.github.io").rstrip("/")
+          site_url = f"{origin}{base_path}/"
+
+          cfg_path = Path("site/marrow.toml")
+          text = cfg_path.read_text(encoding="utf-8")
+
+          text = re.sub(r'^base_path\s*=.*\n?', '', text, flags=re.M)
+          text = f'base_path = "{base_path}"\n' + text
+
+          text = re.sub(
+              r'(\[site\][^\[]*?^url\s*=\s*)"[^"]*"',
+              lambda m: f'{m.group(1)}"{site_url}"',
+              text,
+              count=1,
+              flags=re.M | re.S,
+          )
+          cfg_path.write_text(text, encoding="utf-8")
+          print(f"Configured base_path={base_path!r} url={site_url!r}")
+          PY
+
+      - name: Build and verify site
+        shell: bash
+        run: |
+          set -euo pipefail
+          marrow build -r site --clean --minify --strict --stats
+          marrow check -r site --strict
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/public
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
