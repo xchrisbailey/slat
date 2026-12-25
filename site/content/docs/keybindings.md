@@ -107,6 +107,7 @@ Open the Omnibar and prefix input with `:` to run workspace, privacy, or panel c
 | `:bookmark [folder]` | Toggle or save a bookmark for the focused page |
 | `:bookmarks` / `:history` | Open Bookmarks or History manager |
 | `:settings` | Open the Settings panel |
+| `:update` | Check for or install Slat updates |
 | `:help` | Open the keybinding cheatsheet |
 
 ## Interactive Keybindings Editor
