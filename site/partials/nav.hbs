@@ -1,0 +1,23 @@
+<header class="site-nav {{#if surface == 'bone'}}site-nav-bone{{#else}}site-nav-dark{{/if}}">
+  <div class="site-nav-inner">
+    <a class="brand" href="{{ $site.base_path }}/">
+      <span class="brand-mark">{{#if surface == 'bone'}}<marrow:inline src="icons/logo-light.svg" />{{#else}}<marrow:inline src="icons/logo-dark.svg" />{{/if}}</span>
+      <span class="brand-word">SLAT</span>
+    </a>
+
+    <nav class="site-nav-links" aria-label="Primary">
+      <a href="{{ $site.base_path }}/docs/getting-started/">Guide</a>
+      <a href="{{ $site.base_path }}/docs/spaces-and-slats/">Spaces &amp; Slats</a>
+      <a href="{{ $site.base_path }}/docs/keybindings/">Keybindings</a>
+      <a href="{{ $site.base_path }}/docs/privacy-and-deadbolt/">Privacy</a>
+      <a href="{{ $site.base_path }}/docs/architecture/">Architecture</a>
+    </nav>
+
+    <div class="site-nav-meta">
+      {{#if surface == 'bone'}}
+      <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-label="Toggle chapter navigation">Chapters</button>
+      {{/if}}
+      <a class="version-badge" href="{{ $site.repo }}" rel="noopener">v{{ $site.version }}</a>
+    </div>
+  </div>
+</header>

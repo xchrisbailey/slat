@@ -1,0 +1,42 @@
+{{#partial src="nav" surface="bone"}}
+<div class="docs-shell">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation chapters">
+    <marrow:search placeholder="Search docs..." />
+    <div class="docs-sidebar-label">Handbook</div>
+    <ul class="docs-nav">
+      {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+      <li>
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
+          <span>{{ d.title }}</span>
+        </a>
+      </li>
+      {{/each}}
+    </ul>
+  </aside>
+
+  <main class="docs-main">
+    <header class="docs-header">
+      <div class="eyebrow">Slat v{{ $site.version }} // Documentation</div>
+      <h1>{{ $page.title }}</h1>
+      {{#if $page.summary}}<p class="docs-summary">{{ $page.summary }}</p>{{/if}}
+    </header>
+
+    <div class="prose">{{{ $page.content }}}</div>
+
+    <div class="chapter-grid">
+      {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+      {{#if d.params.chapter}}
+      <a class="chapter-card" href="{{ $site.base_path }}{{ d.path }}">
+        <span class="chap-label">Chapter {{ d.params.chapter }}</span>
+        <h2>{{ d.title }}</h2>
+        {{#if d.summary}}<p>{{ d.summary }}</p>{{/if}}
+      </a>
+      {{/if}}
+      {{/each}}
+    </div>
+  </main>
+
+  <aside class="docs-toc" aria-label="Overview"></aside>
+</div>
+{{#partial src="footer"}}

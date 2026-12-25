@@ -1,0 +1,56 @@
+[site]
+title = "Slat"
+url = "https://xchrisbailey.github.io/slat/"
+lang = "en"
+description = "Spatial browsing, keyboard first. A native macOS browser built in Rust and Rune with a minimal CEF 158 off-screen engine."
+version = "0.1.0"
+repo = "https://github.com/xchrisbailey/slat"
+chromium_repo = "https://github.com/xchrisbailey/slat-chromium"
+build_cmd = "git clone https://github.com/xchrisbailey/slat && cd slat && scripts/build-app-bundle.sh"
+
+[build]
+out_dir = "public"
+minify = false
+drafts = false
+
+[markdown]
+heading_ids = true
+unsafe_html = true
+highlight = true
+mermaid = true
+math = true
+anchor_links = "right"
+
+[images]
+widths = [640, 1200]
+formats = ["webp", "original"]
+jpeg_quality = 84
+webp_quality = 82
+encoder = "native"
+
+[collections.docs]
+required = ["title", "order"]
+[collections.docs.fields]
+title = "string"
+order = "int"
+summary = "string?"
+chapter = "string?"
+prev_path = "string?"
+prev_title = "string?"
+next_path = "string?"
+next_title = "string?"
+
+[search]
+enabled = true
+path = "/search-index.json"
+excerpt_len = 240
+
+[sitemap]
+enabled = true
+path = "/sitemap.xml"
+
+[robots]
+enabled = true
+sitemap = true
+allow = ["/"]
+disallow = []

@@ -1,0 +1,60 @@
+{{#partial src="nav" surface="bone"}}
+<div class="docs-shell">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation chapters">
+    <marrow:search placeholder="Search docs..." />
+    <div class="docs-sidebar-label">Handbook</div>
+    <ul class="docs-nav">
+      {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+      <li>
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
+          <span>{{ d.title }}</span>
+        </a>
+      </li>
+      {{/each}}
+    </ul>
+  </aside>
+
+  <main class="docs-main">
+    <article>
+      <header class="docs-header">
+        {{#if $page.params.chapter}}
+        <div class="eyebrow">Chapter {{ $page.params.chapter }} // Handbook</div>
+        {{#else}}
+        <div class="eyebrow">Slat // Handbook</div>
+        {{/if}}
+        <h1>{{ $page.title }}</h1>
+        {{#if $page.summary}}<p class="docs-summary">{{ $page.summary }}</p>{{/if}}
+      </header>
+
+      <div class="prose">{{{ $page.content }}}</div>
+    </article>
+
+    <nav class="docs-pager" aria-label="Chapter navigation">
+      {{#if $page.params.prev_path}}
+      <a class="pager-link" href="{{ $site.base_path }}{{ $page.params.prev_path }}">
+        <span class="pager-dir">&larr; Previous</span>
+        <span class="pager-title">{{ $page.params.prev_title }}</span>
+      </a>
+      {{/if}}
+      {{#if $page.params.next_path}}
+      <a class="pager-link next" href="{{ $site.base_path }}{{ $page.params.next_path }}">
+        <span class="pager-dir">Next &rarr;</span>
+        <span class="pager-title">{{ $page.params.next_title }}</span>
+      </a>
+      {{/if}}
+    </nav>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page">
+    {{#if $page.toc}}
+    <p class="docs-toc-label">On this page</p>
+    <ul>
+      {{#each $page.toc as h}}
+      <li><a href="#{{ h.id }}">{{ h.text }}</a></li>
+      {{/each}}
+    </ul>
+    {{/if}}
+  </aside>
+</div>
+{{#partial src="footer"}}
