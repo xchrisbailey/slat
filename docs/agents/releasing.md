@@ -34,3 +34,17 @@ These are the same values Normie uses (team `5U2B7W5F39`):
 | `APPLE_API_ISSUER` | the App Store Connect issuer UUID |
 
 The Developer ID certificate expires after five years. When it does, the import step fails with "No 'Developer ID Application' identity". Export the renewed certificate and update `CSC_LINK` and `CSC_KEY_PASSWORD`.
+
+## Auto-updates
+
+Packaged `Slat.app` builds include a pure-Rust GitHub Releases updater (`crates/slat-app/src/updater.rs`, `#![forbid(unsafe_code)]`) that checks `xchrisbailey/slat` releases (including prereleases) in the background when `auto_check_updates = true` (default). Users can also check or install via **Settings → General → Updates**, the top-rail update pill, or the `:update` Omnibar command.
+
+Before swapping `Slat.app`, the updater verifies:
+
+1. the companion `.sha256` digest matches the downloaded `.dmg`,
+2. `codesign --verify --deep --strict` succeeds on the staged `Slat.app`,
+3. both `Slat.app` (`dev.slat.browser`) and `Slat Engine.app` (`dev.slat.engine`) are signed with Developer ID Application for Team ID `5U2B7W5F39` with hardened runtime,
+4. `spctl --assess --type execute` accepts the staged bundle, and
+5. `Info.plist`'s `CFBundleShortVersionString` matches the release version.
+
+Once verified, a detached shell helper waits for `Slat` to exit, atomically swaps the bundle via sibling rename with rollback on failure, removes the backup, and relaunches the updated `Slat.app`.

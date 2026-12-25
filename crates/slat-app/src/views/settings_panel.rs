@@ -2,6 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
+use crate::updater::{CURRENT_VERSION, UpdateState};
 use crate::views::chrome;
 use rune::{
     Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
@@ -399,6 +400,102 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .child(new_slat_presets)
         .child(new_slat_input_row);
 
+    let (update_status_text, update_status_color) = match &state.update_state {
+        UpdateState::Idle => (
+            "Checks GitHub Releases (signed & notarized DMGs).".to_string(),
+            palette.fg_muted,
+        ),
+        UpdateState::Checking => ("Checking for updates…".to_string(), palette.fg_muted),
+        UpdateState::UpToDate { .. } => ("Slat is up to date.".to_string(), palette.success),
+        UpdateState::Available(r) => (
+            format!("Update v{} is available.", r.version),
+            palette.accent,
+        ),
+        UpdateState::Downloading {
+            release,
+            progress_pct: Some(pct),
+        } => (
+            format!("Downloading v{} ({pct}%)…", release.version),
+            palette.fg_muted,
+        ),
+        UpdateState::Downloading {
+            release,
+            progress_pct: None,
+        } => (
+            format!("Downloading v{}…", release.version),
+            palette.fg_muted,
+        ),
+        UpdateState::Verifying { .. } => (
+            "Verifying checksum, signature & Gatekeeper…".to_string(),
+            palette.fg_muted,
+        ),
+        UpdateState::Installing { .. } => (
+            "Installing update & restarting…".to_string(),
+            palette.accent,
+        ),
+        UpdateState::Error(err) => (err.clone(), palette.danger),
+    };
+
+    let auto_check_label = if state.config.auto_check_updates {
+        "Auto-check updates: On"
+    } else {
+        "Auto-check updates: Off"
+    };
+    let auto_check_row = row().w_full().min_w(0.0).child(choice_chip(
+        "settings-auto-check-updates",
+        auto_check_label,
+        state.config.auto_check_updates,
+        palette,
+        |app, _tx| app.toggle_auto_check_updates(),
+    ));
+
+    let mut update_actions = row().w_full().min_w(0.0).gap(6.0).center_y();
+    if let UpdateState::Available(r) = &state.update_state {
+        let install_label = format!("Install v{} & Relaunch", r.version);
+        update_actions = update_actions
+            .child(action_button(
+                "settings-update-install",
+                &install_label,
+                true,
+                palette,
+                |app, _tx| app.install_available_update(),
+            ))
+            .child(action_button(
+                "settings-update-notes",
+                "Release Notes",
+                false,
+                palette,
+                |app, _tx| app.open_update_release_notes(),
+            ));
+    }
+    if !state.update_state.is_busy() {
+        update_actions = update_actions.child(action_button(
+            "settings-update-check",
+            "Check for Updates",
+            false,
+            palette,
+            |app, _tx| app.check_for_updates(true),
+        ));
+    }
+
+    let updates_card = setting_card("Updates", palette)
+        .child(
+            text(format!("Current version: v{CURRENT_VERSION}"))
+                .font(body_style)
+                .color(palette.fg)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(update_status_text)
+                .font(body_style)
+                .color(update_status_color)
+                .w_full()
+                .wrap(),
+        )
+        .child(auto_check_row)
+        .child(update_actions);
+
     col()
         .key("settings-pane-general")
         .w_full()
@@ -406,6 +503,7 @@ fn render_general_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .gap(12.0)
         .child(search_card)
         .child(new_slat_card)
+        .child(updates_card)
 }
 
 fn font_key(font: UiFont) -> &'static str {

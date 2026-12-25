@@ -4,6 +4,10 @@ use crate::engine_host::{
     EngineBackend, RealEngineHost, escape_key_host_msg, key_event_to_host_msg, rune_mods_to_ipc,
 };
 use crate::theme::{ThemePalette, color_scheme_of};
+use crate::updater::{
+    LiveUpdaterBackend, MockUpdaterBackend, UpdateProgress, UpdateState, UpdateUiEvent,
+    UpdaterBackend,
+};
 use crate::views;
 use crate::views::context_menu::{
     self, ContextMenuAction, ContextMenuState, actionable_count, nth_actionable,
@@ -35,6 +39,7 @@ use slat_ipc::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
@@ -208,6 +213,11 @@ pub struct SlatApp {
     pub app_handle: Option<AppHandle<SlatApp>>,
     pub deadbolt_msg_tx: mpsc::Sender<DeadboltUiEvent>,
     pub deadbolt_msg_rx: mpsc::Receiver<DeadboltUiEvent>,
+    pub updater: Arc<dyn UpdaterBackend>,
+    pub update_state: UpdateState,
+    pub update_msg_tx: mpsc::Sender<UpdateUiEvent>,
+    pub update_msg_rx: mpsc::Receiver<UpdateUiEvent>,
+    auto_check_updates_flag: Arc<AtomicBool>,
 }
 
 impl SlatApp {
@@ -237,6 +247,8 @@ impl SlatApp {
             .unwrap_or_default();
         let bookmarked_urls = library_bookmarks.iter().map(|b| b.url.clone()).collect();
         let (deadbolt_msg_tx, deadbolt_msg_rx) = mpsc::channel();
+        let (update_msg_tx, update_msg_rx) = mpsc::channel();
+        let auto_check_updates_flag = Arc::new(AtomicBool::new(config.auto_check_updates));
 
         let mut app = Self {
             rt,
@@ -286,6 +298,11 @@ impl SlatApp {
             app_handle: None,
             deadbolt_msg_tx,
             deadbolt_msg_rx,
+            updater: Arc::new(MockUpdaterBackend::idle()),
+            update_state: UpdateState::Idle,
+            update_msg_tx,
+            update_msg_rx,
+            auto_check_updates_flag,
         };
         app.ensure_initial_slats_created();
         app
@@ -318,8 +335,13 @@ impl SlatApp {
             Arc::new(LiveDeadboltBackend::spawn_default())
         };
         let mut app = Self::with_backends(rt, config, store, engine, deadbolt);
+        app.set_updater(Arc::new(LiveUpdaterBackend::new()));
         app.config_path = config_path;
         Ok(app)
+    }
+
+    pub fn set_updater(&mut self, updater: Arc<dyn UpdaterBackend>) {
+        self.updater = updater;
     }
 
     pub fn set_config_path(&mut self, path: Option<PathBuf>) {
@@ -786,6 +808,16 @@ impl SlatApp {
             "bookmarks" | "bms" => self.open_library(LibraryTab::Bookmarks),
             "history" | "hist" => self.open_library(LibraryTab::History),
             "settings" | "prefs" | "config" => self.open_settings(),
+            "update" => {
+                if args.trim().eq_ignore_ascii_case("check") {
+                    self.check_for_updates(true);
+                } else if matches!(self.update_state, UpdateState::Available(_)) {
+                    self.install_available_update();
+                } else {
+                    self.check_for_updates(true);
+                    self.status_notice = Some("Checking for updates…".to_string());
+                }
+            }
             _ => {
                 self.status_notice = Some(format!("Unknown command: :{name}"));
             }
@@ -2036,6 +2068,11 @@ impl SlatApp {
         }
     }
 
+    pub fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.open_settings();
+        self.set_settings_tab(tab);
+    }
+
     pub fn set_settings_tab(&mut self, tab: SettingsTab) {
         self.settings.tab = tab;
         self.settings.recording_action = None;
@@ -3138,6 +3175,195 @@ impl SlatApp {
         self.persist_config(msg);
     }
 
+    pub fn toggle_auto_check_updates(&mut self) {
+        self.config.auto_check_updates = !self.config.auto_check_updates;
+        self.auto_check_updates_flag
+            .store(self.config.auto_check_updates, Ordering::Relaxed);
+        let msg = if self.config.auto_check_updates {
+            "Auto-check updates: On"
+        } else {
+            "Auto-check updates: Off"
+        };
+        self.persist_config(msg);
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        if manual {
+            self.update_state = UpdateState::Checking;
+        }
+        let updater = Arc::clone(&self.updater);
+        let tx = self.update_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || updater.check_latest())
+                .await
+                .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+            let _ = tx.send(UpdateUiEvent::CheckFinished { result, manual });
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, _tx| {
+                    app.drain_update_events();
+                });
+            }
+        });
+    }
+
+    pub fn install_available_update(&mut self) {
+        let Some(release) = self.update_state.available_release().cloned() else {
+            return;
+        };
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            progress_pct: None,
+        };
+        let updater = Arc::clone(&self.updater);
+        let tx = self.update_msg_tx.clone();
+        let waker = self.waker.clone();
+        let app_handle = self.app_handle.clone();
+        self.rt.spawn(async move {
+            let progress_tx = tx.clone();
+            let progress_waker = waker.clone();
+            let progress_handle = app_handle.clone();
+            let progress_release = release.clone();
+            let stage_release = release.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let on_progress = |progress: UpdateProgress| {
+                    let _ = progress_tx.send(UpdateUiEvent::Progress {
+                        release: progress_release.clone(),
+                        progress,
+                    });
+                    if let Some(ref w) = progress_waker {
+                        w();
+                    }
+                    if let Some(ref handle) = progress_handle {
+                        handle.update(|app, _tx| {
+                            app.drain_update_events();
+                        });
+                    }
+                };
+                updater.download_and_stage(&stage_release, &on_progress)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Update task failed: {e}")));
+
+            match res {
+                Ok(staged) => {
+                    let _ = tx.send(UpdateUiEvent::Staged { release, staged });
+                }
+                Err(err) => {
+                    let _ = tx.send(UpdateUiEvent::InstallFailed(err));
+                }
+            }
+            if let Some(ref w) = waker {
+                w();
+            }
+            if let Some(ref handle) = app_handle {
+                handle.update(|app, _tx| {
+                    app.drain_update_events();
+                });
+            }
+        });
+    }
+
+    pub fn open_update_release_notes(&mut self) {
+        let Some(rel) = self.update_state.available_release().cloned() else {
+            return;
+        };
+        if !rel.html_url.is_empty() {
+            self.close_settings();
+            self.open_slat(&rel.html_url);
+        }
+    }
+
+    pub fn drain_update_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.update_msg_rx.try_recv() {
+            changed = true;
+            match ev {
+                UpdateUiEvent::CheckFinished { result, manual } => match result {
+                    Ok(Some(rel)) => {
+                        if !matches!(
+                            self.update_state,
+                            UpdateState::Downloading { .. }
+                                | UpdateState::Verifying { .. }
+                                | UpdateState::Installing { .. }
+                        ) {
+                            let ver = rel.version.clone();
+                            self.update_state = UpdateState::Available(rel);
+                            if manual {
+                                self.status_notice = Some(format!("Update v{ver} available"));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if !matches!(
+                            self.update_state,
+                            UpdateState::Downloading { .. }
+                                | UpdateState::Verifying { .. }
+                                | UpdateState::Installing { .. }
+                        ) {
+                            self.update_state = UpdateState::UpToDate {
+                                checked_at_epoch: now_epoch_secs(),
+                            };
+                            if manual {
+                                self.status_notice = Some("Slat is up to date".to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.update_state = UpdateState::Error(err.clone());
+                            self.status_notice = Some(format!("Update check failed: {err}"));
+                        }
+                    }
+                },
+                UpdateUiEvent::Progress { release, progress } => match progress {
+                    UpdateProgress::Downloading(progress_pct) => {
+                        self.update_state = UpdateState::Downloading {
+                            release,
+                            progress_pct,
+                        };
+                    }
+                    UpdateProgress::Verifying => {
+                        self.update_state = UpdateState::Verifying { release };
+                    }
+                },
+                UpdateUiEvent::Staged { release, staged } => {
+                    self.update_state = UpdateState::Installing { release };
+                    self.dirty = true;
+                    self.flush_persistence();
+                    self.engine.shutdown();
+                    match self.updater.launch_swap_and_relaunch(&staged) {
+                        Ok(()) => {
+                            if self.updater.should_quit_after_swap() {
+                                if let Some(ref handle) = self.app_handle {
+                                    handle.quit();
+                                } else {
+                                    std::process::exit(0);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.update_state = UpdateState::Error(err.clone());
+                            self.status_notice = Some(format!("Update failed: {err}"));
+                        }
+                    }
+                }
+                UpdateUiEvent::InstallFailed(err) => {
+                    self.update_state = UpdateState::Error(err.clone());
+                    self.status_notice = Some(format!("Update failed: {err}"));
+                }
+            }
+        }
+        changed
+    }
+
     pub fn reload_filters_from_settings(&mut self) {
         self.engine.send(HostMsg::ReloadFilters);
         let msg = "Reloaded local filter lists";
@@ -3174,6 +3400,9 @@ impl SlatApp {
         self.config.search_engine_url = defaults.search_engine_url;
         self.config.default_new_slat_url = defaults.default_new_slat_url;
         self.config.auto_update_filters = defaults.auto_update_filters;
+        self.config.auto_check_updates = defaults.auto_check_updates;
+        self.auto_check_updates_flag
+            .store(self.config.auto_check_updates, Ordering::Relaxed);
         self.config.widevine_cdm_path = defaults.widevine_cdm_path;
         self.config.keybindings = defaults.keybindings;
         self.settings.recording_action = None;
@@ -4075,7 +4304,7 @@ fn setup(app: &mut SlatApp, waker: Waker) {
     app.engine.set_waker(waker.clone());
     if let Some(mut rx) = app.vault_rx.take() {
         let tx = app.deadbolt_msg_tx.clone();
-        let w = waker;
+        let w = waker.clone();
         let app_handle = app.app_handle.clone();
         app.rt.spawn(async move {
             while rx.changed().await.is_ok() {
@@ -4092,6 +4321,45 @@ fn setup(app: &mut SlatApp, waker: Waker) {
             }
         });
     }
+    if app.updater.supports_background_checks() {
+        let updater = Arc::clone(&app.updater);
+        let auto_flag = Arc::clone(&app.auto_check_updates_flag);
+        let tx = app.update_msg_tx.clone();
+        let w = waker;
+        let app_handle = app.app_handle.clone();
+        app.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(4 * 60 * 60));
+            loop {
+                interval.tick().await;
+                if !auto_flag.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let u = Arc::clone(&updater);
+                let result = tokio::task::spawn_blocking(move || u.check_latest())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+                let should_wake = matches!(result, Ok(Some(_)));
+                if tx
+                    .send(UpdateUiEvent::CheckFinished {
+                        result,
+                        manual: false,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if should_wake {
+                    w();
+                    if let Some(ref handle) = app_handle {
+                        handle.update(|app, _tx| {
+                            app.drain_update_events();
+                        });
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn poll(app: &mut SlatApp, _now_s: f64, tx: &mut Tx) -> bool {
@@ -4103,6 +4371,9 @@ fn poll(app: &mut SlatApp, _now_s: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if app.drain_deadbolt_events(Some(tx)) {
+        changed = true;
+    }
+    if app.drain_update_events() {
         changed = true;
     }
     if app.step_strip_scroll_animation() {
@@ -6148,5 +6419,138 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn headless_updater_check_notify_settings_and_install_zero_overflow() {
+        use crate::updater::UpdateRelease;
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slat.db");
+        let cfg_path = tmp.path().join("config.toml");
+
+        let release = UpdateRelease {
+            version: "0.2.0".to_string(),
+            tag_name: "v0.2.0".to_string(),
+            html_url: "https://github.com/xchrisbailey/slat/releases/tag/v0.2.0".to_string(),
+            dmg_name: "Slat-0.2.0-arm64.dmg".to_string(),
+            dmg_url: "https://github.com/xchrisbailey/slat/releases/download/v0.2.0/Slat-0.2.0-arm64.dmg".to_string(),
+            sha256_url: "https://github.com/xchrisbailey/slat/releases/download/v0.2.0/Slat-0.2.0-arm64.dmg.sha256".to_string(),
+            dmg_size_bytes: 120_000_000,
+            notes: "Bug fixes".to_string(),
+        };
+        let mock_updater = Arc::new(MockUpdaterBackend::with_release(release));
+
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open(&db_path).unwrap();
+        let engine = MockEngineHost::new();
+        let sent_log = engine.sent_log();
+        let deadbolt: Arc<dyn DeadboltBackend> =
+            Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+        let mut app_state = SlatApp::with_backends(
+            rt_tokio,
+            Config::default(),
+            store,
+            Box::new(engine),
+            deadbolt,
+        );
+        app_state.set_config_path(Some(cfg_path.clone()));
+        app_state.set_updater(mock_updater.clone());
+
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app_state)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.overflow_warnings().is_empty());
+
+        // Trigger :update check and wait for UpdateState::Available.
+        rt.update(|app, _tx| {
+            app.submit_omnibar(":update");
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(rt.state.update_state, UpdateState::Available(_))
+            && Instant::now() < deadline
+        {
+            rt.update(|app, _tx| {
+                app.drain_update_events();
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(rt.state.update_state, UpdateState::Available(_)));
+        assert_eq!(mock_updater.check_count(), 1);
+
+        // Top-rail update pill renders with 0 overflow at wide and narrow sizes.
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "wide rail overflow: {:?}",
+            rt.overflow_warnings()
+        );
+        rt.set_viewport((720.0, 520.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "narrow rail overflow: {:?}",
+            rt.overflow_warnings()
+        );
+
+        // Open Settings -> General by clicking the top-rail pill.
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.click("update-pill");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.settings.tab, SettingsTab::General);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "wide settings overflow: {:?}",
+            rt.overflow_warnings()
+        );
+        rt.set_viewport((720.0, 520.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "narrow settings overflow: {:?}",
+            rt.overflow_warnings()
+        );
+
+        // Toggle auto_check_updates and verify persistence (at wide viewport so card is visible).
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.click("settings-auto-check-updates");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.auto_check_updates);
+        let reloaded_cfg = Config::load_or_default(&cfg_path);
+        assert!(!reloaded_cfg.auto_check_updates);
+
+        // Install update and verify engine shutdown + swap launch.
+        rt.update(|app, _tx| {
+            app.install_available_update();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mock_updater.swap_launched() && Instant::now() < deadline {
+            rt.update(|app, _tx| {
+                app.drain_update_events();
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mock_updater.swap_launched());
+        assert!(matches!(
+            rt.state.update_state,
+            UpdateState::Installing { .. }
+        ));
+        assert!(
+            sent_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| matches!(m, HostMsg::Shutdown))
+        );
     }
 }

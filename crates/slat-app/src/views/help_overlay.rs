@@ -174,6 +174,7 @@ fn omnibar_commands_section() -> BindingSection {
             (":bookmark [folder]".to_string(), "Bookmark current page"),
             (":bookmarks / :history".to_string(), "Open Library manager"),
             (":settings".to_string(), "Open settings panel"),
+            (":update".to_string(), "Check for or install Slat updates"),
             (":help".to_string(), "Open this cheatsheet"),
         ],
     }
