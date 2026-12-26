@@ -1,6 +1,6 @@
 [site]
 title = "Slat"
-url = "https://xchrisbailey.github.io/slat/"
+url = "https://slat.srcery.computer/"
 lang = "en"
 description = "Spatial browsing, keyboard first. A native macOS browser built in Rust and Rune with a minimal CEF 158 off-screen engine."
 version = "0.1.0"

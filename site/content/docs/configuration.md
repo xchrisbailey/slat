@@ -27,6 +27,7 @@ Slat loads configuration from `~/.config/slat/config.toml` (falling back to comp
 | `search_engine_url` | string with `{query}` | `"https://duckduckgo.com/?q={query}"` | Omnibar search query template |
 | `default_new_slat_url` | string URL | `"https://duckduckgo.com"` | Initial URL for newly created Slats |
 | `auto_update_filters` | bool | `false` | Opt-in flag for automatic filter refreshes |
+| `auto_check_updates` | bool | `true` | Check GitHub Releases for Slat updates in the background |
 | `widevine_cdm_path` | optional path string | unset | Optional path to a user-supplied Widevine CDM directory |
 
 ## Example `config.toml`
@@ -42,6 +43,7 @@ corner_radius        = "rounded"
 search_engine_url    = "https://kagi.com/search?q={query}"
 default_new_slat_url = "about:blank"
 auto_update_filters  = false
+auto_check_updates   = true
 
 [keybindings.bare]
 "s" = "toggle_shield"
