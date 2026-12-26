@@ -314,6 +314,123 @@ pub fn compute_tile_layout(
     }
 }
 
+/// Minimum readable card height in points for Space Overview before vertical scrolling kicks in.
+pub const OVERVIEW_MIN_CARD_HEIGHT: f32 = 148.0;
+
+/// Minimum card width in points before adaptive Overview columns step down for narrow viewports.
+const OVERVIEW_MIN_CARD_WIDTH: f32 = 180.0;
+
+/// Computed grid-relative rectangle for a Slat card in Space Overview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewCardRect {
+    pub slat_id: SlatId,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub col: usize,
+    pub row: usize,
+    pub focused: bool,
+}
+
+/// Output of [`compute_overview_layout`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverviewLayout {
+    pub cards: Vec<OverviewCardRect>,
+    pub cols: usize,
+    pub rows: usize,
+    pub content_height: f32,
+}
+
+/// Computes a pure, deterministic floating grid layout for all Slats in `space`.
+///
+/// Adaptive columns: `1 -> 1`, `2–4 -> 2`, `5–9 -> 3`, `10+ -> 4` (clamped down on narrow
+/// viewports so cards stay at least ~180pt wide). Rows overflow vertically once cards would
+/// shrink below [`OVERVIEW_MIN_CARD_HEIGHT`].
+pub fn compute_overview_layout(
+    space: &SpaceState,
+    viewport_w: f32,
+    viewport_h: f32,
+    gap: f32,
+) -> OverviewLayout {
+    let total = space.slats.len();
+    if total == 0 {
+        return OverviewLayout {
+            cards: Vec::new(),
+            cols: 0,
+            rows: 0,
+            content_height: 0.0,
+        };
+    }
+
+    let vw = sanitize_dim(viewport_w);
+    let vh = sanitize_dim(viewport_h);
+    let gap = sanitize_gap(gap).min((vw - 2.0).max(0.0));
+
+    let mut cols = match total {
+        1 => 1,
+        2..=4 => 2,
+        5..=9 => 3,
+        _ => 4,
+    };
+    while cols > 1 {
+        let candidate_w = (vw - gap * ((cols - 1) as f32)) / (cols as f32);
+        if candidate_w >= OVERVIEW_MIN_CARD_WIDTH {
+            break;
+        }
+        cols -= 1;
+    }
+
+    let rows = total.div_ceil(cols);
+    let (card_w, card_h) = if total == 1 {
+        let w = (vw * 0.72).clamp(240.0_f32.min(vw), vw);
+        let h = (vh * 0.78).clamp(OVERVIEW_MIN_CARD_HEIGHT.min(vh), vh);
+        (w.max(1.0), h.max(1.0))
+    } else {
+        let w = ((vw - gap * (cols.saturating_sub(1) as f32)) / (cols as f32)).max(1.0);
+        let avail_h = (vh - gap * (rows.saturating_sub(1) as f32)) / (rows as f32);
+        let max_card_h = (w * 0.72).max(OVERVIEW_MIN_CARD_HEIGHT);
+        let h = avail_h.min(max_card_h).max(OVERVIEW_MIN_CARD_HEIGHT);
+        (w, h)
+    };
+
+    let grid_h = (rows as f32) * card_h + (rows.saturating_sub(1) as f32) * gap;
+    let offset_y = if grid_h < vh {
+        ((vh - grid_h) * 0.5).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut cards = Vec::with_capacity(total);
+    for (idx, slat) in space.slats.iter().enumerate() {
+        let row = idx / cols;
+        let col = idx % cols;
+        let row_start = row * cols;
+        let row_count = (total - row_start).min(cols);
+        let row_w = (row_count as f32) * card_w + (row_count.saturating_sub(1) as f32) * gap;
+        let row_x0 = ((vw - row_w) * 0.5).max(0.0);
+        let x = row_x0 + (col as f32) * (card_w + gap);
+        let y = offset_y + (row as f32) * (card_h + gap);
+        cards.push(OverviewCardRect {
+            slat_id: slat.id,
+            x,
+            y,
+            width: card_w,
+            height: card_h,
+            col,
+            row,
+            focused: space.focused_slat == Some(slat.id),
+        });
+    }
+
+    OverviewLayout {
+        cards,
+        cols,
+        rows,
+        content_height: offset_y + grid_h,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +559,87 @@ mod tests {
         let space = make_space(&presets, 3, 0.0, 1);
         let layout = compute_tile_layout(&space, 1200.0, 800.0, 8.0);
         assert_eq!(layout.pagination.pill_text().as_deref(), Some("2–5 of 7"));
+    }
+
+    fn overview_cards_overlap(a: &OverviewCardRect, b: &OverviewCardRect) -> bool {
+        const EPS: f32 = 1e-3;
+        a.x + EPS < b.x + b.width
+            && b.x + EPS < a.x + a.width
+            && a.y + EPS < b.y + b.height
+            && b.y + EPS < a.y + a.height
+    }
+
+    #[test]
+    fn overview_layout_invariants_pbt() {
+        let overview_gen = pbt_gen::tuple((
+            pbt_gen::usize_range(1..=24),
+            pbt_gen::usize_range(0..=23),
+            pbt_gen::f32_range(260.0..=2400.0),
+            pbt_gen::f32_range(220.0..=1600.0),
+            pbt_gen::f32_range(0.0..=28.0),
+        ));
+
+        property(overview_gen, |_cx, (count, focus_raw, vw, vh, gap)| {
+            let presets = vec![WidthPreset::ThreeQuarter; count];
+            let focus_idx = focus_raw % count;
+            let space = make_space(&presets, focus_idx, 0.0, 0);
+            let layout = compute_overview_layout(&space, vw, vh, gap);
+
+            prop_assert_eq!(layout.cards.len(), count);
+            prop_assert!(layout.cols >= 1 && layout.rows >= 1);
+            prop_assert!(layout.content_height >= 0.0);
+
+            // Deterministic ordering preserved and exactly one focused card.
+            for (i, card) in layout.cards.iter().enumerate() {
+                prop_assert_eq!(card.slat_id, space.slats[i].id);
+                prop_assert_eq!(card.focused, Some(card.slat_id) == space.focused_slat);
+                prop_assert!(card.x >= -1e-3);
+                prop_assert!(card.x + card.width <= vw + 1e-2);
+                prop_assert!(card.y >= -1e-3);
+                prop_assert!(card.y + card.height <= layout.content_height + 1e-2);
+                prop_assert!(card.width > 0.0 && card.height > 0.0);
+            }
+
+            // Zero overlap between any two cards.
+            for i in 0..layout.cards.len() {
+                for j in (i + 1)..layout.cards.len() {
+                    prop_assert!(
+                        !overview_cards_overlap(&layout.cards[i], &layout.cards[j]),
+                        "overview cards must not overlap"
+                    );
+                }
+            }
+        })
+        .check();
+    }
+
+    #[test]
+    fn overview_layout_adaptive_column_counts_and_empty() {
+        let empty = make_space(&[], 0, 0.0, 0);
+        let empty_layout = compute_overview_layout(&empty, 1280.0, 764.0, 16.0);
+        assert!(empty_layout.cards.is_empty());
+        assert_eq!(empty_layout.cols, 0);
+        assert_eq!(empty_layout.rows, 0);
+        assert_eq!(empty_layout.content_height, 0.0);
+
+        for (count, expected_cols) in [(1, 1), (2, 2), (4, 2), (5, 3), (9, 3), (10, 4), (18, 4)] {
+            let presets = vec![WidthPreset::ThreeQuarter; count];
+            let space = make_space(&presets, 0, 0.0, 0);
+            let layout = compute_overview_layout(&space, 1232.0, 690.0, 16.0);
+            assert_eq!(layout.cols, expected_cols, "count={count}");
+            assert_eq!(layout.cards.len(), count);
+        }
+
+        // 18 Slats must scroll vertically (content_height > viewport height) with min card height.
+        let presets = vec![WidthPreset::ThreeQuarter; 18];
+        let space = make_space(&presets, 0, 0.0, 0);
+        let layout = compute_overview_layout(&space, 1232.0, 690.0, 16.0);
+        assert!(layout.content_height > 690.0);
+        assert!(
+            layout
+                .cards
+                .iter()
+                .all(|c| c.height >= OVERVIEW_MIN_CARD_HEIGHT - 1e-3)
+        );
     }
 }

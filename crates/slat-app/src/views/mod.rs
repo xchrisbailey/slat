@@ -8,6 +8,7 @@ pub mod help_overlay;
 pub mod hint_overlay;
 pub mod library_panel;
 pub mod omnibar;
+pub mod overview;
 pub mod passkey_ui;
 pub mod settings_panel;
 pub mod space_manager;

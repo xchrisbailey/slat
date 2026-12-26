@@ -36,6 +36,10 @@ fn build_spaces_and_slats(overrides: &KeymapOverrides) -> BindingSection {
                 "Toggle Strip / Tile mode",
             ),
             (
+                fmt_pair(overrides, "toggle_overview", "toggle_overview_cmd"),
+                "Toggle Space Overview",
+            ),
+            (
                 fmt_one(overrides, "cycle_width_preset"),
                 "Cycle Strip width preset",
             ),
@@ -166,6 +170,7 @@ fn omnibar_commands_section() -> BindingSection {
             ),
             (":spaces".to_string(), "Open Space management panel"),
             (":tile / :strip".to_string(), "Switch layout mode"),
+            (":overview".to_string(), "Open Space Overview grid"),
             (":shield".to_string(), "Toggle adblock & farbling shield"),
             (":update-filters".to_string(), "Reload local filter lists"),
             (":theme <system|light|dark>".to_string(), "Set UI theme"),

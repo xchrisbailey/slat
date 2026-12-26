@@ -431,6 +431,20 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         is_cmd: false,
     },
     KeybindingSpec {
+        id: "toggle_overview",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Toggle Space Overview",
+        default_key: "z",
+        is_cmd: false,
+    },
+    KeybindingSpec {
+        id: "toggle_overview_cmd",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Toggle Space Overview (Cmd)",
+        default_key: "cmd+shift+o",
+        is_cmd: true,
+    },
+    KeybindingSpec {
         id: "cycle_width_preset",
         category: KeybindingCategory::SpacesAndSlats,
         label: "Cycle Strip width preset",
@@ -558,6 +572,7 @@ impl KeymapOverrides {
             "move_slat_left" => Some(Action::MoveSlatDelta(-1)),
             "move_slat_right" => Some(Action::MoveSlatDelta(1)),
             "toggle_layout_mode" => Some(Action::ToggleLayoutMode),
+            "toggle_overview" | "toggle_overview_cmd" => Some(Action::ToggleOverview),
             "cycle_width_preset" => Some(Action::CycleWidthPreset),
             "new_slat" => Some(Action::NewSlat),
             "close_slat" | "close_slat_cmd" => Some(Action::CloseSlat),
@@ -987,6 +1002,8 @@ widevine_cdm_path = "/tmp/widevine"
         km.reset_all();
         assert_eq!(km.effective_key_for("reload"), "cmd+r");
         assert!(!km.has_override_for("reload"));
+        assert_eq!(km.effective_key_for("toggle_overview"), "z");
+        assert_eq!(km.effective_key_for("toggle_overview_cmd"), "cmd+shift+o");
     }
 
     #[test]

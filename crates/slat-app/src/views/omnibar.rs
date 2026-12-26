@@ -49,6 +49,7 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":spaces", "Open Space management panel"),
             (":tile", "Switch active Space to Tile mode"),
             (":strip", "Switch active Space to Strip mode"),
+            (":overview", "Zoom out Space Overview grid"),
             (":shield", "Toggle adblock shield for current site"),
             (":update-filters", "Reload local filter lists"),
             (":theme <system|light|dark>", "Set UI theme"),

@@ -57,7 +57,7 @@ auto_check_updates   = true
 Override bindings under `[keybindings.bare]` (Normal-mode single keys) or `[keybindings.cmd]` (`cmd+<key>` or `cmd+shift+<key>`), mapping each key to an action ID:
 
 - **Navigation**: `open_omnibar`, `open_omnibar_cmd`, `open_omnibar_new_slat`, `go_back`, `go_forward`, `reload`, `scroll_down`, `scroll_up`, `scroll_left`, `scroll_right`, `scroll_half_down`, `scroll_half_up`, `scroll_bottom`, `open_find`, `toggle_downloads`, `toggle_bookmark`, `open_bookmarks`, `open_history`, `zoom_in`, `zoom_out`, `zoom_reset`
-- **Spaces & Slats**: `focus_prev_slat`, `focus_next_slat`, `move_slat_left`, `move_slat_right`, `toggle_layout_mode`, `cycle_width_preset`, `new_slat`, `close_slat`, `close_slat_cmd`, `reopen_closed_slat`, `reopen_closed_slat_cmd`, `open_space_switcher`
+- **Spaces & Slats**: `focus_prev_slat`, `focus_next_slat`, `move_slat_left`, `move_slat_right`, `toggle_layout_mode`, `toggle_overview`, `toggle_overview_cmd`, `cycle_width_preset`, `new_slat`, `close_slat`, `close_slat_cmd`, `reopen_closed_slat`, `reopen_closed_slat_cmd`, `open_space_switcher`
 - **Modes & Privacy**: `enter_hint_mode`, `enter_hint_mode_new_slat`, `enter_pass_through`, `open_deadbolt_picker`, `toggle_shield`, `toggle_devtools`, `toggle_settings`, `toggle_help`
 
 ### Validation Rules

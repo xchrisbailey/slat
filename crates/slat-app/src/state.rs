@@ -22,8 +22,9 @@ use slat_core::store::Store;
 use slat_core::{
     AccentColor, Action, BookmarkRecord, Config, CornerRadius, DownloadRecord, DownloadStatus,
     HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, KeymapOverrides,
-    LayoutMode, Modifiers, ResolvedInput, RouteOutcome, SlatGap, SlatId, SlatRect, SpaceContainer,
-    SpaceId, ThemeMode, UiFont, UiFontSize, WindowPadding, WorkspaceState, compute_strip_layout,
+    LayoutMode, Modifiers, OverviewHintSession, OverviewHintStep, ResolvedInput, RouteOutcome,
+    SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize,
+    WindowPadding, WorkspaceState, compute_overview_layout, compute_strip_layout,
     compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
 };
 use slat_deadbolt::{
@@ -164,6 +165,21 @@ pub struct DownloadToast {
     pub error: Option<String>,
 }
 
+/// State for the zoomed-out Space Overview floating grid.
+#[derive(Debug, Clone, Default)]
+pub struct OverviewState {
+    pub open: bool,
+    pub session: Option<OverviewHintSession>,
+    pub selected_index: usize,
+}
+
+impl OverviewState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.session = None;
+    }
+}
+
 /// Core Slat desktop application state driven by `rune::AppSpec`.
 pub struct SlatApp {
     pub rt: Arc<Runtime>,
@@ -189,6 +205,7 @@ pub struct SlatApp {
     pub devtools_by_target: HashMap<SlatId, SlatId>,
     pub hint_session: Option<HintSession>,
     pub hint_new_slat_pending: bool,
+    pub overview: OverviewState,
     pub deadbolt_picker: DeadboltPickerState,
     pub passkey_prompt: PasskeyPromptState,
     pub conditional_passkeys: HashMap<SlatId, PendingConditionalPasskey>,
@@ -274,6 +291,7 @@ impl SlatApp {
             devtools_by_target: HashMap::new(),
             hint_session: None,
             hint_new_slat_pending: false,
+            overview: OverviewState::default(),
             deadbolt_picker: DeadboltPickerState::default(),
             passkey_prompt: PasskeyPromptState::default(),
             conditional_passkeys: HashMap::new(),
@@ -577,6 +595,7 @@ impl SlatApp {
 
     pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
         self.help_open = false;
+        self.overview.close();
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
@@ -618,6 +637,9 @@ impl SlatApp {
         if let Some(target_id) = self.devtools_target_for(slat_id) {
             self.close_devtools_for_target(target_id);
             self.focus_slat(target_id);
+            if self.overview.open {
+                self.refresh_overview_session();
+            }
             return;
         }
         if self.devtools_by_target.contains_key(&slat_id) {
@@ -641,6 +663,9 @@ impl SlatApp {
             self.surfaces.remove(&slat_id);
             self.created_slats.remove(&slat_id);
             self.visibility_cache.remove(&slat_id);
+            if self.overview.open {
+                self.refresh_overview_session();
+            }
             let (vw, vh, scale) = self.last_viewport;
             self.reframe_strip_to_focused();
             self.sync_visibility(vw, vh, scale);
@@ -649,14 +674,22 @@ impl SlatApp {
     }
 
     pub fn focus_slat(&mut self, slat_id: SlatId) {
+        let (vw, vh, scale) = self.last_viewport;
+        let pad = self.config.window_padding.pts();
+        let gap = self.config.slat_gap.pts();
+        let inner_w = (vw - pad * 2.0).max(1.0);
+        let inner_h = (vh - pad * 2.0).max(1.0);
         let space = self.workspace.active_space_mut();
         if space.slats.iter().any(|s| s.id == slat_id) {
             space.focused_slat = Some(slat_id);
+            if space.layout_mode == LayoutMode::Tile {
+                let layout = compute_tile_layout(space, inner_w, inner_h, gap);
+                space.tile_window_start = layout.pagination.start_index;
+            }
             self.engine.send(HostMsg::FocusSlat {
                 slat_id,
                 focused: true,
             });
-            let (vw, vh, scale) = self.last_viewport;
             self.reframe_strip_to_focused();
             self.sync_visibility(vw, vh, scale);
             self.mark_dirty();
@@ -777,6 +810,9 @@ impl SlatApp {
                 self.sync_visibility(vw, vh, scale);
                 self.mark_dirty();
             }
+            "overview" => {
+                self.open_overview();
+            }
             "shield" => self.toggle_shield_for_focused(),
             "update-filters" => {
                 self.engine.send(HostMsg::ReloadFilters);
@@ -862,8 +898,62 @@ impl SlatApp {
             self.target_strip_scroll_x = self.workspace.active_space().strip_scroll_x;
             self.reframe_strip_to_focused();
             self.sync_visibility(vw, vh, scale);
+            if self.overview.open {
+                self.input_mode = InputMode::Overview;
+                self.refresh_overview_session();
+            }
             self.mark_dirty();
         }
+    }
+
+    pub fn refresh_overview_session(&mut self) {
+        let space = self.workspace.active_space();
+        let ids: Vec<SlatId> = space.slats.iter().map(|s| s.id).collect();
+        self.overview.session = Some(OverviewHintSession::new(&ids));
+        self.overview.selected_index = space
+            .focused_index()
+            .unwrap_or(0)
+            .min(ids.len().saturating_sub(1));
+    }
+
+    pub fn open_overview(&mut self) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
+        self.settings.open = false;
+        self.space_manager.open = false;
+        self.space_manager.confirm_delete = false;
+        self.context_menu.open = false;
+        self.downloads_open = false;
+        self.library.open = false;
+        self.overview.open = true;
+        self.input_mode = InputMode::Overview;
+        self.refresh_overview_session();
+    }
+
+    pub fn close_overview(&mut self) {
+        self.overview.close();
+        if self.input_mode == InputMode::Overview {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    pub fn toggle_overview(&mut self) {
+        if self.overview.open {
+            self.close_overview();
+        } else {
+            self.open_overview();
+        }
+    }
+
+    pub fn jump_to_slat_from_overview(&mut self, slat_id: SlatId) {
+        self.close_overview();
+        self.focus_slat(slat_id);
     }
 
     pub fn dispatch_action(&mut self, action: Action) -> bool {
@@ -911,11 +1001,18 @@ impl SlatApp {
                 self.sync_visibility(vw, vh, scale);
                 self.mark_dirty();
             }
+            Action::ToggleOverview => {
+                self.toggle_overview();
+            }
             Action::SwitchSpace(one_based) => {
                 if self.workspace.switch_space_index(one_based).is_some() {
                     self.target_strip_scroll_x = self.workspace.active_space().strip_scroll_x;
                     self.reframe_strip_to_focused();
                     self.sync_visibility(vw, vh, scale);
+                    if self.overview.open {
+                        self.input_mode = InputMode::Overview;
+                        self.refresh_overview_session();
+                    }
                     self.mark_dirty();
                 }
             }
@@ -991,6 +1088,7 @@ impl SlatApp {
                         self.cancel_passkey_prompt();
                     }
                     self.help_open = false;
+                    self.overview.close();
                     self.settings.open = false;
                     self.library.open = false;
                     self.hint_session = None;
@@ -1004,6 +1102,7 @@ impl SlatApp {
                     self.cancel_passkey_prompt();
                 }
                 self.help_open = false;
+                self.overview.close();
                 self.settings.open = false;
                 self.library.open = false;
                 self.input_mode = InputMode::PassThrough;
@@ -1015,6 +1114,7 @@ impl SlatApp {
                 let had_chrome_mode = self.omnibar.open
                     || self.find_bar.open
                     || self.hint_session.is_some()
+                    || self.overview.open
                     || self.deadbolt_picker.open
                     || self.help_open
                     || self.settings.open
@@ -1026,6 +1126,7 @@ impl SlatApp {
                 self.omnibar.open = false;
                 self.find_bar.open = false;
                 self.hint_session = None;
+                self.overview.close();
                 self.deadbolt_picker.open = false;
                 self.help_open = false;
                 self.settings.open = false;
@@ -1057,6 +1158,7 @@ impl SlatApp {
                     self.cancel_passkey_prompt();
                 }
                 self.help_open = false;
+                self.overview.close();
                 self.settings.open = false;
                 self.space_manager.open = false;
                 self.space_manager.confirm_delete = false;
@@ -1442,6 +1544,7 @@ impl SlatApp {
             self.cancel_passkey_prompt();
         }
         self.help_open = false;
+        self.overview.close();
         self.settings.open = false;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
@@ -1481,6 +1584,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.settings.open = false;
         self.space_manager.open = false;
@@ -1601,6 +1705,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -1713,6 +1818,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -2038,6 +2144,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.space_manager.open = false;
@@ -2182,6 +2289,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -2488,6 +2596,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -2715,6 +2824,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -2819,6 +2929,7 @@ impl SlatApp {
         self.omnibar.open = false;
         self.find_bar.open = false;
         self.hint_session = None;
+        self.overview.close();
         self.deadbolt_picker.open = false;
         self.help_open = false;
         self.settings.open = false;
@@ -3995,6 +4106,90 @@ impl SlatApp {
         }
     }
 
+    fn handle_overview_key(&mut self, ev: &KeyEvent) -> bool {
+        let total = self.workspace.active_space().slats.len();
+        match &ev.key {
+            Key::Escape => {
+                self.close_overview();
+                true
+            }
+            Key::Backspace => {
+                if let Some(ref mut session) = self.overview.session {
+                    session.backspace();
+                }
+                true
+            }
+            Key::Enter => {
+                let target = self
+                    .workspace
+                    .active_space()
+                    .slats
+                    .get(self.overview.selected_index)
+                    .map(|s| s.id);
+                if let Some(slat_id) = target {
+                    self.jump_to_slat_from_overview(slat_id);
+                }
+                true
+            }
+            Key::Left => {
+                if total > 0 && self.overview.selected_index > 0 {
+                    self.overview.selected_index -= 1;
+                }
+                true
+            }
+            Key::Right => {
+                if total > 0 && self.overview.selected_index + 1 < total {
+                    self.overview.selected_index += 1;
+                }
+                true
+            }
+            Key::Up | Key::Down => {
+                if total > 0 {
+                    let (vw, vh, _) = self.last_viewport;
+                    let (grid_vw, grid_vh) = views::overview::overview_grid_bounds(vw, vh);
+                    let cols = compute_overview_layout(
+                        self.workspace.active_space(),
+                        grid_vw,
+                        grid_vh,
+                        views::overview::OVERVIEW_GAP,
+                    )
+                    .cols
+                    .max(1);
+                    if ev.key == Key::Up {
+                        if self.overview.selected_index >= cols {
+                            self.overview.selected_index -= cols;
+                        }
+                    } else {
+                        let next = self.overview.selected_index + cols;
+                        if next < total {
+                            self.overview.selected_index = next;
+                        } else {
+                            self.overview.selected_index = total - 1;
+                        }
+                    }
+                }
+                true
+            }
+            Key::Text(txt) => {
+                // Keep bare letters strictly for hint matching inside Overview.
+                let mut matched = None;
+                if let Some(ref mut session) = self.overview.session {
+                    for ch in txt.chars() {
+                        if let OverviewHintStep::Matched(slat_id) = session.push_char(ch) {
+                            matched = Some(slat_id);
+                            break;
+                        }
+                    }
+                }
+                if let Some(slat_id) = matched {
+                    self.jump_to_slat_from_overview(slat_id);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn handle_deadbolt_picker_key(&mut self, ev: &KeyEvent) -> bool {
         let passkey_count = self
             .deadbolt_picker
@@ -4228,6 +4423,7 @@ impl SlatApp {
         if !stroke.modifiers.cmd {
             match self.input_mode {
                 InputMode::Hint => return self.handle_hint_key(ev),
+                InputMode::Overview => return self.handle_overview_key(ev),
                 InputMode::DeadboltPicker => return self.handle_deadbolt_picker_key(ev),
                 InputMode::PasskeyPrompt => return self.handle_passkey_prompt_key(ev),
                 InputMode::Help => return self.handle_help_key(ev),
@@ -4410,6 +4606,12 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     let workspace_w = win_w.max(1.0);
     let workspace_h = (win_h - SPACE_RAIL_HEIGHT).max(1.0);
 
+    let main_area = if state.overview.open {
+        views::overview::view(state, &palette, workspace_w, workspace_h)
+    } else {
+        views::workspace::view(state, &palette, workspace_w, workspace_h)
+    };
+
     let layout = col()
         .key("slat-shell")
         .w_full()
@@ -4420,12 +4622,7 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
             &palette,
             cx.titlebar_inset(),
         ))
-        .child(views::workspace::view(
-            state,
-            &palette,
-            workspace_w,
-            workspace_h,
-        ));
+        .child(main_area);
 
     let mut root = el()
         .key("slat-root")
@@ -5917,7 +6114,7 @@ mod tests {
             // Scroll to Modes, Privacy & Deadbolt and start recording for `toggle_shield`.
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
             rt.set_wheel_glide(false);
-            rt.wheel(sx, sy, -1180.0);
+            rt.wheel(sx, sy, -1320.0);
             rt.frame(1.0 / 60.0);
 
             rt.click("settings-kb-record-toggle_shield");
@@ -5976,7 +6173,7 @@ mod tests {
             rt.click("settings-pill");
             rt.click("settings-tab-keybindings");
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
-            rt.wheel(sx, sy, -1180.0);
+            rt.wheel(sx, sy, -1320.0);
             rt.frame(1.0 / 60.0);
             rt.click("settings-kb-reset-toggle_shield");
             rt.frame(1.0 / 60.0);
@@ -5989,7 +6186,7 @@ mod tests {
             );
 
             let (sx, sy) = rt.find("settings-content-scroll").unwrap();
-            rt.wheel(sx, sy, 1300.0);
+            rt.wheel(sx, sy, 1450.0);
             rt.frame(1.0 / 60.0);
             rt.click("settings-kb-reset-all");
             rt.frame(1.0 / 60.0);
@@ -6552,5 +6749,286 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, HostMsg::Shutdown))
         );
+    }
+
+    #[test]
+    fn headless_space_overview_grid_hints_navigation_and_mutual_exclusion() {
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(&tmp.path().join("overview.db")).unwrap();
+        let engine = MockEngineHost::new();
+        let deadbolt: Arc<dyn DeadboltBackend> =
+            Arc::new(MockDeadboltBackend::new(VaultStatus::Locked {
+                touch_id_ready: true,
+            }));
+        let app_state = SlatApp::with_backends(
+            rt_tokio,
+            Config::default(),
+            store,
+            Box::new(engine),
+            deadbolt,
+        );
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app_state)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::NONE
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::NONE
+        };
+
+        // Create a second Space so we can test Cmd+2 switching while in Overview.
+        rt.update(|app, _tx| {
+            app.submit_omnibar(":space new Second");
+            app.open_slat("https://second-a.example.com");
+            app.open_slat("https://second-b.example.com");
+        });
+        rt.key(KeyEvent {
+            key: Key::Command('1'),
+            mods: cmd,
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Open/close with `z`, `Esc`, and `Cmd+Shift+O` (including from WebInput & PassThrough).
+        rt.key(KeyEvent {
+            key: Key::Text("z".to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Overview);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overview 1 slat overflow: {:?}",
+            rt.overflow_warnings()
+        );
+
+        // Close via Esc.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        // Open from PassThrough via Cmd+Shift+O.
+        rt.key(KeyEvent {
+            key: Key::Text("i".to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.input_mode, InputMode::PassThrough);
+        rt.key(KeyEvent {
+            key: Key::Command('o'),
+            mods: cmd_shift,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Overview);
+
+        // Close via Cmd+Shift+O.
+        rt.key(KeyEvent {
+            key: Key::Command('o'),
+            mods: cmd_shift,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.overview.open);
+
+        // Open from WebInput via Cmd+Shift+O.
+        rt.update(|app, _tx| {
+            let sid = app.workspace.active_space().focused_slat.unwrap();
+            app.workspace.slat_mut(sid).unwrap().input_focused = true;
+            app.input_mode = InputMode::WebInput;
+        });
+        rt.key(KeyEvent {
+            key: Key::Command('o'),
+            mods: cmd_shift,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Overview);
+        rt.update(|app, _tx| {
+            let sid = app.workspace.active_space().focused_slat.unwrap();
+            app.workspace.slat_mut(sid).unwrap().input_focused = false;
+        });
+
+        // 2. Backdrop click dismisses Overview without changing focus.
+        let before_focus = rt.state.workspace.active_space().focused_slat;
+        rt.click("overview-backdrop");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.overview.open);
+        assert_eq!(rt.state.workspace.active_space().focused_slat, before_focus);
+
+        // 3. Zero overflow across 4, 6, and 18 Slats + bare non-hint letters strictly ignored.
+        for target_count in [4usize, 6, 18] {
+            rt.update(|app, _tx| {
+                while app.workspace.active_space().slats.len() < target_count {
+                    let n = app.workspace.active_space().slats.len() + 1;
+                    app.open_slat(&format!("https://overview-{n}.example.com"));
+                }
+                app.open_overview();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overview {target_count} slats overflow: {:?}",
+                rt.overflow_warnings()
+            );
+            rt.update(|app, _tx| app.close_overview());
+        }
+
+        // Open Overview with 18 Slats (produces 2-char hints for later Slats) in Strip mode.
+        rt.update(|app, _tx| {
+            assert_eq!(app.workspace.active_space().layout_mode, LayoutMode::Strip);
+            app.open_overview();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Bare non-hint letters ('x', 'z', 't', 'o') must NOT close Slats, exit Overview, toggle layout, or open Omnibar.
+        let count_before = rt.state.workspace.active_space().slats.len();
+        for ch in ["x", "z", "t", "o"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::NONE,
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.overview.open);
+            assert_eq!(rt.state.workspace.active_space().slats.len(), count_before);
+            assert_eq!(
+                rt.state.workspace.active_space().layout_mode,
+                LayoutMode::Strip
+            );
+            assert!(!rt.state.omnibar.open);
+        }
+
+        // 4. Multi-char hint prefix + Backspace + exact match jumps & reframes Strip.
+        let (target_id, target_label) = {
+            let sess = rt.state.overview.session.as_ref().unwrap();
+            let entry = sess.entries.iter().find(|e| e.label.len() >= 2).unwrap();
+            (entry.slat_id, entry.label.clone())
+        };
+        let mut chars = target_label.chars();
+        let first_ch = chars.next().unwrap();
+        rt.key(KeyEvent {
+            key: Key::Text(first_ch.to_string()),
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(
+            rt.state.overview.session.as_ref().unwrap().typed,
+            first_ch.to_string()
+        );
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.session.as_ref().unwrap().typed.is_empty());
+
+        for ch in target_label.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::NONE,
+            });
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+        assert_eq!(
+            rt.state.workspace.active_space().focused_slat,
+            Some(target_id)
+        );
+        assert_eq!(
+            rt.state.workspace.active_space().layout_mode,
+            LayoutMode::Strip
+        );
+
+        // 5. Arrow keys + Enter jump in Tile mode without mutating layout_mode.
+        rt.update(|app, _tx| {
+            app.workspace.active_space_mut().layout_mode = LayoutMode::Tile;
+            app.open_overview();
+            app.overview.selected_index = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::NONE,
+        });
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        let expected_tile_id =
+            rt.state.workspace.active_space().slats[rt.state.overview.selected_index].id;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.overview.open);
+        assert_eq!(
+            rt.state.workspace.active_space().focused_slat,
+            Some(expected_tile_id)
+        );
+        assert_eq!(
+            rt.state.workspace.active_space().layout_mode,
+            LayoutMode::Tile
+        );
+
+        // 6. Close a Slat inside Overview -> stays open and regenerates hints.
+        rt.update(|app, _tx| app.open_overview());
+        rt.frame(1.0 / 60.0);
+        let victim = rt.state.workspace.active_space().slats[0].id;
+        let len_before = rt.state.workspace.active_space().slats.len();
+        rt.click(&format!("overview-close-{}", victim.0));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(
+            rt.state.workspace.active_space().slats.len(),
+            len_before - 1
+        );
+        assert_eq!(
+            rt.state.overview.session.as_ref().unwrap().entries.len(),
+            len_before - 1
+        );
+
+        // 7. Switching Space via Cmd+2 while in Overview keeps Overview open and refreshes hints.
+        rt.key(KeyEvent {
+            key: Key::Command('2'),
+            mods: cmd,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.overview.open);
+        assert_eq!(rt.state.input_mode, InputMode::Overview);
+        assert_eq!(rt.state.workspace.active_space().name, "Second");
+        assert_eq!(
+            rt.state.overview.session.as_ref().unwrap().entries.len(),
+            rt.state.workspace.active_space().slats.len()
+        );
+
+        // 8. Mutual exclusion with Omnibar / Settings / Help and `:overview` command.
+        rt.update(|app, _tx| app.open_help());
+        assert!(rt.state.help_open && !rt.state.overview.open);
+        rt.update(|app, _tx| app.open_overview());
+        assert!(rt.state.overview.open && !rt.state.help_open);
+        rt.update(|app, _tx| app.open_settings());
+        assert!(rt.state.settings.open && !rt.state.overview.open);
+        rt.update(|app, _tx| app.submit_omnibar(":overview"));
+        assert!(rt.state.overview.open && !rt.state.settings.open);
     }
 }
