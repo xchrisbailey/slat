@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          MARROW_VERSION="v0.3.0"
+          MARROW_VERSION="v0.3.1"
           mkdir -p "$RUNNER_TEMP/marrow"
           curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/xchrisbailey/marrow/main/install.sh" \
             | sh -s -- --version "$MARROW_VERSION" --dir "$RUNNER_TEMP/marrow" --no-modify-path --no-completions
