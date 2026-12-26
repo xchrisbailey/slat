@@ -1920,4 +1920,284 @@ mod tests {
         stop_srv.store(true, Ordering::SeqCst);
         let _ = srv_thread.join();
     }
+
+    #[test]
+    #[ignore = "requires built Slat Engine.app bundle"]
+    fn live_download_link_and_redirect_saves_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let engine_bin = locate_engine_binary()
+            .expect("Slat Engine.app binary must exist for live download test");
+        let payload = b"SLAT-DMG-PAYLOAD-".repeat(2048);
+        let payload_srv = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/" {
+                            let html = "<!doctype html><html><body style='margin:0'><a id='dl' href='/releases/download/v0.1.1/Slat-0.1.1-arm64.dmg' style='display:block;width:400px;height:400px'>Download</a></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                html.len(),
+                                html
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if path.starts_with("/releases/download/") {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /cdn/Slat-0.1.1-arm64.dmg?X-Amz-Signature=test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if path.starts_with("/cdn/") {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"Slat-0.1.1-arm64.dmg\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_srv.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&payload_srv);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("download-test.sock");
+        let profile_dir = tmp.path().join("profile");
+        let filter_dir = tmp.path().join("filters");
+        let fake_home = tmp.path().join("home");
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&filter_dir);
+        let _ = std::fs::create_dir_all(&fake_home);
+        let fake_home_env = fake_home.clone();
+
+        let spawner: EngineSpawner = Arc::new(move |sock, prof| {
+            Command::new(&engine_bin)
+                .env("HOME", &fake_home_env)
+                .arg("--socket")
+                .arg(sock)
+                .arg("--profile-dir")
+                .arg(prof)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn slat-engine: {e}"))
+        });
+
+        let mut host = RealEngineHost::start_with_config(
+            Arc::clone(&rt),
+            socket_path,
+            profile_dir,
+            filter_dir,
+            spawner,
+        )
+        .expect("start RealEngineHost");
+
+        let conn_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !host.is_connected() && std::time::Instant::now() < conn_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_connected(), "slat-engine failed to connect");
+
+        let slat_id = SlatId(1);
+        let page_url = format!("http://127.0.0.1:{port}/");
+        host.send(HostMsg::CreateSlat {
+            slat_id,
+            url: page_url.clone(),
+            width_pt: 800.0,
+            height_pt: 600.0,
+            scale: 1.0,
+            container_id: None,
+        });
+
+        let load_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut loaded = false;
+        while std::time::Instant::now() < load_deadline {
+            for ev in host.drain_events() {
+                if let EngineMsg::SlatMeta {
+                    slat_id: sid,
+                    url,
+                    is_loading,
+                    ..
+                } = ev
+                    && sid == slat_id
+                    && url == page_url
+                    && !is_loading
+                {
+                    loaded = true;
+                }
+            }
+            if loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(loaded, "timed out waiting for test page {page_url} to load");
+
+        let click_download_link = |host: &mut RealEngineHost| {
+            let mods = Modifiers::default();
+            host.send(HostMsg::PointerEvent {
+                slat_id,
+                kind: PointerEventKind::Move,
+                x: 100.0,
+                y: 100.0,
+                button: None,
+                click_count: 0,
+                modifiers: mods,
+            });
+            host.send(HostMsg::PointerEvent {
+                slat_id,
+                kind: PointerEventKind::Down,
+                x: 100.0,
+                y: 100.0,
+                button: Some(MouseButton::Left),
+                click_count: 1,
+                modifiers: mods,
+            });
+            host.send(HostMsg::PointerEvent {
+                slat_id,
+                kind: PointerEventKind::Up,
+                x: 100.0,
+                y: 100.0,
+                button: Some(MouseButton::Left),
+                click_count: 1,
+                modifiers: mods,
+            });
+        };
+
+        // First download: verify DownloadStarted, DownloadDone, original URL, and saved bytes.
+        click_download_link(&mut host);
+
+        let mut started: Option<(u64, String, String, Option<u64>)> = None;
+        let mut done: Option<(u64, std::path::PathBuf, bool, Option<String>)> = None;
+        let dl_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl_deadline {
+            for ev in host.drain_events() {
+                match ev {
+                    EngineMsg::DownloadStarted {
+                        download_id,
+                        url,
+                        filename,
+                        total_bytes,
+                    } => {
+                        started = Some((download_id, url, filename, total_bytes));
+                    }
+                    EngineMsg::DownloadDone {
+                        download_id,
+                        path,
+                        success,
+                        error,
+                    } => {
+                        done = Some((download_id, path, success, error));
+                    }
+                    _ => {}
+                }
+            }
+            if started.is_some() && done.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let (dl_id_1, url_1, filename_1, total_1) =
+            started.expect("expected DownloadStarted event after clicking download link");
+        assert_eq!(filename_1, "Slat-0.1.1-arm64.dmg");
+        assert!(
+            url_1.contains("/releases/download/v0.1.1/Slat-0.1.1-arm64.dmg"),
+            "expected original pre-redirect URL, got {url_1}"
+        );
+        assert_eq!(total_1, Some(payload.len() as u64));
+
+        let (done_id_1, done_path_1, success_1, err_1) =
+            done.expect("expected DownloadDone event after clicking download link");
+        assert_eq!(done_id_1, dl_id_1);
+        assert!(success_1, "expected download success, got error={err_1:?}");
+        assert_eq!(err_1, None);
+        let expected_path_1 = fake_home.join("Downloads/Slat-0.1.1-arm64.dmg");
+        assert_eq!(done_path_1, expected_path_1);
+        assert_eq!(std::fs::read(&expected_path_1).unwrap(), payload);
+
+        // Second download of the same file: verify collision deduplication preserves the first.
+        click_download_link(&mut host);
+
+        let mut started_2: Option<(u64, String)> = None;
+        let mut done_2: Option<(u64, std::path::PathBuf, bool, Option<String>)> = None;
+        let dl_deadline_2 = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl_deadline_2 {
+            for ev in host.drain_events() {
+                match ev {
+                    EngineMsg::DownloadStarted {
+                        download_id,
+                        filename,
+                        ..
+                    } if download_id != dl_id_1 => {
+                        started_2 = Some((download_id, filename));
+                    }
+                    EngineMsg::DownloadDone {
+                        download_id,
+                        path,
+                        success,
+                        error,
+                    } if download_id != dl_id_1 => {
+                        done_2 = Some((download_id, path, success, error));
+                    }
+                    _ => {}
+                }
+            }
+            if started_2.is_some() && done_2.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let (dl_id_2, filename_2) =
+            started_2.expect("expected second DownloadStarted event after duplicate download");
+        assert_eq!(filename_2, "Slat-0.1.1-arm64 (1).dmg");
+        let (done_id_2, done_path_2, success_2, err_2) =
+            done_2.expect("expected second DownloadDone event after duplicate download");
+        assert_eq!(done_id_2, dl_id_2);
+        assert!(
+            success_2,
+            "expected second download success, got error={err_2:?}"
+        );
+        assert_eq!(err_2, None);
+        let expected_path_2 = fake_home.join("Downloads/Slat-0.1.1-arm64 (1).dmg");
+        assert_eq!(done_path_2, expected_path_2);
+        assert_eq!(std::fs::read(&expected_path_2).unwrap(), payload);
+        assert_eq!(std::fs::read(&expected_path_1).unwrap(), payload);
+
+        host.shutdown();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+    }
 }

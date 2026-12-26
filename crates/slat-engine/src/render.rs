@@ -6,7 +6,7 @@ use crate::mach_tx::MachTransmitter;
 use cef::*;
 use slat_ipc::{CursorKind, EngineMsg, SlatId};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Per-slat OSR viewport & residency state shared with CEF handlers.
@@ -320,6 +320,40 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Resolves a safe, collision-free destination filename and path inside `dir`.
+pub fn resolve_download_destination(dir: &Path, suggested_name: Option<&str>) -> (String, PathBuf) {
+    let base = suggested_name
+        .map(str::trim)
+        .and_then(|raw| Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("download")
+        .to_string();
+
+    let direct = dir.join(&base);
+    if !direct.exists() {
+        return (base, direct);
+    }
+
+    let (stem, ext) = match base.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < base.len() => (&base[..idx], Some(&base[idx + 1..])),
+        _ => (base.as_str(), None),
+    };
+
+    let mut n = 1u64;
+    loop {
+        let candidate = match ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let path = dir.join(&candidate);
+        if !path.exists() {
+            return (candidate, path);
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 wrap_download_handler! {
     pub struct SlatDownloadHandler {
         pub emit: MsgSink,
@@ -327,6 +361,15 @@ wrap_download_handler! {
     }
 
     impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
         fn on_before_download(
             &self,
             _browser: Option<&mut Browser>,
@@ -337,15 +380,22 @@ wrap_download_handler! {
             let Some(item) = download_item else {
                 return 0;
             };
+            if item.is_valid() == 0 {
+                return 0;
+            }
             let download_id = u64::from(item.id());
-            let url = CefString::from(&item.url()).to_string();
-            let filename = suggested_name
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "download".to_string());
-            let total_bytes = u64::try_from(item.total_bytes()).ok();
+            let original_url = CefString::from(&item.original_url()).to_string();
+            let url = if !original_url.is_empty() {
+                original_url
+            } else {
+                CefString::from(&item.url()).to_string()
+            };
+            let total_bytes = u64::try_from(item.total_bytes()).ok().filter(|&n| n > 0);
 
-            let dest = downloads_dir().join(&filename);
+            let dir = downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let suggested = suggested_name.map(|s| s.to_string());
+            let (filename, dest) = resolve_download_destination(&dir, suggested.as_deref());
             (self.emit)(EngineMsg::DownloadStarted {
                 download_id,
                 url,
@@ -368,6 +418,9 @@ wrap_download_handler! {
             let Some(item) = download_item else {
                 return;
             };
+            if item.is_valid() == 0 {
+                return;
+            }
             let download_id = u64::from(item.id());
             if self
                 .canceled_downloads
@@ -380,7 +433,7 @@ wrap_download_handler! {
                 return;
             }
             let received_bytes = item.received_bytes().max(0) as u64;
-            let total_bytes = u64::try_from(item.total_bytes()).ok();
+            let total_bytes = u64::try_from(item.total_bytes()).ok().filter(|&n| n > 0);
             if item.is_complete() != 0 {
                 let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
                 (self.emit)(EngineMsg::DownloadDone {
@@ -397,6 +450,15 @@ wrap_download_handler! {
                     success: false,
                     error: Some("download canceled".to_string()),
                 });
+            } else if item.is_interrupted() != 0 {
+                let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
+                let reason = item.interrupt_reason();
+                (self.emit)(EngineMsg::DownloadDone {
+                    download_id,
+                    path,
+                    success: false,
+                    error: Some(format!("download interrupted ({reason:?})")),
+                });
             } else {
                 (self.emit)(EngineMsg::DownloadProgress {
                     download_id,
@@ -405,5 +467,81 @@ wrap_download_handler! {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("slat-render-dl-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_download_destination_normal_and_fallbacks() {
+        let dir = temp_dir();
+
+        let (name, path) = resolve_download_destination(&dir, Some("Slat-0.1.1-arm64.dmg"));
+        assert_eq!(name, "Slat-0.1.1-arm64.dmg");
+        assert_eq!(path, dir.join("Slat-0.1.1-arm64.dmg"));
+
+        for bad in [None, Some(""), Some("   "), Some("."), Some("..")] {
+            let (name, path) = resolve_download_destination(&dir, bad);
+            assert_eq!(name, "download", "input={bad:?}");
+            assert_eq!(path, dir.join("download"), "input={bad:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_download_destination_strips_path_traversal() {
+        let dir = temp_dir();
+
+        let (name, path) = resolve_download_destination(&dir, Some("../../etc/passwd"));
+        assert_eq!(name, "passwd");
+        assert_eq!(path, dir.join("passwd"));
+
+        let (name, path) = resolve_download_destination(&dir, Some("foo/bar.dmg"));
+        assert_eq!(name, "bar.dmg");
+        assert_eq!(path, dir.join("bar.dmg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_download_destination_deduplicates_collisions() {
+        let dir = temp_dir();
+
+        std::fs::write(dir.join("file.dmg"), b"a").unwrap();
+        let (name1, path1) = resolve_download_destination(&dir, Some("file.dmg"));
+        assert_eq!(name1, "file (1).dmg");
+        assert_eq!(path1, dir.join("file (1).dmg"));
+
+        std::fs::write(&path1, b"b").unwrap();
+        let (name2, path2) = resolve_download_destination(&dir, Some("file.dmg"));
+        assert_eq!(name2, "file (2).dmg");
+        assert_eq!(path2, dir.join("file (2).dmg"));
+
+        std::fs::write(dir.join("README"), b"r").unwrap();
+        let (name_no_ext, path_no_ext) = resolve_download_destination(&dir, Some("README"));
+        assert_eq!(name_no_ext, "README (1)");
+        assert_eq!(path_no_ext, dir.join("README (1)"));
+
+        std::fs::write(dir.join(".env"), b"e").unwrap();
+        let (name_dot, path_dot) = resolve_download_destination(&dir, Some(".env"));
+        assert_eq!(name_dot, ".env (1)");
+        assert_eq!(path_dot, dir.join(".env (1)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
