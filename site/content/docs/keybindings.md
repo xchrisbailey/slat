@@ -39,6 +39,7 @@ Press <kbd>f</kbd> to follow a link or control in the focused Slat, or <kbd>F</k
 - Slat scans visible clickable element geometry through CEF's isolated world (`Page.createIsolatedWorld`).
 - `slat-core::hints::generate_hint_labels` assigns unique, strictly **prefix-free** labels using a Kraft-optimal breadth-first trie over the home-row alphabet `sadfjklewcmpgh`.
 - Badges render natively in Rune over the Slat's `NativeSurface`, never injected into the page DOM. Because labels are prefix-free, matching activates immediately on the final keystroke.
+- **Space Overview** reuses the same prefix-free `sadfjklewcmpgh` hint labels to jump directly to any open Slat in the active Space, keeping bare letters strictly reserved for hint matching.
 
 ## Default Shortcuts
 
@@ -67,6 +68,7 @@ Press <kbd>f</kbd> to follow a link or control in the focused Slat, or <kbd>F</k
 | <kbd>[</kbd> / <kbd>]</kbd> (or <kbd>Cmd+[</kbd> / <kbd>Cmd+]</kbd>) | Focus previous / next Slat |
 | <kbd>{</kbd> / <kbd>}</kbd> (or <kbd>Cmd+Shift+[</kbd> / <kbd>Cmd+Shift+]</kbd>) | Move Slat left / right |
 | <kbd>t</kbd> | Toggle Strip / Tile mode |
+| <kbd>z</kbd> / <kbd>Cmd+Shift+O</kbd> | Toggle Space Overview |
 | <kbd>r</kbd> | Cycle Strip width preset (`50%` → `75%` → `100%`) |
 | <kbd>Cmd+T</kbd> | Open new Slat |
 | <kbd>x</kbd> / <kbd>Cmd+W</kbd> | Close focused Slat |
@@ -99,6 +101,7 @@ Open the Omnibar and prefix input with `:` to run workspace, privacy, or panel c
 | `:space container <shared\|name>` | Set the active Space's cookie container |
 | `:spaces` | Open the Space management panel |
 | `:tile` / `:strip` | Switch layout mode |
+| `:overview` | Open Space Overview grid |
 | `:shield` | Toggle adblock shield for the current host |
 | `:update-filters` | Reload local filter lists from disk |
 | `:theme <system\|light\|dark>` | Set the UI theme mode |

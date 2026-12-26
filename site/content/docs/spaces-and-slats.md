@@ -2,7 +2,7 @@
 title: Spaces & Slats
 order: 2
 chapter: "02"
-summary: Organize work across named Spaces with optional cookie isolation, niri-style horizontal Strip scrolling, adaptive Tile grids, and persistent Library tools.
+summary: Organize work across named Spaces with optional cookie isolation, niri-style horizontal Strip scrolling, adaptive Tile grids, zoomed-out Space Overview, and persistent Library tools.
 prev_path: /docs/getting-started/
 prev_title: Getting Started
 next_path: /docs/keybindings/
@@ -68,7 +68,18 @@ flowchart LR
   TI -->|5+| T5["Sliding 4-pane window"]
 ```
 
-All Strip and Tile geometry lives in pure functions inside `slat-core::layout` and is verified by `tear-pbt` property tests for zero overlap, viewport containment, focused-Slat visibility, and bounded visible window size.
+All Strip, Tile, and Overview geometry lives in pure functions inside `slat-core::layout` (`compute_strip_layout`, `compute_tile_layout`, and `compute_overview_layout`) and is verified by `tear-pbt` property tests for zero overlap, viewport containment, focused-Slat visibility, and bounded visible window size.
+
+## Space Overview
+
+Press <kbd>z</kbd> (Normal mode), <kbd>Cmd+Shift+O</kbd> (global, including from `WebInput` and `PassThrough`), run `:overview`, or click the grid button next to the Strip/Tile pill in the Space rail to zoom out the active Space into a floating grid of all open Slats.
+
+- **Non-destructive**: Works from both Strip and Tile modes without changing `layout_mode`, returning to whichever mode was active on jump or dismiss.
+- **Adaptive grid**: Scales columns cleanly by Slat count (`1` → `1`, `2–4` → `2`, `5–9` → `3`, `10+` → `4`), stepping down on narrow viewports and scrolling vertically once cards would shrink below `148` pt tall.
+- **Live previews without waking culled pages**: Cards render zero-copy GPU-scaled `NativeSurface` previews when a frame is already latched (`surface.revision() > 0`), and clean styled fallback cards (host, title, and URL) for restored or culled Slats — preserving ADR 0002 residency guarantees.
+- **Prefix-free jump hints**: Every card receives a home-row label (`sadfjklewcmpgh`) via `generate_hint_labels`. Bare letters inside Overview are strictly reserved for hint matching: matching prefixes highlight, non-matching cards dim, and completing a label immediately jumps to that Slat and reframes Strip or updates Tile pagination.
+- **Keyboard & pointer controls**: Use <kbd>Backspace</kbd> to undo a hint character, Arrow keys + <kbd>Enter</kbd> to jump by grid position, click any card to jump, click a card's `×` button to close it while staying in Overview (hints regenerate automatically), or press <kbd>Esc</kbd> / <kbd>Cmd+Shift+O</kbd> / click the backdrop to dismiss without changing focus.
+- **Switch Spaces live**: Press <kbd>Cmd+1</kbd>–<kbd>9</kbd> or click another Space pill in the top rail to stay in Overview and refresh the grid for the newly active Space.
 
 ## Bookmarks, History & Downloads
 
