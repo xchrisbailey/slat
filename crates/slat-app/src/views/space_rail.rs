@@ -200,6 +200,63 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .child(layout_glyph(layout_mode, palette.fg_muted))
         .child(text(layout_label).font(compact_style).color(palette.fg));
 
+    let overview_glyph_color = if state.overview.open {
+        palette.fg
+    } else {
+        palette.fg_muted
+    };
+    let overview_glyph = col()
+        .gap(1.5)
+        .shrink_by(0.0)
+        .child(
+            row()
+                .gap(1.5)
+                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
+                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
+                .child(
+                    el().size(3.5, 3.5)
+                        .radius(1.0)
+                        .fill(overview_glyph_color.alpha(0.65)),
+                ),
+        )
+        .child(
+            row()
+                .gap(1.5)
+                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
+                .child(
+                    el().size(3.5, 3.5)
+                        .radius(1.0)
+                        .fill(overview_glyph_color.alpha(0.65)),
+                )
+                .child(
+                    el().size(3.5, 3.5)
+                        .radius(1.0)
+                        .fill(overview_glyph_color.alpha(0.45)),
+                ),
+        );
+    let overview_pill = row()
+        .key("overview-pill")
+        .role("button")
+        .h(24.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(7.0)
+        .continuous_corners()
+        .center_y()
+        .shrink_by(0.0)
+        .fill(if state.overview.open {
+            palette.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(palette.surface_hover)
+        .press_fill(palette.surface_press)
+        .press_scale(0.96)
+        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+            app.toggle_overview();
+        })
+        .child(overview_glyph);
+
     let (vault_text, vault_color) = match &state.vault_status {
         VaultStatus::Ready => ("Vault", palette.success),
         VaultStatus::Locked { touch_id_ready } => {
@@ -236,6 +293,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         InputMode::Normal => (Color::TRANSPARENT, palette.fg_subtle),
         InputMode::PassThrough => (palette.warning_soft, palette.warning),
         InputMode::Hint => (palette.accent_soft, palette.accent),
+        InputMode::Overview => (palette.accent_soft, palette.accent),
         InputMode::WebInput => (palette.pill_bg, palette.success),
         _ => (palette.pill_bg, palette.pill_fg),
     };
@@ -415,6 +473,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
 
     right_pills = right_pills
         .child(layout_pill)
+        .child(overview_pill)
         .child(vault_pill)
         .child(mode_pill)
         .child(chrome::hairline_v(palette, 14.0))

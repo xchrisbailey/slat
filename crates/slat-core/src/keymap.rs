@@ -10,6 +10,7 @@ pub enum InputMode {
     WebInput,
     PassThrough,
     Hint,
+    Overview,
     Omnibar,
     Find,
     DeadboltPicker,
@@ -29,6 +30,7 @@ impl InputMode {
             Self::WebInput => "WEB INPUT",
             Self::PassThrough => "PASS-THROUGH",
             Self::Hint => "HINT",
+            Self::Overview => "OVERVIEW",
             Self::Omnibar => "OMNIBAR",
             Self::Find => "FIND",
             Self::DeadboltPicker => "DEADBOLT",
@@ -99,6 +101,7 @@ pub enum Action {
     MoveSlatDelta(i32),
     CycleWidthPreset,
     ToggleLayoutMode,
+    ToggleOverview,
     SwitchSpace(usize),
     NewSlat,
     CloseSlat,
@@ -196,6 +199,7 @@ impl KeyRouter {
         if matches!(
             mode,
             InputMode::Hint
+                | InputMode::Overview
                 | InputMode::Omnibar
                 | InputMode::Find
                 | InputMode::DeadboltPicker
@@ -285,6 +289,7 @@ impl KeyRouter {
                     "{" => Some(("move_slat_left", Action::MoveSlatDelta(-1))),
                     "}" => Some(("move_slat_right", Action::MoveSlatDelta(1))),
                     "t" => Some(("toggle_layout_mode", Action::ToggleLayoutMode)),
+                    "z" => Some(("toggle_overview", Action::ToggleOverview)),
                     "r" => Some(("cycle_width_preset", Action::CycleWidthPreset)),
                     "o" => Some(("open_omnibar", Action::OpenOmnibar)),
                     "O" => Some(("open_omnibar_new_slat", Action::OpenOmnibarNewSlat)),
@@ -322,6 +327,7 @@ impl KeyRouter {
             ("k", false) => ("open_space_switcher", Action::OpenSpaceSwitcher),
             ("t", false) => ("new_slat", Action::NewSlat),
             ("t", true) => ("reopen_closed_slat_cmd", Action::ReopenClosedSlat),
+            ("o", true) => ("toggle_overview_cmd", Action::ToggleOverview),
             ("w", false) => ("close_slat_cmd", Action::CloseSlat),
             ("r", false) => ("reload", Action::Reload),
             ("d", false) => ("toggle_bookmark", Action::ToggleBookmark),
@@ -639,6 +645,55 @@ mod tests {
         assert_eq!(
             router.route(InputMode::SpaceManager, false, &KeyStroke::cmd("1")),
             RouteOutcome::Action(Action::SwitchSpace(1))
+        );
+    }
+
+    #[test]
+    fn overview_key_routing() {
+        let mut router = KeyRouter::default();
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::bare("z")),
+            RouteOutcome::Action(Action::ToggleOverview)
+        );
+        assert_eq!(
+            router.route(InputMode::Normal, false, &KeyStroke::cmd_shift("o")),
+            RouteOutcome::Action(Action::ToggleOverview)
+        );
+        assert_eq!(
+            router.route(InputMode::WebInput, true, &KeyStroke::cmd_shift("o")),
+            RouteOutcome::Action(Action::ToggleOverview)
+        );
+        assert_eq!(
+            router.route(InputMode::PassThrough, false, &KeyStroke::cmd_shift("o")),
+            RouteOutcome::Action(Action::ToggleOverview)
+        );
+        assert_eq!(
+            router.route(InputMode::Overview, false, &KeyStroke::cmd_shift("o")),
+            RouteOutcome::Action(Action::ToggleOverview)
+        );
+        assert_eq!(
+            router.route(InputMode::Overview, false, &KeyStroke::bare("Escape")),
+            RouteOutcome::Action(Action::ExitToNormal)
+        );
+        assert_eq!(
+            router.route(InputMode::Overview, false, &KeyStroke::bare("x")),
+            RouteOutcome::Ignore
+        );
+        assert_eq!(
+            router.route(InputMode::Overview, false, &KeyStroke::cmd("2")),
+            RouteOutcome::Action(Action::SwitchSpace(2))
+        );
+        // Option chord still untouched (Spaceman WM).
+        let opt_z = KeyStroke {
+            key: "z".to_string(),
+            modifiers: Modifiers {
+                opt: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            router.route(InputMode::Overview, false, &opt_z),
+            RouteOutcome::ForwardToPage
         );
     }
 

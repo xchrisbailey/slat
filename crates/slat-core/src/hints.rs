@@ -1,3 +1,4 @@
+use crate::model::SlatId;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -118,6 +119,87 @@ impl HintSession {
     }
 }
 
+/// Pair of a Slat ID and its assigned prefix-free hint label for Space Overview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewHintEntry {
+    pub slat_id: SlatId,
+    pub label: String,
+}
+
+/// Outcome of feeding a character into [`OverviewHintSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewHintStep {
+    Pending,
+    Matched(SlatId),
+    NoMatch,
+}
+
+/// Incremental Slat-keyed Hint matching session used inside Space Overview.
+#[derive(Debug, Clone, Default)]
+pub struct OverviewHintSession {
+    pub entries: Vec<OverviewHintEntry>,
+    pub typed: String,
+}
+
+impl OverviewHintSession {
+    pub fn new(slat_ids: &[SlatId]) -> Self {
+        let labels = generate_hint_labels(slat_ids.len());
+        let entries = slat_ids
+            .iter()
+            .copied()
+            .zip(labels)
+            .map(|(slat_id, label)| OverviewHintEntry { slat_id, label })
+            .collect();
+        Self {
+            entries,
+            typed: String::new(),
+        }
+    }
+
+    /// Appends a character from [`HINT_ALPHABET`] and checks for an exact match.
+    ///
+    /// Characters outside [`HINT_ALPHABET`] are ignored without mutating `typed`.
+    pub fn push_char(&mut self, ch: char) -> OverviewHintStep {
+        let lower = ch.to_ascii_lowercase();
+        if !HINT_ALPHABET.contains(lower) {
+            return OverviewHintStep::Pending;
+        }
+        self.typed.push(lower);
+        let matches: Vec<&OverviewHintEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.label.starts_with(&self.typed))
+            .collect();
+
+        if matches.is_empty() {
+            self.typed.pop();
+            return OverviewHintStep::NoMatch;
+        }
+        if matches.len() == 1 && matches[0].label == self.typed {
+            return OverviewHintStep::Matched(matches[0].slat_id);
+        }
+        OverviewHintStep::Pending
+    }
+
+    /// Deletes the last typed character, returning `true` if a character was removed.
+    pub fn backspace(&mut self) -> bool {
+        self.typed.pop().is_some()
+    }
+
+    /// Clears the active typed prefix.
+    pub fn clear_typed(&mut self) {
+        self.typed.clear();
+    }
+
+    /// Returns `(entry, matches_current_prefix, matched_prefix_len)` for `slat_id`.
+    pub fn entry_for(&self, slat_id: SlatId) -> Option<(&OverviewHintEntry, bool, usize)> {
+        let entry = self.entries.iter().find(|e| e.slat_id == slat_id)?;
+        let matches = entry.label.starts_with(&self.typed);
+        let matched_len = if matches { self.typed.len() } else { 0 };
+        Some((entry, matches, matched_len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +260,83 @@ mod tests {
             HintStep::Matched(target) => assert_eq!(target.id, expected_id),
             other => panic!("expected Matched, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overview_hint_session_covers_single_and_multi_char_labels() {
+        // 0 Slats
+        let mut empty = OverviewHintSession::new(&[]);
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.push_char('s'), OverviewHintStep::NoMatch);
+        assert!(empty.typed.is_empty());
+
+        // 1 Slat
+        let mut single = OverviewHintSession::new(&[SlatId(42)]);
+        assert_eq!(single.entries.len(), 1);
+        let lbl = single.entries[0].label.clone();
+        assert_eq!(
+            single.push_char(lbl.chars().next().unwrap()),
+            OverviewHintStep::Matched(SlatId(42))
+        );
+
+        // 14 Slats (all 1-char labels, exact match on first keystroke)
+        let ids_14: Vec<SlatId> = (1..=14).map(SlatId).collect();
+        let mut s14 = OverviewHintSession::new(&ids_14);
+        assert!(s14.entries.iter().all(|e| e.label.len() == 1));
+        assert_eq!(s14.push_char('x'), OverviewHintStep::Pending);
+        assert!(s14.typed.is_empty());
+        let first_ch = s14.entries[5].label.chars().next().unwrap();
+        assert_eq!(
+            s14.push_char(first_ch.to_ascii_uppercase()),
+            OverviewHintStep::Matched(SlatId(6))
+        );
+
+        // 20 Slats (multi-char prefix, backspace, clear, no-match safety)
+        let ids_20: Vec<SlatId> = (1..=20).map(SlatId).collect();
+        let mut s20 = OverviewHintSession::new(&ids_20);
+        let target_id = SlatId(18);
+        let target_label = s20
+            .entries
+            .iter()
+            .find(|e| e.slat_id == target_id)
+            .unwrap()
+            .label
+            .clone();
+        assert!(target_label.len() >= 2);
+        let mut chars = target_label.chars();
+        let p0 = chars.next().unwrap();
+        assert_eq!(s20.push_char(p0), OverviewHintStep::Pending);
+        let (_, matched, matched_len) = s20.entry_for(target_id).unwrap();
+        assert!(matched);
+        assert_eq!(matched_len, 1);
+
+        // Non-matching alphabet char leaves typed prefix intact.
+        let mut bad_char = None;
+        for c in HINT_ALPHABET.chars() {
+            let candidate = format!("{p0}{c}");
+            if !s20.entries.iter().any(|e| e.label.starts_with(&candidate)) {
+                bad_char = Some(c);
+                break;
+            }
+        }
+        if let Some(bc) = bad_char {
+            assert_eq!(s20.push_char(bc), OverviewHintStep::NoMatch);
+            assert_eq!(s20.typed, p0.to_string());
+        }
+
+        // Backspace & clear
+        assert!(s20.backspace());
+        assert!(s20.typed.is_empty());
+        assert!(!s20.backspace());
+
+        assert_eq!(s20.push_char(p0), OverviewHintStep::Pending);
+        s20.clear_typed();
+        assert!(s20.typed.is_empty());
+
+        let mut step = OverviewHintStep::Pending;
+        for c in target_label.chars() {
+            step = s20.push_char(c);
+        }
+        assert_eq!(step, OverviewHintStep::Matched(target_id));
     }
 }

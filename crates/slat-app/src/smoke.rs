@@ -841,6 +841,113 @@ pub fn run_all() -> Result<(), String> {
             return Err("expected Library closed after Esc".to_string());
         }
 
+        // 6h. Space Overview mode across 1, 4, 6, and 18 Slats with zero overflow, hint jump, close, and Space switch.
+        press_key(
+            &mut rt,
+            Key::Command('2'),
+            cmd,
+            "switch DeepWork for overview",
+        )?;
+        press_key(
+            &mut rt,
+            Key::Text("z".to_string()),
+            Mods::NONE,
+            "open overview via z",
+        )?;
+        if !rt.state.overview.open || rt.state.input_mode != InputMode::Overview {
+            return Err("expected Overview open after 'z'".to_string());
+        }
+        assert_no_overflow(&rt, "overview open (DeepWork)")?;
+
+        // Bare non-hint 'x' does not close a Slat inside Overview.
+        let before_slat_count = rt.state.workspace.active_space().slats.len();
+        press_key(
+            &mut rt,
+            Key::Text("x".to_string()),
+            Mods::NONE,
+            "non-hint x in overview",
+        )?;
+        if !rt.state.overview.open
+            || rt.state.workspace.active_space().slats.len() != before_slat_count
+        {
+            return Err("bare 'x' inside Overview must not close a Slat or exit".to_string());
+        }
+
+        // Switch back to Main via Cmd+1 while staying in Overview.
+        press_key(&mut rt, Key::Command('1'), cmd, "Cmd+1 inside overview")?;
+        if !rt.state.overview.open || rt.state.workspace.active_space().name != "Main" {
+            return Err("expected Overview to stay open after Cmd+1".to_string());
+        }
+        press_key(&mut rt, Key::Escape, Mods::NONE, "close overview via Esc")?;
+        if rt.state.overview.open || rt.state.input_mode != InputMode::Normal {
+            return Err("expected Overview closed after Esc".to_string());
+        }
+
+        // Verify zero overflow for 1, 4, 6, and 18 Slats using a scratch Overview state check on Main.
+        let orig_layout = rt.state.workspace.active_space().layout_mode;
+        for count in [4usize, 6, 18] {
+            rt.update(|app, _tx| {
+                while app.workspace.active_space().slats.len() < count {
+                    let next = app.workspace.active_space().slats.len() + 1;
+                    app.open_slat(&format!("https://ov-{next}.example.com"));
+                }
+                app.open_overview();
+            });
+            rt.frame(1.0 / 60.0);
+            assert_no_overflow(&rt, &format!("overview {count} slats"))?;
+            rt.update(|app, _tx| app.close_overview());
+        }
+        rt.update(|app, _tx| {
+            app.open_overview();
+        });
+        rt.frame(1.0 / 60.0);
+        let (target_id, target_label) = {
+            let sess = rt.state.overview.session.as_ref().unwrap();
+            let e = sess
+                .entries
+                .iter()
+                .find(|e| e.label.len() >= 2)
+                .ok_or_else(|| "expected multi-char hint label for 18 Slats".to_string())?;
+            (e.slat_id, e.label.clone())
+        };
+        let mut chars = target_label.chars();
+        let first_ch = chars.next().unwrap();
+        press_key(
+            &mut rt,
+            Key::Text(first_ch.to_string()),
+            Mods::NONE,
+            "overview hint first char",
+        )?;
+        press_key(
+            &mut rt,
+            Key::Backspace,
+            Mods::NONE,
+            "overview hint backspace",
+        )?;
+        for ch in target_label.chars() {
+            press_key(
+                &mut rt,
+                Key::Text(ch.to_string()),
+                Mods::NONE,
+                "overview hint jump char",
+            )?;
+        }
+        if rt.state.overview.open
+            || rt.state.workspace.active_space().focused_slat != Some(target_id)
+            || rt.state.workspace.active_space().layout_mode != orig_layout
+        {
+            return Err(
+                "expected Overview hint jump to focus Slat and preserve layout mode".to_string(),
+            );
+        }
+        // Trim scratch overview slats back down to 6 before persistence check.
+        rt.update(|app, _tx| {
+            while app.workspace.active_space().slats.len() > 6 {
+                let last_id = app.workspace.active_space().slats.last().unwrap().id;
+                app.close_slat_by_id(last_id);
+            }
+        });
+
         // Ensure Strip/Space counts are persisted cleanly before restart check.
         rt.update(|app, _tx| app.flush_persistence());
     }
@@ -890,7 +997,7 @@ pub fn run() -> ExitCode {
     match run_all() {
         Ok(()) => {
             println!(
-                "[slat-smoke] PASS: all 7 headless UI & integration scenarios passed with 0 overflow warnings"
+                "[slat-smoke] PASS: all 7 headless UI & integration scenarios (incl. Space Overview) passed with 0 overflow warnings"
             );
             ExitCode::SUCCESS
         }
