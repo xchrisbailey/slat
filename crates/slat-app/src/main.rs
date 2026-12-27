@@ -23,8 +23,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let initial_scheme = color_scheme_of(slat_app.config.theme);
+    let initial_scheme = color_scheme_of(slat_app.config.theme, slat_app.config.theme_preset);
     let app = App::new(app_spec(placeholder_init))
+        .transparent(true)
         .chrome(rune::Chrome {
             full_size_content: true,
             traffic_lights: Some((12.0, 10.0)),

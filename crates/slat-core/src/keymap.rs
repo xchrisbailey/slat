@@ -43,6 +43,26 @@ impl InputMode {
             Self::Library => "LIBRARY",
         }
     }
+
+    pub fn friendly_label(self) -> &'static str {
+        match self {
+            Self::Normal => "Browse",
+            Self::WebInput => "Typing",
+            Self::PassThrough => "Pass-through",
+            Self::Hint => "Link Hints",
+            Self::Overview => "Overview",
+            Self::Omnibar => "Search",
+            Self::Find => "Find",
+            Self::DeadboltPicker => "Vault",
+            Self::PasskeyPrompt => "Passkey",
+            Self::Help => "Shortcuts",
+            Self::Settings => "Settings",
+            Self::SpaceManager => "Spaces",
+            Self::ContextMenu => "Menu",
+            Self::Downloads => "Downloads",
+            Self::Library => "Library",
+        }
+    }
 }
 
 /// Modifier state on a keyboard event.
@@ -130,6 +150,7 @@ pub enum Action {
     OpenHistory,
     ToggleHelp,
     ToggleSettings,
+    ToggleSidebar,
     Quit,
 }
 
@@ -337,6 +358,7 @@ impl KeyRouter {
             ("i", true) => ("toggle_devtools", Action::ToggleDevTools),
             ("j", true) => ("toggle_downloads", Action::ToggleDownloads),
             ("p", true) => ("open_deadbolt_picker", Action::OpenDeadboltPicker),
+            ("s", true) => ("toggle_sidebar", Action::ToggleSidebar),
             ("?", _) | ("/", true) => ("toggle_help", Action::ToggleHelp),
             (",", false) => ("toggle_settings", Action::ToggleSettings),
             ("[", false) => return Some(Action::FocusSlatDelta(-1)),

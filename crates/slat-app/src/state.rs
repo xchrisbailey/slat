@@ -17,15 +17,15 @@ use crate::views::library_panel::{LibraryPanelState, LibraryTab};
 use crate::views::passkey_ui::{PasskeyPromptKind, PasskeyPromptState, PendingConditionalPasskey};
 use crate::views::settings_panel::{SettingsPanelState, SettingsTab};
 use crate::views::space_manager::{SpaceManagerMode, SpaceManagerState};
-use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el};
+use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, row};
 use slat_core::store::Store;
 use slat_core::{
     AccentColor, Action, BookmarkRecord, Config, CornerRadius, DownloadRecord, DownloadStatus,
     HintSession, HintStep, HistoryHit, InputMode, KeyRouter, KeyStroke, KeymapOverrides,
-    LayoutMode, Modifiers, OverviewHintSession, OverviewHintStep, ResolvedInput, RouteOutcome,
-    SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode, UiFont, UiFontSize,
-    WindowPadding, WorkspaceState, compute_overview_layout, compute_strip_layout,
-    compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
+    LayoutMode, Modifiers, OverviewHintSession, OverviewHintStep, RailPosition, ResolvedInput,
+    RouteOutcome, SlatGap, SlatId, SlatRect, SpaceContainer, SpaceId, ThemeMode, ThemePreset,
+    UiFont, UiFontSize, WindowPadding, WorkspaceState, compute_overview_layout,
+    compute_strip_layout, compute_tile_layout, ensure_focused_visible, resolve_omnibar_input,
 };
 use slat_deadbolt::{
     DeadboltBackend, DeadboltError, FillValues, GenerateRules, GeneratedPassword,
@@ -48,6 +48,10 @@ use zeroize::Zeroizing;
 
 /// Top HUD Space rail height in logical points.
 pub const SPACE_RAIL_HEIGHT: f32 = 36.0;
+/// Left collapsible Space sidebar width when expanded, in logical points.
+pub const SIDEBAR_WIDTH_EXPANDED: f32 = 212.0;
+/// Left collapsible Space sidebar width when collapsed, in logical points.
+pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 54.0;
 /// Per-Slat header bar height in logical points.
 pub const SLAT_HEADER_HEIGHT: f32 = 30.0;
 /// Horizontal/tile gap between Slats in logical points.
@@ -829,16 +833,31 @@ impl SlatApp {
                 self.status_notice = Some("Reloaded local filter lists".to_string());
             }
             "theme" => {
-                let next = match args.to_ascii_lowercase().as_str() {
-                    "light" => Some(ThemeMode::Light),
-                    "dark" => Some(ThemeMode::Dark),
-                    "system" => Some(ThemeMode::System),
-                    _ => None,
-                };
-                if let Some(mode) = next {
-                    self.set_theme_mode(mode);
+                let lower = args.trim().to_ascii_lowercase();
+                match lower.as_str() {
+                    "light" => self.set_theme_mode(ThemeMode::Light),
+                    "dark" => self.set_theme_mode(ThemeMode::Dark),
+                    "system" => self.set_theme_mode(ThemeMode::System),
+                    _ => {
+                        if let Some(preset) = ThemePreset::parse_cli(&lower) {
+                            self.set_theme_preset(preset, None);
+                        } else {
+                            self.status_notice = Some(
+                                "Themes: classic, neo-tokyo, macos, studio, aurora, light, dark, system"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
+            "rail" => {
+                if let Some(pos) = RailPosition::parse_cli(args) {
+                    self.set_rail_position(pos);
+                } else {
+                    self.status_notice = Some("Usage: :rail <top|left>".to_string());
+                }
+            }
+            "sidebar" => self.toggle_sidebar_collapsed(),
             "help" | "keys" => self.open_help(),
             "downloads" | "dl" => self.open_downloads_panel(),
             "devtools" | "inspect" => self.toggle_devtools_for_focused(),
@@ -1173,6 +1192,9 @@ impl SlatApp {
             }
             Action::ToggleSettings => {
                 self.toggle_settings();
+            }
+            Action::ToggleSidebar => {
+                self.toggle_sidebar_collapsed();
             }
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 if let Some(slat) = self.workspace.active_space_mut().focused_mut() {
@@ -2517,14 +2539,15 @@ impl SlatApp {
         }
 
         let (vw, vh, _scale) = self.last_viewport;
+        let (left_offset, top_offset) = self.active_rail_insets(vw + SIDEBAR_WIDTH_EXPANDED);
         let (rects, _) = self.active_layout_rects(vw, vh);
         let slat_rect = rects.into_iter().find(|r| r.slat_id == ctx.slat_id);
         let (anchor_x, anchor_y) = match slat_rect {
             Some(r) => (
-                r.x + ctx.x,
-                SPACE_RAIL_HEIGHT + r.y + SLAT_HEADER_HEIGHT + ctx.y,
+                left_offset + r.x + ctx.x,
+                top_offset + r.y + SLAT_HEADER_HEIGHT + ctx.y,
             ),
-            None => (ctx.x, SPACE_RAIL_HEIGHT + SLAT_HEADER_HEIGHT + ctx.y),
+            None => (left_offset + ctx.x, top_offset + SLAT_HEADER_HEIGHT + ctx.y),
         };
         let fallback_url = self.workspace.slat(ctx.slat_id).map(|(_, s)| s.url.clone());
         let entries = context_menu::build_entries(&ctx, fallback_url.as_deref());
@@ -3054,12 +3077,87 @@ impl SlatApp {
         }
     }
 
+    /// Returns `(left_inset, top_inset)` occupied by the active navigation rail.
+    pub fn active_rail_insets(&self, win_w: f32) -> (f32, f32) {
+        match self.config.rail_position {
+            RailPosition::Top => (0.0, SPACE_RAIL_HEIGHT),
+            RailPosition::Left => {
+                let collapsed = self.config.sidebar_collapsed || win_w < 680.0;
+                let w = if collapsed {
+                    SIDEBAR_WIDTH_COLLAPSED
+                } else {
+                    SIDEBAR_WIDTH_EXPANDED
+                };
+                (w, 0.0)
+            }
+        }
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.config.theme = mode;
         if let Some(ref handle) = self.app_handle {
-            handle.set_color_scheme(color_scheme_of(mode));
+            handle.set_color_scheme(color_scheme_of(mode, self.config.theme_preset));
         }
         let msg = format!("Theme: {mode:?}");
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    /// Switches to a curated [`ThemePreset`], applying its signature typography, spacing,
+    /// corner radius, accent, and default rail placement (all individually overridable afterward).
+    pub fn set_theme_preset(&mut self, preset: ThemePreset, tx: Option<&mut Tx>) {
+        self.config.theme_preset = preset;
+        self.config.ui_font = preset.default_ui_font();
+        self.config.rail_position = preset.default_rail_position();
+        self.config.sidebar_collapsed = false;
+        self.config.corner_radius = preset.default_corner_radius();
+        self.config.window_padding = preset.default_window_padding();
+        self.config.slat_gap = preset.default_slat_gap();
+        self.config.accent_color = preset.default_accent();
+
+        let (sans, mono) = self.config.ui_font.families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+            self.pending_font_sync = false;
+        } else {
+            self.pending_font_sync = true;
+        }
+        if let Some(ref handle) = self.app_handle {
+            handle.set_color_scheme(color_scheme_of(self.config.theme, preset));
+        }
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        let msg = format!("Theme preset: {}", preset.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn set_rail_position(&mut self, position: RailPosition) {
+        self.config.rail_position = position;
+        self.config.sidebar_collapsed = false;
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        let msg = format!("Navigation rail: {}", position.label());
+        self.status_notice = Some(msg.clone());
+        self.persist_config(&msg);
+    }
+
+    pub fn toggle_sidebar_collapsed(&mut self) {
+        if self.config.rail_position == RailPosition::Top {
+            self.set_rail_position(RailPosition::Left);
+            return;
+        }
+        self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+        let (vw, vh, scale) = self.last_viewport;
+        self.reframe_strip_to_focused();
+        self.sync_visibility(vw, vh, scale);
+        let msg = if self.config.sidebar_collapsed {
+            "Sidebar collapsed".to_string()
+        } else {
+            "Sidebar expanded".to_string()
+        };
         self.status_notice = Some(msg.clone());
         self.persist_config(&msg);
     }
@@ -3395,7 +3493,7 @@ impl SlatApp {
         self.key_router
             .set_overrides(self.config.keybindings.clone());
         if let Some(ref handle) = self.app_handle {
-            handle.set_color_scheme(color_scheme_of(self.config.theme));
+            handle.set_color_scheme(color_scheme_of(self.config.theme, self.config.theme_preset));
         }
         let (sans, mono) = self.config.ui_font.families();
         if let Some(tx) = tx {
@@ -4468,6 +4566,7 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     cx.keyboard_focus_only();
     cx.no_focus_rescue();
     let palette = ThemePalette::for_appearance(
+        state.config.theme_preset,
         state.config.theme,
         state.config.accent_color,
         state.config.font_size,
@@ -4478,8 +4577,9 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     cx.press_cursor(rune::Cursor::Pointer);
 
     let (win_w, win_h) = cx.window_size();
-    let workspace_w = win_w.max(1.0);
-    let workspace_h = (win_h - SPACE_RAIL_HEIGHT).max(1.0);
+    let (rail_left_w, rail_top_h) = state.active_rail_insets(win_w);
+    let workspace_w = (win_w - rail_left_w).max(1.0);
+    let workspace_h = (win_h - rail_top_h).max(1.0);
 
     let main_area = if state.overview.open {
         views::overview::view(state, &palette, workspace_w, workspace_h)
@@ -4487,17 +4587,62 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
         views::workspace::view(state, &palette, workspace_w, workspace_h)
     };
 
-    let layout = col()
-        .key("slat-shell")
-        .w_full()
-        .h_full()
-        .fill(palette.bg)
-        .child(views::space_rail::view(
-            state,
-            &palette,
-            cx.titlebar_inset(),
-        ))
-        .child(main_area);
+    let active_space_idx = state
+        .workspace
+        .spaces
+        .iter()
+        .position(|s| s.id == state.workspace.active_space)
+        .unwrap_or(0);
+
+    let mut shell = match state.config.rail_position {
+        RailPosition::Top => col()
+            .key("slat-shell")
+            .w_full()
+            .h_full()
+            .fill(palette.bg)
+            .child(views::space_rail::view(
+                state,
+                &palette,
+                cx.titlebar_inset(),
+                win_w,
+            ))
+            .child(main_area),
+        RailPosition::Left => {
+            let collapsed = state.config.sidebar_collapsed || win_w < 680.0;
+            row()
+                .key("slat-shell")
+                .w_full()
+                .h_full()
+                .fill(palette.bg)
+                .child(views::space_sidebar::view(
+                    state,
+                    &palette,
+                    cx.titlebar_inset(),
+                    collapsed,
+                    workspace_w,
+                    workspace_h,
+                ))
+                .child(
+                    col()
+                        .key("slat-main-slot")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .child(main_area),
+                )
+        }
+    };
+
+    if let Some((top, bottom)) = palette.shell_gradient_for_space(active_space_idx) {
+        shell = shell.linear_gradient(
+            std::f32::consts::FRAC_PI_4 * 3.0,
+            [(0.0, top), (1.0, bottom)],
+        );
+    } else if let Some(material) = palette.shell_material {
+        shell = shell.system_material(material);
+    }
+
+    let layout = shell;
 
     let mut root = el()
         .key("slat-root")
@@ -5568,11 +5713,19 @@ mod tests {
         rt.click("settings-tab-appearance");
         assert_eq!(rt.state.settings.tab, SettingsTab::Appearance);
 
+        rt.click("settings-preset-neo-tokyo");
+        assert_eq!(rt.state.config.theme_preset, ThemePreset::NeoTokyo);
+
         rt.click("settings-theme-dark");
         assert_eq!(rt.state.config.theme, ThemeMode::Dark);
 
         rt.click("settings-accent-emerald");
         assert_eq!(rt.state.config.accent_color, AccentColor::Emerald);
+
+        let (sx, sy) = rt.find("settings-content-scroll").unwrap();
+        rt.set_wheel_glide(false);
+        rt.wheel(sx, sy, -220.0);
+        rt.frame(1.0 / 60.0);
 
         rt.click("settings-font-paper-mono");
         assert_eq!(rt.state.config.ui_font, UiFont::PaperMono);
@@ -5580,10 +5733,11 @@ mod tests {
         rt.click("settings-fontsize-large");
         assert_eq!(rt.state.config.font_size, UiFontSize::Large);
 
-        let (sx, sy) = rt.find("settings-content-scroll").unwrap();
-        rt.set_wheel_glide(false);
-        rt.wheel(sx, sy, -300.0);
+        rt.wheel(sx, sy, -320.0);
         rt.frame(1.0 / 60.0);
+
+        rt.click("settings-rail-left");
+        assert_eq!(rt.state.config.rail_position, RailPosition::Left);
 
         rt.click("settings-padding-cozy");
         assert_eq!(rt.state.config.window_padding, WindowPadding::Cozy);
@@ -5593,6 +5747,9 @@ mod tests {
 
         rt.click("settings-radius-soft");
         assert_eq!(rt.state.config.corner_radius, CornerRadius::Soft);
+
+        rt.click("settings-rail-top");
+        assert_eq!(rt.state.config.rail_position, RailPosition::Top);
 
         rt.click("settings-tab-privacy");
         assert_eq!(rt.state.settings.tab, SettingsTab::Privacy);
@@ -6905,5 +7062,181 @@ mod tests {
         assert!(rt.state.settings.open && !rt.state.overview.open);
         rt.update(|app, _tx| app.submit_omnibar(":overview"));
         assert!(rt.state.overview.open && !rt.state.settings.open);
+    }
+
+    #[test]
+    fn headless_theme_presets_and_rail_positions_zero_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slat-themes.db");
+        let cfg_path = tmp.path().join("config.toml");
+
+        for size in [(1280.0, 800.0), (760.0, 560.0)] {
+            let mut app = make_test_app(&db_path);
+            app.set_config_path(Some(cfg_path.clone()));
+            app.submit_omnibar(":space new Research");
+            app.open_slat("https://linear.app/slat/roadmap");
+            app.open_slat("https://docs.rs/rune");
+            app.open_slat("https://stripe.com/docs");
+            app.open_slat("https://developer.mozilla.org/en-US/docs/Web/CSS/Grid");
+
+            let mut rt = App::new(app_spec(|| unreachable!()))
+                .with_state(app)
+                .headless_runtime(size, Env::new(true, 2.0));
+            rt.frame(1.0 / 60.0);
+
+            // Command-driven preset and rail switching.
+            for (cmd, expected_preset) in [
+                (":theme neo-tokyo", ThemePreset::NeoTokyo),
+                (":theme macos", ThemePreset::MacOsGlass),
+                (":theme studio", ThemePreset::PaperStudio),
+                (":theme aurora", ThemePreset::SpatialAurora),
+                (":theme classic", ThemePreset::Classic),
+            ] {
+                rt.update(|app, _tx| app.submit_omnibar(cmd));
+                rt.frame(1.0 / 60.0);
+                assert_eq!(rt.state.config.theme_preset, expected_preset);
+                assert!(
+                    rt.overflow_warnings().is_empty(),
+                    "overflow after {cmd} at {size:?}: {:?}",
+                    rt.overflow_warnings()
+                );
+            }
+
+            rt.update(|app, _tx| app.submit_omnibar(":rail left"));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.config.rail_position, RailPosition::Left);
+            assert!(!rt.state.config.sidebar_collapsed);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflow after :rail left at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Toggle sidebar via Cmd+Shift+S.
+            rt.key(KeyEvent {
+                key: Key::Command('s'),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::NONE
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.config.sidebar_collapsed);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflow with collapsed sidebar at {size:?}: {:?}",
+                rt.overflow_warnings()
+            );
+
+            rt.update(|app, _tx| app.submit_omnibar(":sidebar"));
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.config.sidebar_collapsed);
+
+            // Matrix: all 5 presets x Top/Left x Strip/Tile/Overview/Hint/Omnibar/Settings(Large).
+            for preset in ThemePreset::ALL {
+                for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                    rt.update(|app, tx| {
+                        app.set_theme_preset(preset, Some(tx));
+                        app.set_theme_mode(mode);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?}/{mode:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+                }
+
+                for rail in RailPosition::ALL {
+                    rt.update(|app, _tx| {
+                        app.set_theme_mode(ThemeMode::System);
+                        app.set_rail_position(rail);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} strip rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+
+                    // Tile mode with 5 slats (triggers pagination pill alongside bottom dock).
+                    rt.update(|app, _tx| {
+                        app.workspace.active_space_mut().layout_mode = LayoutMode::Tile;
+                    });
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} tile rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+
+                    // Hint mode badges.
+                    rt.update(|app, _tx| {
+                        app.dispatch_action(Action::EnterHintMode { new_slat: false });
+                    });
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} hints rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+                    rt.update(|app, _tx| {
+                        app.dispatch_action(Action::ExitToNormal);
+                    });
+
+                    // Overview mode.
+                    rt.update(|app, _tx| app.open_overview());
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} overview rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+                    rt.update(|app, _tx| app.close_overview());
+
+                    // Omnibar open.
+                    rt.update(|app, _tx| app.open_omnibar(OmnibarMode::SpaceSwitcher, ":"));
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} omnibar rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+                    rt.update(|app, _tx| {
+                        app.omnibar.open = false;
+                        app.input_mode = InputMode::Normal;
+                    });
+
+                    // Settings -> Appearance with Large font size.
+                    rt.update(|app, _tx| {
+                        app.set_font_size(UiFontSize::Large);
+                        app.open_settings_tab(SettingsTab::Appearance);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflow for {preset:?} settings(Large) rail {rail:?} at {size:?}: {:?}",
+                        rt.overflow_warnings()
+                    );
+                    rt.update(|app, _tx| {
+                        app.settings.open = false;
+                        app.set_font_size(UiFontSize::Regular);
+                        app.input_mode = InputMode::Normal;
+                        app.workspace.active_space_mut().layout_mode = LayoutMode::Strip;
+                    });
+                }
+            }
+
+            // Persist SpatialAurora + Left collapsed and verify config reload.
+            rt.update(|app, tx| {
+                app.set_theme_preset(ThemePreset::SpatialAurora, Some(tx));
+                app.toggle_sidebar_collapsed();
+            });
+            let loaded = Config::load_or_default(&cfg_path);
+            assert_eq!(loaded.theme_preset, ThemePreset::SpatialAurora);
+            assert_eq!(loaded.rail_position, RailPosition::Left);
+            assert!(loaded.sidebar_collapsed);
+        }
     }
 }

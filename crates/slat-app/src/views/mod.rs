@@ -13,4 +13,5 @@ pub mod passkey_ui;
 pub mod settings_panel;
 pub mod space_manager;
 pub mod space_rail;
+pub mod space_sidebar;
 pub mod workspace;

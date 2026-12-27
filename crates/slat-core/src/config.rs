@@ -13,6 +13,161 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Curated visual theme preset for Slat's native Rune chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Classic,
+    NeoTokyo,
+    MacOsGlass,
+    PaperStudio,
+    SpatialAurora,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::NeoTokyo,
+        Self::MacOsGlass,
+        Self::PaperStudio,
+        Self::SpatialAurora,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::NeoTokyo => "Neo-Tokyo",
+            Self::MacOsGlass => "macOS Glass",
+            Self::PaperStudio => "Paper Studio",
+            Self::SpatialAurora => "Spatial Aurora",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Classic => "Minimal HUD",
+            Self::NeoTokyo => "Cyber-noir",
+            Self::MacOsGlass => "Liquid glass",
+            Self::PaperStudio => "Warm tactile",
+            Self::SpatialAurora => "Left rail",
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" | "vim" | "default" => Some(Self::Classic),
+            "neo-tokyo" | "neo_tokyo" | "neotokyo" | "cyber" | "cyberpunk" => Some(Self::NeoTokyo),
+            "macos" | "mac" | "macos-glass" | "macos_glass" | "liquid" | "glass" => {
+                Some(Self::MacOsGlass)
+            }
+            "studio" | "paper" | "paper-studio" | "paper_studio" | "warm" | "braun" => {
+                Some(Self::PaperStudio)
+            }
+            "aurora" | "spatial" | "spatial-aurora" | "spatial_aurora" | "arc" => {
+                Some(Self::SpatialAurora)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves dark vs. light polarity under `ThemeMode`: explicit `Light`/`Dark` always wins,
+    /// while `System` uses signature polarity for opinionated presets and OS polarity otherwise.
+    pub fn resolve_dark(self, mode: ThemeMode, system_dark: bool) -> bool {
+        match mode {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => match self {
+                Self::NeoTokyo | Self::SpatialAurora => true,
+                Self::PaperStudio => false,
+                Self::Classic | Self::MacOsGlass => system_dark,
+            },
+        }
+    }
+
+    pub fn default_ui_font(self) -> UiFont {
+        match self {
+            Self::Classic => UiFont::OpenMono,
+            Self::NeoTokyo | Self::MacOsGlass | Self::PaperStudio | Self::SpatialAurora => {
+                UiFont::Geist
+            }
+        }
+    }
+
+    pub fn default_rail_position(self) -> RailPosition {
+        match self {
+            Self::SpatialAurora => RailPosition::Left,
+            Self::Classic | Self::NeoTokyo | Self::MacOsGlass | Self::PaperStudio => {
+                RailPosition::Top
+            }
+        }
+    }
+
+    pub fn default_corner_radius(self) -> CornerRadius {
+        match self {
+            Self::Classic => CornerRadius::Rounded,
+            Self::NeoTokyo | Self::MacOsGlass | Self::PaperStudio | Self::SpatialAurora => {
+                CornerRadius::Soft
+            }
+        }
+    }
+
+    pub fn default_window_padding(self) -> WindowPadding {
+        match self {
+            Self::Classic => WindowPadding::None,
+            Self::NeoTokyo | Self::MacOsGlass | Self::PaperStudio | Self::SpatialAurora => {
+                WindowPadding::Cozy
+            }
+        }
+    }
+
+    pub fn default_slat_gap(self) -> SlatGap {
+        match self {
+            Self::Classic => SlatGap::Default,
+            Self::NeoTokyo | Self::MacOsGlass | Self::PaperStudio | Self::SpatialAurora => {
+                SlatGap::Wide
+            }
+        }
+    }
+
+    pub fn default_accent(self) -> AccentColor {
+        match self {
+            Self::Classic | Self::MacOsGlass => AccentColor::Blue,
+            Self::NeoTokyo => AccentColor::Blue,
+            Self::PaperStudio => AccentColor::Amber,
+            Self::SpatialAurora => AccentColor::Indigo,
+        }
+    }
+}
+
+/// Placement of Slat's primary Space & status navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RailPosition {
+    #[default]
+    Top,
+    Left,
+}
+
+impl RailPosition {
+    pub const ALL: [Self; 2] = [Self::Top, Self::Left];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top Bar",
+            Self::Left => "Left Sidebar",
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" | "bar" | "horizontal" => Some(Self::Top),
+            "left" | "sidebar" | "side" | "vertical" => Some(Self::Left),
+            _ => None,
+        }
+    }
+}
+
 /// UI font preset bundled into Slat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -544,6 +699,13 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         is_cmd: true,
     },
     KeybindingSpec {
+        id: "toggle_sidebar",
+        category: KeybindingCategory::SpacesAndSlats,
+        label: "Collapse / expand Left Sidebar",
+        default_key: "cmd+shift+s",
+        is_cmd: true,
+    },
+    KeybindingSpec {
         id: "toggle_help",
         category: KeybindingCategory::ModesAndPrivacy,
         label: "Toggle keybinding cheatsheet",
@@ -603,6 +765,7 @@ impl KeymapOverrides {
             "toggle_devtools" => Some(Action::ToggleDevTools),
             "toggle_help" => Some(Action::ToggleHelp),
             "toggle_settings" => Some(Action::ToggleSettings),
+            "toggle_sidebar" => Some(Action::ToggleSidebar),
             _ => None,
         }
     }
@@ -810,6 +973,9 @@ impl KeymapOverrides {
 #[serde(default)]
 pub struct Config {
     pub theme: ThemeMode,
+    pub theme_preset: ThemePreset,
+    pub rail_position: RailPosition,
+    pub sidebar_collapsed: bool,
     pub ui_font: UiFont,
     pub font_size: UiFontSize,
     pub accent_color: AccentColor,
@@ -828,6 +994,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            theme_preset: ThemePreset::default(),
+            rail_position: RailPosition::default(),
+            sidebar_collapsed: false,
             ui_font: UiFont::default(),
             font_size: UiFontSize::default(),
             accent_color: AccentColor::default(),
@@ -899,6 +1068,9 @@ auto_update_filters = false
 "#;
         let cfg: Config = toml::from_str(raw).expect("valid config toml");
         assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert_eq!(cfg.theme_preset, ThemePreset::Classic);
+        assert_eq!(cfg.rail_position, RailPosition::Top);
+        assert!(!cfg.sidebar_collapsed);
         assert!(!cfg.auto_update_filters);
         assert!(cfg.auto_check_updates);
         assert_eq!(cfg.widevine_cdm_path, None);
@@ -920,6 +1092,9 @@ widevine_cdm_path = "/tmp/widevine"
         let path = tmp.path().join("slat/config.toml");
         let mut cfg = Config {
             theme: ThemeMode::Dark,
+            theme_preset: ThemePreset::SpatialAurora,
+            rail_position: RailPosition::Left,
+            sidebar_collapsed: true,
             ui_font: UiFont::PaperMono,
             font_size: UiFontSize::Large,
             accent_color: AccentColor::Emerald,
@@ -943,6 +1118,59 @@ widevine_cdm_path = "/tmp/widevine"
         cfg.save(&path).expect("save config.toml");
         let loaded = Config::load_or_default(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn theme_preset_and_rail_position_parse_and_polarity() {
+        assert_eq!(
+            ThemePreset::parse_cli("classic"),
+            Some(ThemePreset::Classic)
+        );
+        assert_eq!(ThemePreset::parse_cli("vim"), Some(ThemePreset::Classic));
+        assert_eq!(
+            ThemePreset::parse_cli("neo-tokyo"),
+            Some(ThemePreset::NeoTokyo)
+        );
+        assert_eq!(
+            ThemePreset::parse_cli("cyberpunk"),
+            Some(ThemePreset::NeoTokyo)
+        );
+        assert_eq!(
+            ThemePreset::parse_cli("macos"),
+            Some(ThemePreset::MacOsGlass)
+        );
+        assert_eq!(
+            ThemePreset::parse_cli("studio"),
+            Some(ThemePreset::PaperStudio)
+        );
+        assert_eq!(
+            ThemePreset::parse_cli("aurora"),
+            Some(ThemePreset::SpatialAurora)
+        );
+        assert_eq!(ThemePreset::parse_cli("unknown"), None);
+
+        assert_eq!(RailPosition::parse_cli("top"), Some(RailPosition::Top));
+        assert_eq!(RailPosition::parse_cli("left"), Some(RailPosition::Left));
+        assert_eq!(RailPosition::parse_cli("sidebar"), Some(RailPosition::Left));
+        assert_eq!(RailPosition::parse_cli("bottom"), None);
+
+        // Signature polarity under System mode, explicit overrides always respected.
+        assert!(ThemePreset::NeoTokyo.resolve_dark(ThemeMode::System, false));
+        assert!(!ThemePreset::NeoTokyo.resolve_dark(ThemeMode::Light, true));
+        assert!(!ThemePreset::PaperStudio.resolve_dark(ThemeMode::System, true));
+        assert!(ThemePreset::PaperStudio.resolve_dark(ThemeMode::Dark, false));
+        assert!(ThemePreset::SpatialAurora.resolve_dark(ThemeMode::System, false));
+        assert!(ThemePreset::MacOsGlass.resolve_dark(ThemeMode::System, true));
+        assert!(!ThemePreset::MacOsGlass.resolve_dark(ThemeMode::System, false));
+
+        assert_eq!(
+            ThemePreset::SpatialAurora.default_rail_position(),
+            RailPosition::Left
+        );
+        assert_eq!(
+            ThemePreset::PaperStudio.default_rail_position(),
+            RailPosition::Top
+        );
     }
 
     #[test]

@@ -11,7 +11,8 @@ pub mod store;
 
 pub use config::{
     AccentColor, Config, CornerRadius, KEYBINDING_SPECS, KeybindingCategory, KeybindingSpec,
-    KeymapOverrides, SlatGap, ThemeMode, UiFont, UiFontSize, WindowPadding,
+    KeymapOverrides, RailPosition, SlatGap, ThemeMode, ThemePreset, UiFont, UiFontSize,
+    WindowPadding,
 };
 pub use hints::{
     HINT_ALPHABET, HintEntry, HintSession, HintStep, HintTarget, OverviewHintEntry,

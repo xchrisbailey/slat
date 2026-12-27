@@ -1,15 +1,16 @@
-//! Compact top HUD rail (~36 pt) for Spaces, layout mode, Vault status, and InputMode.
+//! Compact top HUD rail (~36 pt) for Spaces, layout mode, Vault status, and InputMode,
+//! styled dynamically per `ThemePreset`.
 
-use crate::state::{SPACE_RAIL_HEIGHT, SlatApp};
+use crate::state::{OmnibarMode, SPACE_RAIL_HEIGHT, SlatApp};
 use crate::theme::ThemePalette;
 use crate::updater::UpdateState;
 use crate::views::chrome;
 use crate::views::settings_panel::SettingsTab;
-use rune::{Color, El, Family, PointerEvent, Tx, col, el, row, text};
-use slat_core::{Action, InputMode, LayoutMode};
+use rune::{Color, El, Family, PointerEvent, Shadow, Tx, col, el, row, text};
+use slat_core::{Action, InputMode, LayoutMode, ThemePreset};
 use slat_deadbolt::VaultStatus;
 
-fn layout_glyph(mode: LayoutMode, color: Color) -> El {
+pub(crate) fn layout_glyph(mode: LayoutMode, color: Color) -> El {
     match mode {
         LayoutMode::Strip => row()
             .gap(2.0)
@@ -35,32 +36,54 @@ fn layout_glyph(mode: LayoutMode, color: Color) -> El {
     }
 }
 
-pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El {
+pub(crate) fn overview_glyph(color: Color) -> El {
+    col()
+        .gap(1.5)
+        .shrink_by(0.0)
+        .child(
+            row()
+                .gap(1.5)
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color))
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color))
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color.alpha(0.65))),
+        )
+        .child(
+            row()
+                .gap(1.5)
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color))
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color.alpha(0.65)))
+                .child(el().size(3.5, 3.5).radius(1.0).fill(color.alpha(0.45))),
+        )
+}
+
+pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32, win_w: f32) -> El {
     let label_style = palette.text_style(12.0, 500.0, Family::Sans);
     let compact_style = palette.text_style(11.5, 500.0, Family::Sans);
     let badge_style = palette.text_style(10.5, 600.0, Family::Mono);
     let mode_style = palette.text_style(10.0, 600.0, Family::Mono);
 
-    let mut spaces_row = row()
-        .key("space-pills")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .clip_soft(0.0);
+    let preset = palette.preset;
+    let segmented_spaces = preset == ThemePreset::MacOsGlass;
+    let paper_dots = preset == ThemePreset::PaperStudio;
+    let neo_style = preset == ThemePreset::NeoTokyo;
+
+    let mut spaces_inner = row()
+        .gap(if segmented_spaces { 2.0 } else { 4.0 })
+        .center_y();
 
     for (idx, space) in state.workspace.spaces.iter().enumerate() {
         let active = space.id == state.workspace.active_space;
         let sid = space.id;
         let badge_num = idx + 1;
+        let dot_color = palette.space_dot_color(idx);
 
         let mut pill = row()
             .key(format!("space-pill-{}", space.id.0))
             .role("button")
-            .h(24.0)
-            .px(10.0)
+            .h(if segmented_spaces { 22.0 } else { 24.0 })
+            .px(if segmented_spaces { 9.0 } else { 10.0 })
             .gap(6.0)
-            .radius(7.0)
+            .radius(if paper_dots { 999.0 } else { 7.0 })
             .continuous_corners()
             .center_y()
             .shrink_by(0.0)
@@ -73,21 +96,56 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
             });
 
         if active {
-            pill = pill
-                .fill(palette.surface)
-                .border(1.0, palette.border_subtle)
-                .box_shadow(palette.segment_shadow())
-                .child(chrome::status_dot(palette.accent, 5.5));
+            if neo_style {
+                pill = pill
+                    .fill(palette.accent_soft)
+                    .border(1.0, palette.border_focus);
+                if let Some(glow) = palette.glow_color {
+                    pill = pill.box_shadow(Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: 10.0,
+                        spread: 0.0,
+                        color: glow,
+                        inset: false,
+                    });
+                }
+            } else {
+                pill = pill
+                    .fill(palette.surface)
+                    .border(1.0, palette.border_subtle)
+                    .box_shadow(palette.segment_shadow());
+            }
+
+            if neo_style {
+                pill = pill.child(
+                    text(format!("{badge_num:02}"))
+                        .font(badge_style)
+                        .color(palette.accent),
+                );
+            } else {
+                pill = pill.child(chrome::status_dot(dot_color, 5.5));
+            }
         } else {
             pill = pill
                 .fill(Color::TRANSPARENT)
                 .hover_fill(palette.surface_hover)
-                .press_fill(palette.surface_press)
-                .child(
+                .press_fill(palette.surface_press);
+            if paper_dots {
+                pill = pill.child(chrome::status_dot(dot_color.alpha(0.75), 5.5));
+            } else if neo_style {
+                pill = pill.child(
+                    text(format!("{badge_num:02}"))
+                        .font(badge_style)
+                        .color(palette.fg_subtle),
+                );
+            } else if !segmented_spaces {
+                pill = pill.child(
                     text(format!("{badge_num}"))
                         .font(badge_style)
                         .color(palette.fg_subtle),
                 );
+            }
         }
 
         pill = pill.child(text(space.name.clone()).font(label_style).color(if active {
@@ -114,16 +172,18 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
             );
         }
 
-        let pill = pill.child(
-            text(format!("{}", space.slats.len()))
-                .font(badge_style)
-                .color(if active {
-                    palette.fg_muted
-                } else {
-                    palette.fg_subtle
-                }),
-        );
-        spaces_row = spaces_row.child(pill);
+        if !segmented_spaces {
+            pill = pill.child(
+                text(format!("{}", space.slats.len()))
+                    .font(badge_style)
+                    .color(if active {
+                        palette.fg_muted
+                    } else {
+                        palette.fg_subtle
+                    }),
+            );
+        }
+        spaces_inner = spaces_inner.child(pill);
     }
 
     let add_space_btn = el()
@@ -173,67 +233,194 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
                 }),
         );
 
+    let mut spaces_row = row()
+        .key("space-pills")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .clip_soft(0.0);
+
+    if segmented_spaces {
+        spaces_row = spaces_row.child(
+            spaces_inner
+                .padding(2.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(palette.well)
+                .border(1.0, palette.border_subtle),
+        );
+    } else {
+        spaces_row = spaces_row.child(spaces_inner);
+    }
     spaces_row = spaces_row.child(add_space_btn).child(manage_spaces_btn);
+
+    // Optional centered URL/Search trigger pill on wider viewports for MacOsGlass & NeoTokyo.
+    let show_center_pill =
+        win_w >= 1040.0 && matches!(preset, ThemePreset::MacOsGlass | ThemePreset::NeoTokyo);
+    let center_trigger = show_center_pill.then(|| {
+        let focused_host = state
+            .workspace
+            .active_space()
+            .focused()
+            .and_then(|s| {
+                url::Url::parse(&s.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+            })
+            .filter(|h| !h.is_empty());
+
+        let (prompt_text, shortcut_hint) = if neo_style {
+            ("Search or jump…".to_string(), "⌘K")
+        } else {
+            (
+                focused_host.unwrap_or_else(|| "Search or enter address".to_string()),
+                "⌘L",
+            )
+        };
+
+        row()
+            .key("rail-search-trigger")
+            .role("button")
+            .w(210.0)
+            .h(24.0)
+            .px(10.0)
+            .gap(6.0)
+            .radius(999.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(if neo_style {
+                palette.well
+            } else {
+                palette.surface.alpha(0.86)
+            })
+            .border(1.0, palette.border_subtle)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press)
+            .on_press(move |app: &mut SlatApp, _tx: &mut Tx| {
+                app.open_omnibar(
+                    if neo_style {
+                        OmnibarMode::SpaceSwitcher
+                    } else {
+                        OmnibarMode::NavigateCurrent
+                    },
+                    "",
+                );
+            })
+            .child(
+                text(prompt_text)
+                    .font(compact_style)
+                    .color(palette.fg_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(shortcut_hint)
+                    .font(badge_style)
+                    .color(palette.fg_subtle),
+            )
+    });
 
     let layout_mode = state.workspace.active_space().layout_mode;
     let layout_label = match layout_mode {
         LayoutMode::Strip => "Strip",
         LayoutMode::Tile => "Tile",
     };
-    let layout_pill = row()
-        .key("layout-mode-pill")
-        .role("button")
-        .h(24.0)
-        .px(8.0)
-        .gap(5.0)
-        .radius(7.0)
-        .continuous_corners()
-        .center_y()
-        .shrink_by(0.0)
-        .fill(Color::TRANSPARENT)
-        .hover_fill(palette.surface_hover)
-        .press_fill(palette.surface_press)
-        .press_scale(0.96)
-        .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
-            app.dispatch_action(Action::ToggleLayoutMode);
-        })
-        .child(layout_glyph(layout_mode, palette.fg_muted))
-        .child(text(layout_label).font(compact_style).color(palette.fg));
 
-    let overview_glyph_color = if state.overview.open {
-        palette.fg
+    let layout_pill = if paper_dots {
+        // Tactile Strip | Tile rocker pill for Paper Studio.
+        row()
+            .key("layout-mode-pill")
+            .role("button")
+            .h(24.0)
+            .padding(2.0)
+            .gap(2.0)
+            .radius(999.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(palette.well)
+            .border(1.0, palette.border_subtle)
+            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                app.dispatch_action(Action::ToggleLayoutMode);
+            })
+            .child(
+                el().h(20.0)
+                    .px(7.0)
+                    .radius(999.0)
+                    .center()
+                    .fill(if layout_mode == LayoutMode::Strip {
+                        palette.surface
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .child(text("Strip").font(compact_style).color(
+                        if layout_mode == LayoutMode::Strip {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        },
+                    )),
+            )
+            .child(
+                el().h(20.0)
+                    .px(7.0)
+                    .radius(999.0)
+                    .center()
+                    .fill(if layout_mode == LayoutMode::Tile {
+                        palette.surface
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .child(text("Tile").font(compact_style).color(
+                        if layout_mode == LayoutMode::Tile {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        },
+                    )),
+            )
     } else {
-        palette.fg_muted
+        row()
+            .key("layout-mode-pill")
+            .role("button")
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(7.0)
+            .continuous_corners()
+            .center_y()
+            .shrink_by(0.0)
+            .fill(if neo_style || segmented_spaces {
+                palette.well
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                if neo_style || segmented_spaces {
+                    1.0
+                } else {
+                    0.0
+                },
+                palette.border_subtle,
+            )
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press)
+            .press_scale(0.96)
+            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                app.dispatch_action(Action::ToggleLayoutMode);
+            })
+            .child(layout_glyph(
+                layout_mode,
+                if neo_style {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                },
+            ))
+            .child(text(layout_label).font(compact_style).color(palette.fg))
     };
-    let overview_glyph = col()
-        .gap(1.5)
-        .shrink_by(0.0)
-        .child(
-            row()
-                .gap(1.5)
-                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
-                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
-                .child(
-                    el().size(3.5, 3.5)
-                        .radius(1.0)
-                        .fill(overview_glyph_color.alpha(0.65)),
-                ),
-        )
-        .child(
-            row()
-                .gap(1.5)
-                .child(el().size(3.5, 3.5).radius(1.0).fill(overview_glyph_color))
-                .child(
-                    el().size(3.5, 3.5)
-                        .radius(1.0)
-                        .fill(overview_glyph_color.alpha(0.65)),
-                )
-                .child(
-                    el().size(3.5, 3.5)
-                        .radius(1.0)
-                        .fill(overview_glyph_color.alpha(0.45)),
-                ),
-        );
+
     let overview_pill = row()
         .key("overview-pill")
         .role("button")
@@ -255,7 +442,11 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.toggle_overview();
         })
-        .child(overview_glyph);
+        .child(overview_glyph(if state.overview.open {
+            palette.fg
+        } else {
+            palette.fg_muted
+        }));
 
     let (vault_text, vault_color) = match &state.vault_status {
         VaultStatus::Ready => ("Vault", palette.success),
@@ -275,11 +466,16 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .h(24.0)
         .px(8.0)
         .gap(5.0)
-        .radius(7.0)
+        .radius(if paper_dots { 999.0 } else { 7.0 })
         .continuous_corners()
         .center_y()
         .shrink_by(0.0)
-        .fill(Color::TRANSPARENT)
+        .fill(if paper_dots {
+            palette.surface
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(if paper_dots { 1.0 } else { 0.0 }, palette.border_subtle)
         .hover_fill(palette.surface_hover)
         .press_fill(palette.surface_press)
         .press_scale(0.96)
@@ -290,24 +486,29 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .child(text(vault_text).font(compact_style).color(palette.fg_muted));
 
     let (mode_bg, mode_color) = match state.input_mode {
-        InputMode::Normal => (Color::TRANSPARENT, palette.fg_subtle),
+        InputMode::Normal => (palette.mode_normal_bg, palette.mode_normal_fg),
         InputMode::PassThrough => (palette.warning_soft, palette.warning),
         InputMode::Hint => (palette.accent_soft, palette.accent),
         InputMode::Overview => (palette.accent_soft, palette.accent),
         InputMode::WebInput => (palette.pill_bg, palette.success),
         _ => (palette.pill_bg, palette.pill_fg),
     };
+    let mode_text_font = if palette.friendly_labels {
+        compact_style
+    } else {
+        mode_style
+    };
     let mode_pill = el()
         .key("input-mode-pill")
         .h(22.0)
-        .px(7.0)
+        .px(if palette.friendly_labels { 9.0 } else { 7.0 })
         .radius(999.0)
         .center()
         .shrink_by(0.0)
         .fill(mode_bg)
         .child(
-            text(state.input_mode.label())
-                .font(mode_style)
+            text(chrome::mode_label(state.input_mode, palette))
+                .font(mode_text_font)
                 .color(mode_color),
         );
 
@@ -372,7 +573,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
     if let Some(ref notice) = state.status_notice {
         right_pills = right_pills.child(
             el().key("status-notice")
-                .max_w(220.0)
+                .max_w(if show_center_pill { 150.0 } else { 220.0 })
                 .px(6.0)
                 .clip_x()
                 .child(
@@ -471,6 +672,39 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         right_pills = right_pills.child(update_pill);
     }
 
+    let space_blocked: u64 = state
+        .workspace
+        .active_space()
+        .slats
+        .iter()
+        .map(|s| u64::from(s.blocked_count))
+        .sum();
+    if space_blocked > 0
+        && win_w >= 860.0
+        && matches!(
+            preset,
+            ThemePreset::NeoTokyo | ThemePreset::PaperStudio | ThemePreset::MacOsGlass
+        )
+    {
+        right_pills = right_pills.child(
+            row()
+                .key("rail-shield-pill")
+                .h(22.0)
+                .px(7.0)
+                .gap(4.0)
+                .radius(999.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(palette.pill_bg)
+                .child(chrome::status_dot(palette.success, 5.5))
+                .child(
+                    text(format!("{space_blocked} blocked"))
+                        .font(badge_style)
+                        .color(palette.pill_fg),
+                ),
+        );
+    }
+
     right_pills = right_pills
         .child(layout_pill)
         .child(overview_pill)
@@ -486,7 +720,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         12.0
     };
 
-    row()
+    let mut rail = row()
         .key("space-rail")
         .w_full()
         .h(SPACE_RAIL_HEIGHT)
@@ -500,5 +734,11 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) -> El 
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.border_subtle)
         .clip_soft(0.0)
         .child(spaces_row)
-        .child(right_pills)
+        .children(center_trigger)
+        .child(right_pills);
+
+    if let Some(material) = palette.shell_material {
+        rail = rail.system_material(material);
+    }
+    rail
 }

@@ -1,8 +1,8 @@
 //! Strip & adaptive Tile spatial workspace canvas with zero-copy `El::native_surface`.
 
 use crate::engine_host::{pointer_event_to_host_msg, rune_mods_to_ipc, wheel_event_to_host_msg};
-use crate::state::{SLAT_HEADER_HEIGHT, SlatApp};
-use crate::theme::ThemePalette;
+use crate::state::{OmnibarMode, SLAT_HEADER_HEIGHT, SlatApp};
+use crate::theme::{BottomDockStyle, FocusStyle, ThemePalette};
 use crate::views::{chrome, deadbolt_ui, hint_overlay};
 use rune::{
     Align, Color, Drag, El, Family, MagnifyEvent, Mods, Phase, PointerEvent, SurfaceFit, Tx,
@@ -223,6 +223,16 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
 
         let surface_el = build_surface_view(state, palette, rect, slat.crashed);
 
+        let border_w = if rect.focused {
+            match palette.focus_style {
+                FocusStyle::AppleRing => 2.0,
+                FocusStyle::NeonGlow | FocusStyle::AuroraRim => 1.5,
+                FocusStyle::Hairline | FocusStyle::TopStripe => 1.0,
+            }
+        } else {
+            1.0
+        };
+
         let mut slat_box = col()
             .key(format!("slat-card-{}", sid.0))
             .pin(Some(rect.x), Some(rect.y), None, None)
@@ -233,14 +243,28 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             .fill(palette.surface)
             .box_shadow(palette.slat_shadow(rect.focused))
             .border(
-                1.0,
+                border_w,
                 if rect.focused {
                     palette.border_focus
                 } else {
                     palette.border_subtle
                 },
-            )
-            .child(header);
+            );
+
+        if rect.focused
+            && palette.focus_style == FocusStyle::TopStripe
+            && let Some(stripe) = palette.focus_stripe_color
+        {
+            slat_box = slat_box.child(
+                el().key(format!("slat-focus-stripe-{}", sid.0))
+                    .w_full()
+                    .h(3.0)
+                    .shrink_by(0.0)
+                    .fill(stripe),
+            );
+        }
+
+        slat_box = slat_box.child(header);
 
         if let Some(ref banner) = state.save_banner
             && banner.slat_id == sid
@@ -269,6 +293,124 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
             999.0,
         );
         canvas = canvas.child(pill_el);
+    }
+
+    if vw >= 520.0 && vh >= 280.0 && state.input_mode != InputMode::Hint {
+        match palette.bottom_dock {
+            BottomDockStyle::None => {}
+            BottomDockStyle::StripDots => {
+                let total_dots = space.slats.len().min(7);
+                let focused_idx = space
+                    .focused_slat
+                    .and_then(|fid| space.slats.iter().position(|s| s.id == fid))
+                    .unwrap_or(0);
+                let mut dots_row = row().gap(4.0).center_y().shrink_by(0.0);
+                for idx in 0..total_dots {
+                    let is_active = idx == focused_idx;
+                    dots_row = dots_row.child(
+                        el().w(if is_active { 14.0 } else { 5.5 })
+                            .h(5.5)
+                            .radius(999.0)
+                            .shrink_by(0.0)
+                            .fill(if is_active {
+                                palette.accent
+                            } else {
+                                palette.fg_subtle.alpha(0.45)
+                            }),
+                    );
+                }
+
+                let dock_inner = row()
+                    .key("bottom-strip-dock")
+                    .px(12.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(dots_row)
+                    .child(chrome::hairline_v(palette, 11.0))
+                    .child(
+                        el().key("bottom-dock-tile-btn")
+                            .role("button")
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(5.0)
+                            .hover_fill(palette.surface_hover)
+                            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                                app.dispatch_action(Action::ToggleLayoutMode);
+                            })
+                            .child(
+                                text(match space.layout_mode {
+                                    LayoutMode::Strip => "Tile  t",
+                                    LayoutMode::Tile => "Strip  t",
+                                })
+                                .font(compact_style)
+                                .color(palette.fg_muted),
+                            ),
+                    )
+                    .child(
+                        el().key("bottom-dock-hints-btn")
+                            .role("button")
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(5.0)
+                            .hover_fill(palette.surface_hover)
+                            .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                                app.dispatch_action(Action::EnterHintMode { new_slat: false });
+                            })
+                            .child(text("Hints  f").font(compact_style).color(palette.fg_muted)),
+                    );
+
+                let dock_pill = chrome::apply_floating_surface(dock_inner, palette, 999.0);
+                canvas = canvas.child(
+                    row()
+                        .key("bottom-dock-wrap")
+                        .pin(Some(0.0), None, Some(0.0), Some(12.0))
+                        .justify_center()
+                        .child(dock_pill),
+                );
+            }
+            BottomDockStyle::CommandPill => {
+                let dock_inner = row()
+                    .key("bottom-command-dock")
+                    .role("button")
+                    .h(34.0)
+                    .px(13.0)
+                    .gap(9.0)
+                    .center_y()
+                    .hover_brightness(1.02)
+                    .press_scale(0.985)
+                    .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                        app.open_omnibar(OmnibarMode::NavigateCurrent, "");
+                    })
+                    .child(chrome::status_dot(palette.accent, 7.0))
+                    .child(
+                        text("Search, jump, or type a URL…")
+                            .font(compact_style)
+                            .color(palette.fg_muted),
+                    )
+                    .child(chrome::hairline_v(palette, 14.0))
+                    .child(chrome::kbd_pill("f", palette))
+                    .child(chrome::kbd_pill("t", palette))
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(5.0)
+                            .continuous_corners()
+                            .shrink_by(0.0)
+                            .fill(palette.fg)
+                            .child(text("⌘K").font(badge_style).color(palette.surface)),
+                    );
+
+                let dock_pill = chrome::apply_floating_surface(dock_inner, palette, 999.0);
+                canvas = canvas.child(
+                    row()
+                        .key("bottom-dock-wrap")
+                        .pin(Some(0.0), None, Some(0.0), Some(12.0))
+                        .justify_center()
+                        .child(dock_pill),
+                );
+            }
+        }
     }
 
     canvas

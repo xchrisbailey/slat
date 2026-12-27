@@ -4,9 +4,15 @@
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use serde::{Deserialize, Serialize};
 use slat_app::engine_host::MockEngineHost;
-use slat_app::state::{OmnibarMode, SlatApp, app_spec};
+use slat_app::state::{
+    OmnibarMode, SIDEBAR_WIDTH_COLLAPSED, SIDEBAR_WIDTH_EXPANDED, SPACE_RAIL_HEIGHT, SlatApp,
+    app_spec,
+};
 use slat_app::views::library_panel::LibraryTab;
-use slat_core::{Action, Config, HintTarget, InputMode, SlatId, SpaceContainer, Store};
+use slat_core::{
+    Action, Config, HintTarget, InputMode, RailPosition, SlatId, SpaceContainer, Store, ThemeMode,
+    ThemePreset,
+};
 use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
 use slat_ipc::{ContextMenuContext, EngineMsg};
 use std::collections::VecDeque;
@@ -30,6 +36,10 @@ pub enum UiAction {
     DeleteActiveSpace,
     ToggleLayoutMode,
     ToggleOverview,
+    SwitchThemePreset { preset_idx: u8 },
+    SwitchThemeMode { mode_idx: u8 },
+    SwitchRailPosition { left: bool },
+    ToggleSidebarCollapsed,
     OpenOmnibar,
     OpenFind,
     OpenSettings,
@@ -49,6 +59,9 @@ pub enum UiAction {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub input_mode: String,
+    pub theme_preset: String,
+    pub rail_position: String,
+    pub sidebar_collapsed: bool,
     pub space_count: usize,
     pub active_slat_count: usize,
     pub open_overlays: Vec<String>,
@@ -196,6 +209,9 @@ impl InnerUi {
         let warnings = self.rt.overflow_warnings();
         let snapshot = UiSnapshot {
             input_mode: format!("{:?}", s.input_mode),
+            theme_preset: format!("{:?}", s.config.theme_preset),
+            rail_position: format!("{:?}", s.config.rail_position),
+            sidebar_collapsed: s.config.sidebar_collapsed,
             space_count: s.workspace.spaces.len(),
             active_slat_count: s.workspace.active_space().slats.len(),
             open_overlays: overlays.clone(),
@@ -267,6 +283,35 @@ impl InnerUi {
             UiAction::ToggleOverview => {
                 self.rt.update(|app, _| {
                     app.toggle_overview();
+                });
+            }
+            UiAction::SwitchThemePreset { preset_idx } => {
+                let preset = ThemePreset::ALL[(preset_idx as usize) % ThemePreset::ALL.len()];
+                self.rt.update(|app, tx| {
+                    app.set_theme_preset(preset, Some(tx));
+                });
+            }
+            UiAction::SwitchThemeMode { mode_idx } => {
+                const MODES: [ThemeMode; 3] =
+                    [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+                let mode = MODES[(mode_idx as usize) % MODES.len()];
+                self.rt.update(|app, _| {
+                    app.set_theme_mode(mode);
+                });
+            }
+            UiAction::SwitchRailPosition { left } => {
+                let pos = if left {
+                    RailPosition::Left
+                } else {
+                    RailPosition::Top
+                };
+                self.rt.update(|app, _| {
+                    app.set_rail_position(pos);
+                });
+            }
+            UiAction::ToggleSidebarCollapsed => {
+                self.rt.update(|app, _| {
+                    app.dispatch_action(Action::ToggleSidebar);
                 });
             }
             UiAction::OpenOmnibar => {
@@ -554,7 +599,32 @@ fn check_inner_invariants<W: std::fmt::Debug>(
         ));
     }
 
-    // 5. Headless Rune layout must have zero overflow warnings.
+    // 5. Navigation rail insets must match config rail position and collapsed state.
+    let (left_inset, top_inset) = s.active_rail_insets(VIEWPORT_W);
+    let expected_insets = match s.config.rail_position {
+        RailPosition::Top => (0.0, SPACE_RAIL_HEIGHT),
+        RailPosition::Left => (
+            if s.config.sidebar_collapsed {
+                SIDEBAR_WIDTH_COLLAPSED
+            } else {
+                SIDEBAR_WIDTH_EXPANDED
+            },
+            0.0,
+        ),
+    };
+    if (left_inset - expected_insets.0).abs() > f32::EPSILON
+        || (top_inset - expected_insets.1).abs() > f32::EPSILON
+    {
+        return Some((
+            "rail-insets-match-config".to_owned(),
+            format!(
+                "expected rail insets {:?} for {:?}/collapsed={}, got ({left_inset}, {top_inset})",
+                expected_insets, s.config.rail_position, s.config.sidebar_collapsed
+            ),
+        ));
+    }
+
+    // 6. Headless Rune layout must have zero overflow warnings.
     if !warnings.is_empty() {
         return Some((
             "zero-overflow".to_owned(),
@@ -701,6 +771,17 @@ impl Test for UiStateMachineTest {
             }),
             Choice::exact(UiAction::ToggleLayoutMode),
             Choice::exact(UiAction::ToggleOverview).weight(2),
+            Choice::exact(UiAction::SwitchThemePreset {
+                preset_idx: (w.step % ThemePreset::ALL.len()) as u8,
+            })
+            .weight(2),
+            Choice::exact(UiAction::SwitchThemeMode {
+                mode_idx: (w.step % 3) as u8,
+            }),
+            Choice::exact(UiAction::SwitchRailPosition {
+                left: snap.rail_position != "Left",
+            }),
+            Choice::exact(UiAction::ToggleSidebarCollapsed),
             Choice::exact(UiAction::OpenOmnibar),
             Choice::exact(UiAction::OpenFind),
             Choice::exact(UiAction::OpenSettings).weight(2),

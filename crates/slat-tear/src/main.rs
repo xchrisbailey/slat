@@ -39,6 +39,12 @@ mod tests {
     fn ui_state_host_passes_clean_and_catches_planted_bug() {
         let mut clean = ui_state::UiAppHost.open(&HostCtx::default()).unwrap();
         clean.apply(ui_state::UiAction::OpenSettings).unwrap();
+        clean
+            .apply(ui_state::UiAction::SwitchThemePreset { preset_idx: 4 })
+            .unwrap();
+        clean
+            .apply(ui_state::UiAction::ToggleSidebarCollapsed)
+            .unwrap();
         clean.apply(ui_state::UiAction::PressEscape).unwrap();
         ui_state::check_ui_invariants(&clean).expect("clean UI state passes");
 

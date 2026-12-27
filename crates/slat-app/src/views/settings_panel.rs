@@ -8,8 +8,8 @@ use rune::{
     Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
 };
 use slat_core::{
-    AccentColor, CornerRadius, KEYBINDING_SPECS, KeybindingCategory, KeymapOverrides, SlatGap,
-    ThemeMode, UiFont, UiFontSize, WindowPadding,
+    AccentColor, CornerRadius, KEYBINDING_SPECS, KeybindingCategory, KeymapOverrides, RailPosition,
+    SlatGap, ThemeMode, ThemePreset, UiFont, UiFontSize, WindowPadding,
 };
 use slat_deadbolt::VaultStatus;
 
@@ -551,6 +551,89 @@ fn gap_key(gap: SlatGap) -> &'static str {
     }
 }
 
+fn preset_key(preset: ThemePreset) -> &'static str {
+    match preset {
+        ThemePreset::Classic => "settings-preset-classic",
+        ThemePreset::NeoTokyo => "settings-preset-neo-tokyo",
+        ThemePreset::MacOsGlass => "settings-preset-macos-glass",
+        ThemePreset::PaperStudio => "settings-preset-paper-studio",
+        ThemePreset::SpatialAurora => "settings-preset-spatial-aurora",
+    }
+}
+
+fn rail_key(pos: RailPosition) -> &'static str {
+    match pos {
+        RailPosition::Top => "settings-rail-top",
+        RailPosition::Left => "settings-rail-left",
+    }
+}
+
+fn preset_chip(preset: ThemePreset, active: bool, palette: &ThemePalette) -> El {
+    let title_style = palette.text_style(11.5, if active { 600.0 } else { 520.0 }, Family::Sans);
+    let sub_style = palette.text_style(10.0, 450.0, Family::Sans);
+    let (bg_swatch, accent_swatch) = ThemePalette::preset_swatch(preset);
+
+    let swatch_badge = row()
+        .size(20.0, 20.0)
+        .radius(6.0)
+        .continuous_corners()
+        .clip_rounded(6.0)
+        .shrink_by(0.0)
+        .border(1.0, palette.border)
+        .child(el().w(10.0).h_full().fill(bg_swatch))
+        .child(el().w(10.0).h_full().fill(accent_swatch));
+
+    let mut chip = row()
+        .key(preset_key(preset))
+        .role("button")
+        .grow(1.0)
+        .min_w(0.0)
+        .px(9.0)
+        .py(7.0)
+        .gap(8.0)
+        .radius(9.0)
+        .continuous_corners()
+        .center_y()
+        .clip_x()
+        .press_scale(0.97)
+        .on_press(move |app: &mut SlatApp, tx: &mut Tx| {
+            app.set_theme_preset(preset, Some(tx));
+        });
+
+    if active {
+        chip = chip
+            .fill(palette.surface_active)
+            .border(1.5, palette.border_focus)
+            .box_shadow(palette.segment_shadow());
+    } else {
+        chip = chip
+            .fill(palette.surface)
+            .border(1.0, palette.border_subtle)
+            .hover_fill(palette.surface_hover)
+            .press_fill(palette.surface_press);
+    }
+
+    chip.child(swatch_badge).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .clip_x()
+            .child(
+                text(preset.label())
+                    .font(title_style)
+                    .color(if active { palette.fg } else { palette.fg_muted })
+                    .truncate(),
+            )
+            .child(
+                text(preset.subtitle())
+                    .font(sub_style)
+                    .color(palette.fg_subtle)
+                    .truncate(),
+            ),
+    )
+}
+
 fn radius_key(radius: CornerRadius) -> &'static str {
     match radius {
         CornerRadius::Sharp => "settings-radius-sharp",
@@ -562,6 +645,17 @@ fn radius_key(radius: CornerRadius) -> &'static str {
 fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
     let body_style = palette.text_style(11.5, 450.0, Family::Sans);
     let sub_style = palette.text_style(11.0, 500.0, Family::Sans);
+
+    let mut presets_top = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut presets_bot = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
+        let chip = preset_chip(preset, state.config.theme_preset == preset, palette);
+        if idx < 3 {
+            presets_top = presets_top.child(chip);
+        } else {
+            presets_bot = presets_bot.child(chip);
+        }
+    }
 
     let theme_track = finish_segmented_track(
         segmented_track()
@@ -589,10 +683,19 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         palette,
     );
 
-    let theme_card = setting_card("Theme", palette)
+    let theme_card = setting_card("Theme Preset & Appearance", palette)
         .child(
-            text("Choose Slat's interface appearance across Spaces and overlays.")
+            text("Switch between curated visual styles or fine-tune individual controls below.")
                 .font(body_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(presets_top)
+        .child(presets_bot)
+        .child(
+            text("Light / Dark override")
+                .font(sub_style)
                 .color(palette.fg_muted)
                 .w_full()
                 .wrap(),
@@ -724,7 +827,45 @@ fn render_appearance_tab(state: &SlatApp, palette: &ThemePalette) -> El {
         .min_w(0.0)
         .child(finish_segmented_track(radius_track, palette));
 
+    let mut rail_track = segmented_track();
+    for pos in RailPosition::ALL {
+        rail_track = rail_track.child(segment_chip(
+            rail_key(pos),
+            pos.label(),
+            state.config.rail_position == pos,
+            palette,
+            move |app, _tx| app.set_rail_position(pos),
+        ));
+    }
+    let mut rail_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(finish_segmented_track(rail_track, palette));
+    if state.config.rail_position == RailPosition::Left {
+        rail_row = rail_row.child(choice_chip(
+            "settings-sidebar-toggle",
+            if state.config.sidebar_collapsed {
+                "Expand Sidebar"
+            } else {
+                "Collapse Sidebar"
+            },
+            state.config.sidebar_collapsed,
+            palette,
+            |app, _tx| app.toggle_sidebar_collapsed(),
+        ));
+    }
+
     let spacing_card = setting_card("Workspace Layout & Corners", palette)
+        .child(
+            text("Navigation rail placement")
+                .font(sub_style)
+                .color(palette.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(rail_row)
         .child(
             text("Window padding (breathing room around Slats)")
                 .font(sub_style)
