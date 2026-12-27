@@ -8,5 +8,10 @@
 Slat Engine.app/
 Slat.app/
 *.dat
+*.bdat
+Slat Engine Blood.app/
+Slat Blood.app/
+blood/.blood/
+blood/target/
 site/public/
 site/.marrow/

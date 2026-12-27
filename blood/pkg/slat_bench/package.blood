@@ -1,0 +1,11 @@
+Package {
+    name: "slat_bench"
+    version: "0.1.1"
+    deps: [
+        Dep { name: "slat_core" }
+        Dep { name: "slat_privacy" }
+        Dep { name: "slat_ipc" }
+        Dep { name: "slat_deadbolt" }
+        Dep { name: "slat_app" }
+    ]
+}

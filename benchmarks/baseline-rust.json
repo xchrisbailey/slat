@@ -1,0 +1,73 @@
+{
+  "captured_at_utc": "2026-12-27T06:43:02Z",
+  "git_commit": "c403b7fb67edc01ab11a83b0c39f4f27dececd15",
+  "machine": {
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "macos_version": "27.2.1",
+    "cpu": "Apple M4 Max",
+    "mem_bytes": 38654705664
+  },
+  "toolchains": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "blood": "blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+  },
+  "loc": {
+    "slat-core": {
+      "rs_files": 7,
+      "rs_lines": 5318,
+      "js_files": 0,
+      "js_lines": 0
+    },
+    "slat-privacy": {
+      "rs_files": 5,
+      "rs_lines": 1792,
+      "js_files": 0,
+      "js_lines": 0
+    },
+    "slat-ipc": {
+      "rs_files": 4,
+      "rs_lines": 2151,
+      "js_files": 0,
+      "js_lines": 0
+    },
+    "slat-deadbolt": {
+      "rs_files": 6,
+      "rs_lines": 3089,
+      "js_files": 0,
+      "js_lines": 0
+    },
+    "slat-engine": {
+      "rs_files": 9,
+      "rs_lines": 4672,
+      "js_files": 3,
+      "js_lines": 800
+    },
+    "slat-app": {
+      "rs_files": 25,
+      "rs_lines": 21607,
+      "js_files": 0,
+      "js_lines": 0
+    },
+    "slat-tear": {
+      "rs_files": 5,
+      "rs_lines": 2915,
+      "js_files": 0,
+      "js_lines": 0
+    }
+  },
+  "timings_sec": {
+    "cargo_fmt_check": 0.26,
+    "cargo_clippy": 1.554,
+    "cargo_test_workspace": 12.059,
+    "slat_app_smoke": 5.343,
+    "tear_sh": 17.266,
+    "cargo_build_release_warm": 33.636
+  },
+  "release_binary_bytes": {
+    "slat-app": 68917248,
+    "slat-engine": 44419984,
+    "slat-engine-helper": 477520
+  }
+}

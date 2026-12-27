@@ -1,0 +1,7 @@
+Package {
+    name: "slat_ipc"
+    version: "0.1.1"
+    deps: [
+        Dep { name: "slat_core" }
+    ]
+}

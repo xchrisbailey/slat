@@ -17,9 +17,11 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
   - [0003-privacy-and-adblock-at-request-layer.md](docs/adr/0003-privacy-and-adblock-at-request-layer.md)
   - [0004-deadbolt-direct-daemon-autofill.md](docs/adr/0004-deadbolt-direct-daemon-autofill.md)
   - [0005-slat-chromium-patchset-fork.md](docs/adr/0005-slat-chromium-patchset-fork.md)
+  - [0006-blood-1to1-rewrite-and-benchmarking.md](docs/adr/0006-blood-1to1-rewrite-and-benchmarking.md)
 
 ## Workspace Layout
 
+### Rust Workspace (`crates/`)
 - `crates/slat-core`: pure domain state machine, Strip & Tile layout geometry, prefix-free Hint labeler, Dual-Layer `KeyRouter`, TOML config loader, SQLite WAL + FTS5 store (`#![forbid(unsafe_code)]`).
 - `crates/slat-ipc`: App ↔ Engine NDJSON protocol over `AF_UNIX` and zero-copy macOS Mach `IOSurface` frame pipe.
 - `crates/slat-privacy`: `adblock-rust` blocker, `HttpsFirstPolicy`, and Helium-inspired Chromium 158 lockdown catalog (`#![forbid(unsafe_code)]`).
@@ -27,6 +29,16 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
 - `crates/slat-engine`: minimal macOS CEF 158 OSR sidecar (`slat-engine` + `slat-engine-helper` packaged as `Slat Engine.app`).
 - `crates/slat-app`: native macOS Rune UI, Vimium/Hint/Deadbolt UX, crash recovery, and headless `--smoke` harness (`#![forbid(unsafe_code)]`).
 - `crates/slat-tear`: `tear-host` model-based & concurrent test suites (`ui-state-machine`, `engine-ipc-recovery`, `deadbolt-passkey-async`, `osr-frame-pipeline`, `#![forbid(unsafe_code)]`).
+
+### Blood Workspace (`blood/`, `toolchain = "0.0.23"`)
+- `blood/pkg/slat_core`: 1:1 domain state machine, Strip/Tile/Overview layout, Hints, KeyRouter, TOML config, and macOS `libsqlite3` WAL + FTS5 store.
+- `blood/pkg/slat_privacy`: pure-Blood EasyList/uBlock network + cosmetic adblock engine, `HttpsFirstPolicy`, tracking-param stripper, and Chromium 158 policy catalog.
+- `blood/pkg/slat_ipc`: wire-compatible `v2` NDJSON `AF_UNIX` transport and macOS Mach `IOSurface` receiver (`0x534C_4154`).
+- `blood/pkg/slat_deadbolt`: pure-Blood Deadbolt `daemon.sock` (`v48`) async worker and mock layer.
+- `blood/pkg/slat_engine`: macOS CEF 158 OSR sidecar (`Slat Engine Blood.app`) sharing pinned `Chromium Embedded Framework.framework`.
+- `blood/pkg/slat_app`: native macOS Blood `pkg/ui` GPU app with zero-copy `IOSurfaceRef` viewports, OKLCH themes, auto-updater, and headless `--smoke` harness.
+- `blood/pkg/slat_verify`: `pkg/verify` property and model-checking suites mirroring all 4 `slat-tear` suites.
+- `blood/pkg/slat_bench` & `benchmarks/`: 4-tier Rust vs Blood benchmark harness and report generator.
 
 ## Verification Gate
 
@@ -37,6 +49,7 @@ Run before committing or closing any ticket:
 - `cargo test --workspace`
 - `cargo run -p slat-app -- --smoke` (once `slat-app` smoke suite is in place)
 - `./scripts/tear.sh` (runs all 4 `tear` model-based test suites against `slat-tear`)
+- `./scripts/blood-verify.sh` (runs `blood check`, `blood lint`, `blood test`, and Blood `--smoke` / `slat_verify` in `blood/`)
 
 ## Coding Standards
 

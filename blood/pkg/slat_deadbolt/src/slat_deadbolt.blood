@@ -1,0 +1,8 @@
+namespace slat_deadbolt
+
+/// Deadbolt daemon control protocol version (`DAEMON_PROTOCOL_VERSION`).
+pub const PROTOCOL_VERSION: u32 = 48u32
+
+test "slat_deadbolt bootstrap" {
+    assert PROTOCOL_VERSION == 48u32
+}

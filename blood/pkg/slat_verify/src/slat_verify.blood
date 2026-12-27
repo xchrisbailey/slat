@@ -1,0 +1,5 @@
+namespace slat_verify
+
+test "slat_verify bootstrap" {
+    assert slat_core.VERSION == "0.1.1"
+}

@@ -1,0 +1,13 @@
+namespace slat_bench
+
+pub fn bench_noop(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(1u64)
+    }
+    acc
+}
+
+test "slat_bench bootstrap" {
+    assert slat_core.VERSION == "0.1.1"
+}

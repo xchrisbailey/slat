@@ -1,0 +1,13 @@
+Package {
+    name: "slat_verify"
+    version: "0.1.1"
+    deps: [
+        Dep { name: "slat_core" }
+        Dep { name: "slat_ipc" }
+        Dep { name: "slat_privacy" }
+        Dep { name: "slat_deadbolt" }
+        Dep { name: "slat_engine" }
+        Dep { name: "slat_app" }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

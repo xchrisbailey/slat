@@ -1,0 +1,11 @@
+namespace slat_engine
+
+pub fn main() -> u8 {
+    let _ = slat_ipc.PROTOCOL_VERSION
+    0u8
+}
+
+test "slat_engine bootstrap" {
+    assert slat_ipc.PROTOCOL_VERSION == 2u32
+    assert slat_privacy.version() == "0.1.1"
+}
