@@ -1,0 +1,100 @@
+namespace slat_engine
+
+/// Resolved macOS `.app` bundle paths passed to CEF `cef_settings_t`.
+///
+/// Works identically for standalone or nested `Slat Engine Blood.app` and `Slat Engine.app`.
+@derive(Eq, Show)
+pub struct EngineBundlePaths {
+    pub browser_subprocess_path: str
+    pub framework_dir_path: Option<str>
+    pub main_bundle_path: Option<str>
+}
+
+priv fn path_parent_opt(p: str) -> Option<str> {
+    try {
+        Option.Some(std.path.parent(p)?)
+    } catch {
+        std.NotFound { .. } => Option<str>.None,
+    }
+}
+
+priv fn path_file_name_opt(p: str) -> Option<str> {
+    try {
+        Option.Some(std.path.file_name(p)?)
+    } catch {
+        std.NotFound { .. } => Option<str>.None,
+    }
+}
+
+priv fn resolve_canonical(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.path.resolve(p)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+}
+
+priv fn is_existing_dir(p: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(p)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+/// Resolves canonical absolute CEF subprocess, framework, and main-bundle paths from `exe`.
+pub fn resolve_engine_bundle_paths(exe: str) -> EngineBundlePaths needs { std.sys.Fs } {
+    let exe_dir = path_parent_opt(exe)
+
+    let browser_subprocess_path: str = match exe_dir {
+        .Some(d) => {
+            let helper_cand = std.path.join(
+                d,
+                "../Frameworks/slat-engine Helper.app/Contents/MacOS/slat-engine Helper",
+            )
+            match resolve_canonical(helper_cand) {
+                .Some(canon) => move canon,
+                .None => exe.clone(),
+            }
+        },
+        .None => exe.clone(),
+    }
+
+    let framework_dir_path: Option<str> = match exe_dir {
+        .Some(d) => {
+            let fw_cand = std.path.join(d, "../Frameworks/Chromium Embedded Framework.framework")
+            match resolve_canonical(fw_cand) {
+                .Some(canon) => if is_existing_dir(canon) { .Some(move canon) } else { .None },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let main_bundle_path: Option<str> = match exe_dir {
+        .Some(d) => {
+            let is_macos_dir = path_file_name_opt(d) == .Some("MacOS")
+            let is_contents_parent = match path_parent_opt(d) {
+                .Some(p) => path_file_name_opt(p) == .Some("Contents"),
+                .None => false,
+            }
+            if is_macos_dir && is_contents_parent {
+                let bundle_cand = std.path.join(d, "../..")
+                match resolve_canonical(bundle_cand) {
+                    .Some(canon) => if is_existing_dir(canon) { .Some(move canon) } else { .None },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    EngineBundlePaths {
+        browser_subprocess_path: move browser_subprocess_path,
+        framework_dir_path: move framework_dir_path,
+        main_bundle_path: move main_bundle_path,
+    }
+}

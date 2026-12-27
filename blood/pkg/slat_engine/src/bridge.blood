@@ -1,0 +1,1476 @@
+namespace slat_engine
+
+/// Name of the CDP runtime binding installed on isolated worlds.
+pub const BRIDGE_BINDING_NAME: str = "__slatEmit"
+
+/// Isolated world dedicated to relaying WebAuthn / Passkey messages.
+pub const PASSKEY_WORLD_NAME: str = "slat_passkey_bridge"
+
+/// CDP runtime binding exposed strictly inside `PASSKEY_WORLD_NAME`.
+pub const PASSKEY_BINDING_NAME: str = "__slatPasskeyEmit"
+
+/// Extracts an authoritative `scheme://host[:port]` origin from CEF's `frame.url()`.
+///
+/// Rejects opaque/non-web schemes (`about:`, `data:`, `javascript:`, `blob:`, `file:`)
+/// and URLs without a valid host so page JS can never spoof an origin.
+pub fn extract_authoritative_origin(frame_url: str) -> Option<str> {
+    let .Some(parsed) = slat_privacy.parse_url(frame_url) else {
+        return .None
+    }
+    if !parsed.is_http {
+        return .None
+    }
+    if parsed.host_str.is_empty() {
+        return .None
+    }
+    match parsed.port {
+        .Some(p) => .Some("${parsed.scheme}://${parsed.host_str}:${p}"),
+        .None => .Some("${parsed.scheme}://${parsed.host_str}"),
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn json_field_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn json_field_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_i64()
+    }
+    .None
+}
+
+priv fn json_field_f32(obj: std.json.Value, key: str) -> Option<f32> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return .Some(f.to_f32())
+        }
+    }
+    .None
+}
+
+/// Parses a `Runtime.bindingCalled` payload from `bridge.js`, attaching the authoritative
+/// `origin` derived from CEF `frame.url()` (never trusting any origin supplied by JS).
+pub fn parse_binding_payload(
+    raw_json: str,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    authoritative_frame_url: str,
+) -> Option<slat_ipc.EngineMsg> {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(obj) = val_opt else { return .None }
+    let .Some(kind) = json_field_str(obj, "kind") else { return .None }
+
+    if kind == "input_focus" {
+        let .Some(focused) = json_field_bool(obj, "focused") else { return .None }
+        return .Some(slat_ipc.EngineMsg.SlatInputFocus { slat_id, focused })
+    }
+
+    if kind == "hints_scanned" {
+        let .Some(arr) = obj.get_view("hints") else { return .None }
+        if !arr.is_array() {
+            return .None
+        }
+        let hints = Vec.with_capacity<slat_core.HintTarget>(arr.len())
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                let .Some(id) = json_field_u64(item, "id") else { return .None }
+                let .Some(x) = json_field_f32(item, "x") else { return .None }
+                let .Some(y) = json_field_f32(item, "y") else { return .None }
+                let .Some(width) = json_field_f32(item, "width") else { return .None }
+                let .Some(height) = json_field_f32(item, "height") else { return .None }
+                let .Some(tag) = json_field_str(item, "tag") else { return .None }
+                hints.push(slat_core.HintTarget { id, x, y, width, height, tag })
+            }
+        }
+        return .Some(slat_ipc.EngineMsg.HintsScanned { slat_id, hints: move hints })
+    }
+
+    if kind == "open_requested" {
+        let .Some(url) = json_field_str(obj, "url") else { return .None }
+        return .Some(slat_ipc.EngineMsg.SlatOpenRequested {
+            source_slat_id: slat_id,
+            url: move url,
+        })
+    }
+
+    if kind == "login_form" {
+        let .Some(has_username) = json_field_bool(obj, "has_username") else { return .None }
+        let .Some(has_password) = json_field_bool(obj, "has_password") else { return .None }
+        let .Some(is_new_password) = json_field_bool(obj, "is_new_password") else { return .None }
+        let .Some(origin) = extract_authoritative_origin(authoritative_frame_url) else {
+            return .None
+        }
+        return .Some(slat_ipc.EngineMsg.LoginFormDetected {
+            slat_id,
+            frame_id: frame_id.clone(),
+            origin: move origin,
+            has_username,
+            has_password,
+            is_new_password,
+        })
+    }
+
+    if kind == "login_submitted" {
+        let .Some(url) = json_field_str(obj, "url") else { return .None }
+        let .Some(title) = json_field_str(obj, "title") else { return .None }
+        let .Some(username) = json_field_str(obj, "username") else { return .None }
+        let .Some(password) = json_field_str(obj, "password") else { return .None }
+        let .Some(origin) = extract_authoritative_origin(authoritative_frame_url) else {
+            return .None
+        }
+        let authoritative_url = if url.is_empty() {
+            authoritative_frame_url.clone()
+        } else {
+            move url
+        }
+        return .Some(slat_ipc.EngineMsg.LoginSubmitted {
+            slat_id,
+            origin: move origin,
+            url: move authoritative_url,
+            title: move title,
+            username: move username,
+            password: move password,
+        })
+    }
+
+    .None
+}
+
+// --- CDP JSON Command Builders ---
+
+pub fn cdp_page_enable_command(id: i32) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Page.enable")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_get_frame_tree_command(id: i32) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Page.getFrameTree")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_runtime_enable_command(id: i32) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Runtime.enable")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_add_binding_command(id: i32, binding_name: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Runtime.addBinding")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", binding_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_add_binding_for_world_command(
+    id: i32,
+    binding_name: str,
+    execution_context_name: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Runtime.addBinding")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", binding_name)
+    w.field_str("executionContextName", execution_context_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_add_script_on_new_document_command(
+    id: i32,
+    source: str,
+    world_name: Option<str>,
+    run_immediately: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(source.len() + 128u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Page.addScriptToEvaluateOnNewDocument")
+    w.key("params")
+    w.begin_object()
+    w.field_str("source", source)
+    w.field_bool("runImmediately", run_immediately)
+    if world_name is .Some(world) {
+        w.field_str("worldName", world)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_create_isolated_world_command(id: i32, frame_id: str) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Page.createIsolatedWorld")
+    w.key("params")
+    w.begin_object()
+    w.field_str("frameId", frame_id)
+    w.field_str("worldName", "slat_isolated_bridge")
+    w.field_bool("grantUniveralAccess", true)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn cdp_eval_in_context_command(id: i32, context_id: i64, expression: str) -> str {
+    let w = std.json.Writer.with_capacity(expression.len() + 128u64)
+    w.begin_object()
+    w.field_i64("id", id.to_i64())
+    w.field_str("method", "Runtime.evaluate")
+    w.key("params")
+    w.begin_object()
+    w.field_str("expression", expression)
+    w.field_i64("contextId", context_id)
+    w.field_bool("silent", true)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// --- JS Call Builders ---
+
+priv fn encode_json_str(s: str) -> str {
+    let w = std.json.Writer.with_capacity(s.len() + 8u64)
+    w.str(s)
+    w.finish()
+}
+
+/// Builds the JS call to inject cosmetic CSS inside the isolated world.
+pub fn js_inject_cosmetic_css(css: str) -> str {
+    let encoded = encode_json_str(css)
+    "globalThis.__slatBridge && globalThis.__slatBridge.injectCosmeticCss(${encoded});"
+}
+
+/// Builds the JS call to fill login credentials inside the isolated world.
+pub fn js_fill_credentials(username: str, password: str, otp: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(username.len() + password.len() + 64u64)
+    w.begin_object()
+    w.field_str("username", username)
+    w.field_str("password", password)
+    match otp {
+        .Some(code) => w.field_str("otp", code),
+        .None => w.field_null("otp"),
+    }
+    w.end_object()
+    let encoded = w.finish()
+    "globalThis.__slatBridge && globalThis.__slatBridge.fillCredentials(${encoded});"
+}
+
+/// Builds the JS call to deliver a passkey reply into `PASSKEY_WORLD_NAME`.
+pub fn js_deliver_passkey_reply(local_id: u64, reply: slat_ipc.PasskeyReplyPayload) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("id", local_id)
+    match reply {
+        .Capabilities { ready } => {
+            w.field_bool("ok", true)
+            w.key("result")
+            w.begin_object()
+            w.field_bool("ready", ready)
+            w.end_object()
+        },
+        .Created(c) => {
+            w.field_bool("ok", true)
+            w.key("result")
+            w.begin_object()
+            w.field_str("credentialId", c.credential_id)
+            w.field_str("clientDataJSON", c.client_data_json)
+            w.field_str("attestationObject", c.attestation_object)
+            w.field_str("authenticatorData", c.authenticator_data)
+            w.field_str("publicKey", c.public_key)
+            w.end_object()
+        },
+        .Assertion(a) => {
+            w.field_bool("ok", true)
+            w.key("result")
+            w.begin_object()
+            w.field_str("credentialId", a.credential_id)
+            w.field_str("clientDataJSON", a.client_data_json)
+            w.field_str("authenticatorData", a.authenticator_data)
+            w.field_str("signature", a.signature)
+            w.field_str("userHandle", a.user_handle)
+            w.end_object()
+        },
+        .Fallback => {
+            w.field_bool("fallback", true)
+        },
+        .Error { name, message } => {
+            w.field_bool("ok", false)
+            w.key("error")
+            w.begin_object()
+            w.field_str("name", name)
+            w.field_str("message", message)
+            w.end_object()
+        },
+    }
+    w.end_object()
+    let encoded = w.finish()
+    "globalThis.__slatPasskeyDeliver && globalThis.__slatPasskeyDeliver(${encoded});"
+}
+
+// --- BridgeState ---
+
+@derive(Eq, Hash, Show)
+pub struct SlatFrameKey {
+    pub slat_id: slat_core.SlatId
+    pub frame_id: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SlatCdpKey {
+    pub slat_id: slat_core.SlatId
+    pub cdp_id: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SlatCtxKey {
+    pub slat_id: slat_core.SlatId
+    pub ctx_id: i64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SlatReqKey {
+    pub slat_id: slat_core.SlatId
+    pub request_id: u64
+}
+
+@derive(Eq, Show)
+pub struct PasskeyContextInfo {
+    pub frame_id: str
+    pub origin: str
+}
+
+@derive(Eq, Show)
+pub struct PendingPasskeyTarget {
+    pub ctx_id: i64
+    pub local_id: u64
+    pub frame_id: str
+}
+
+@derive(Eq, Show)
+pub struct PendingFrameTree {
+    pub slat_id: slat_core.SlatId
+    pub cosmetic_css: str
+}
+
+@derive(Eq, Show)
+pub struct PendingWorldSetup {
+    pub slat_id: slat_core.SlatId
+    pub frame_id: str
+    pub is_main: bool
+    pub cosmetic_css: str
+}
+
+/// Tracks pending CDP requests -> `(SlatId, cdp_frame_id, executionContextId, frame_urls, passkeys)`.
+pub struct BridgeState {
+    next_cdp_id: i32
+    next_passkey_request_id: u64
+    pending_frame_trees: Map<i32, PendingFrameTree>
+    pending_worlds: Map<i32, PendingWorldSetup>
+    frame_contexts: Map<SlatFrameKey, i64>
+    frame_urls: Map<SlatFrameKey, str>
+    frame_default_origins: Map<SlatFrameKey, str>
+    frame_parents: Map<SlatFrameKey, Option<str>>
+    main_frames: Map<slat_core.SlatId, str>
+    passkey_installed: Set<slat_core.SlatId>
+    awaiting_passkey_ack: Map<slat_core.SlatId, i32>
+    pending_initial_navigations: Map<SlatCdpKey, str>
+    passkey_contexts: Map<SlatCtxKey, PasskeyContextInfo>
+    pending_passkeys: Map<SlatReqKey, PendingPasskeyTarget>
+}
+
+pub fn BridgeState.new() -> BridgeState {
+    BridgeState {
+        next_cdp_id: 0i32,
+        next_passkey_request_id: 0u64,
+        pending_frame_trees: Map.new<i32, PendingFrameTree>(),
+        pending_worlds: Map.new<i32, PendingWorldSetup>(),
+        frame_contexts: Map.new<SlatFrameKey, i64>(),
+        frame_urls: Map.new<SlatFrameKey, str>(),
+        frame_default_origins: Map.new<SlatFrameKey, str>(),
+        frame_parents: Map.new<SlatFrameKey, Option<str>>(),
+        main_frames: Map.new<slat_core.SlatId, str>(),
+        passkey_installed: Set.new<slat_core.SlatId>(),
+        awaiting_passkey_ack: Map.new<slat_core.SlatId, i32>(),
+        pending_initial_navigations: Map.new<SlatCdpKey, str>(),
+        passkey_contexts: Map.new<SlatCtxKey, PasskeyContextInfo>(),
+        pending_passkeys: Map.new<SlatReqKey, PendingPasskeyTarget>(),
+    }
+}
+
+pub fn BridgeState.alloc_cdp_id(mut st: BridgeState) -> i32 {
+    if st.next_cdp_id >= 2147483646i32 {
+        st.next_cdp_id = 1i32
+    } else {
+        st.next_cdp_id = st.next_cdp_id + 1i32
+    }
+    st.next_cdp_id
+}
+
+pub fn BridgeState.register_pending_frame_tree(
+    mut st: BridgeState,
+    cdp_id: i32,
+    move pending: PendingFrameTree,
+) {
+    st.pending_frame_trees.insert(cdp_id, move pending)
+}
+
+pub fn BridgeState.take_pending_frame_tree(
+    mut st: BridgeState,
+    cdp_id: i32,
+) -> Option<PendingFrameTree> {
+    st.pending_frame_trees.remove(cdp_id)
+}
+
+pub fn BridgeState.register_pending_world(
+    mut st: BridgeState,
+    cdp_id: i32,
+    move setup: PendingWorldSetup,
+) {
+    st.pending_worlds.insert(cdp_id, move setup)
+}
+
+pub fn BridgeState.take_pending_world(
+    mut st: BridgeState,
+    cdp_id: i32,
+) -> Option<PendingWorldSetup> {
+    st.pending_worlds.remove(cdp_id)
+}
+
+pub fn BridgeState.set_frame_url(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    url: str,
+) {
+    st.frame_urls.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, url.clone())
+}
+
+pub fn BridgeState.frame_url(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+) -> Option<str> {
+    let key = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    match st.frame_urls.get_view(key) {
+        .Some(u) => .Some(u.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn BridgeState.set_context(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    is_main: bool,
+    ctx_id: i64,
+) {
+    if is_main {
+        st.main_frames.insert(slat_id, frame_id.clone())
+    }
+    st.frame_contexts.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, ctx_id)
+}
+
+pub fn BridgeState.context_for_frame(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+) -> Option<i64> {
+    let key = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    st.frame_contexts.lookup(key)
+}
+
+pub fn BridgeState.main_context_for_slat(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+) -> Option<i64> {
+    let .Some(fid) = st.main_frames.get_view(slat_id) else {
+        return .None
+    }
+    st.context_for_frame(slat_id, fid.clone())
+}
+
+pub fn BridgeState.find_frame_for_context(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+) -> Option<str> {
+    let found: Option<str> = .None
+    st.frame_contexts.for_each { k, cid =>
+        if found.is_none() && k.slat_id == slat_id && cid == ctx_id {
+            found = .Some(k.frame_id.clone())
+        }
+    }
+    found
+}
+
+pub fn BridgeState.remove_slat(mut st: BridgeState, slat_id: slat_core.SlatId) {
+    let _ = st.main_frames.remove(slat_id)
+    let _ = st.passkey_installed.remove(slat_id)
+    let _ = st.awaiting_passkey_ack.remove(slat_id)
+
+    let rm_fc: Vec<SlatFrameKey> = []
+    st.frame_contexts.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_fc.push(SlatFrameKey { slat_id: k.slat_id, frame_id: k.frame_id.clone() }) }
+    }
+    for k in move rm_fc { let _ = st.frame_contexts.remove(k) }
+
+    let rm_fu: Vec<SlatFrameKey> = []
+    st.frame_urls.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_fu.push(SlatFrameKey { slat_id: k.slat_id, frame_id: k.frame_id.clone() }) }
+    }
+    for k in move rm_fu { let _ = st.frame_urls.remove(k) }
+
+    let rm_do: Vec<SlatFrameKey> = []
+    st.frame_default_origins.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_do.push(SlatFrameKey { slat_id: k.slat_id, frame_id: k.frame_id.clone() }) }
+    }
+    for k in move rm_do { let _ = st.frame_default_origins.remove(k) }
+
+    let rm_fp: Vec<SlatFrameKey> = []
+    st.frame_parents.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_fp.push(SlatFrameKey { slat_id: k.slat_id, frame_id: k.frame_id.clone() }) }
+    }
+    for k in move rm_fp { let _ = st.frame_parents.remove(k) }
+
+    let rm_pw: Vec<i32> = []
+    st.pending_worlds.for_each { id, v =>
+        if v.slat_id == slat_id { rm_pw.push(id) }
+    }
+    for id in move rm_pw { let _ = st.pending_worlds.remove(id) }
+
+    let rm_pt: Vec<i32> = []
+    st.pending_frame_trees.for_each { id, v =>
+        if v.slat_id == slat_id { rm_pt.push(id) }
+    }
+    for id in move rm_pt { let _ = st.pending_frame_trees.remove(id) }
+
+    let rm_nav: Vec<SlatCdpKey> = []
+    st.pending_initial_navigations.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_nav.push(k) }
+    }
+    for k in move rm_nav { let _ = st.pending_initial_navigations.remove(k) }
+
+    let rm_pkc: Vec<SlatCtxKey> = []
+    st.passkey_contexts.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_pkc.push(k) }
+    }
+    for k in move rm_pkc { let _ = st.passkey_contexts.remove(k) }
+
+    let rm_pkr: Vec<SlatReqKey> = []
+    st.pending_passkeys.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_pkr.push(k) }
+    }
+    for k in move rm_pkr { let _ = st.pending_passkeys.remove(k) }
+}
+
+pub fn BridgeState.mark_passkey_installed(mut st: BridgeState, slat_id: slat_core.SlatId) -> bool {
+    st.passkey_installed.insert(slat_id)
+}
+
+pub fn BridgeState.queue_initial_navigation_before_ack(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    url: str,
+) {
+    st.pending_initial_navigations.insert(SlatCdpKey { slat_id, cdp_id: 0i32 }, url.clone())
+}
+
+pub fn BridgeState.arm_passkey_ack(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    relay_cdp_id: i32,
+) {
+    st.awaiting_passkey_ack.insert(slat_id, relay_cdp_id)
+    if st.pending_initial_navigations.remove(SlatCdpKey { slat_id, cdp_id: 0i32 }) is .Some(url) {
+        st.pending_initial_navigations.insert(SlatCdpKey { slat_id, cdp_id: relay_cdp_id }, move url)
+    }
+}
+
+pub fn BridgeState.update_pending_navigation_if_waiting(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    url: str,
+) -> bool {
+    if st.awaiting_passkey_ack.lookup(slat_id) is .Some(relay_id) {
+        st.pending_initial_navigations.insert(SlatCdpKey { slat_id, cdp_id: relay_id }, url.clone())
+        return true
+    }
+    false
+}
+
+pub fn BridgeState.take_pending_initial_navigation(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    cdp_id: i32,
+) -> Option<str> {
+    let .Some(url) = st.pending_initial_navigations.remove(SlatCdpKey { slat_id, cdp_id }) else {
+        return .None
+    }
+    if st.awaiting_passkey_ack.get_view(slat_id) == .Some(cdp_id) {
+        let _ = st.awaiting_passkey_ack.remove(slat_id)
+    }
+    .Some(move url)
+}
+
+pub fn BridgeState.register_passkey_context(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+    frame_id: str,
+    origin: str,
+) {
+    st.passkey_contexts.insert(
+        SlatCtxKey { slat_id, ctx_id },
+        PasskeyContextInfo { frame_id: frame_id.clone(), origin: origin.clone() },
+    )
+}
+
+pub fn BridgeState.passkey_context(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+) -> Option<PasskeyContextInfo> {
+    match st.passkey_contexts.get_view(SlatCtxKey { slat_id, ctx_id }) {
+        .Some(info) => .Some(PasskeyContextInfo {
+            frame_id: info.frame_id.clone(),
+            origin: info.origin.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+pub fn BridgeState.remove_passkey_context(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+) -> Vec<u64> {
+    let _ = st.passkey_contexts.remove(SlatCtxKey { slat_id, ctx_id })
+    let aborted: Vec<u64> = []
+    let keys: Vec<SlatReqKey> = []
+    st.pending_passkeys.for_each { k, target =>
+        if k.slat_id == slat_id && target.ctx_id == ctx_id {
+            aborted.push(k.request_id)
+            keys.push(k)
+        }
+    }
+    for k in move keys {
+        let _ = st.pending_passkeys.remove(k)
+    }
+    move aborted
+}
+
+pub fn BridgeState.clear_passkey_contexts(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+) -> Vec<u64> {
+    let rm_c: Vec<SlatCtxKey> = []
+    st.passkey_contexts.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_c.push(k) }
+    }
+    for k in move rm_c { let _ = st.passkey_contexts.remove(k) }
+
+    let rm_do: Vec<SlatFrameKey> = []
+    st.frame_default_origins.for_each { k, _ =>
+        if k.slat_id == slat_id { rm_do.push(SlatFrameKey { slat_id: k.slat_id, frame_id: k.frame_id.clone() }) }
+    }
+    for k in move rm_do { let _ = st.frame_default_origins.remove(k) }
+
+    let aborted: Vec<u64> = []
+    let rm_p: Vec<SlatReqKey> = []
+    st.pending_passkeys.for_each { k, _ =>
+        if k.slat_id == slat_id {
+            aborted.push(k.request_id)
+            rm_p.push(k)
+        }
+    }
+    for k in move rm_p { let _ = st.pending_passkeys.remove(k) }
+    move aborted
+}
+
+pub fn BridgeState.set_frame_info(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    parent_id: Option<str>,
+    url: str,
+) {
+    if parent_id.is_none() {
+        st.main_frames.insert(slat_id, frame_id.clone())
+    }
+    st.frame_parents.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, parent_id.clone())
+    st.frame_urls.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, url.clone())
+}
+
+pub fn BridgeState.set_frame_parent(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    parent_id: Option<str>,
+) {
+    if parent_id.is_none() {
+        st.main_frames.insert(slat_id, frame_id.clone())
+    }
+    st.frame_parents.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, parent_id.clone())
+}
+
+pub fn BridgeState.set_frame_default_origin(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    origin: str,
+) {
+    st.frame_default_origins.insert(SlatFrameKey { slat_id, frame_id: frame_id.clone() }, origin.clone())
+}
+
+pub fn BridgeState.remove_frame(mut st: BridgeState, slat_id: slat_core.SlatId, frame_id: str) {
+    let k1 = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    let _ = st.frame_parents.remove(k1)
+    let k2 = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    let _ = st.frame_urls.remove(k2)
+    let k3 = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    let _ = st.frame_default_origins.remove(k3)
+    let k4 = SlatFrameKey { slat_id, frame_id: frame_id.clone() }
+    let _ = st.frame_contexts.remove(k4)
+}
+
+pub fn BridgeState.alloc_passkey_request(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+    local_id: u64,
+    frame_id: str,
+) -> u64 {
+    if st.next_passkey_request_id == std.u64.MAX {
+        st.next_passkey_request_id = 1u64
+    } else {
+        st.next_passkey_request_id = st.next_passkey_request_id + 1u64
+    }
+    let request_id = st.next_passkey_request_id
+    st.pending_passkeys.insert(
+        SlatReqKey { slat_id, request_id },
+        PendingPasskeyTarget {
+            ctx_id,
+            local_id,
+            frame_id: frame_id.clone(),
+        },
+    )
+    request_id
+}
+
+pub fn BridgeState.take_passkey_target(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    request_id: u64,
+) -> Option<PendingPasskeyTarget> {
+    st.pending_passkeys.remove(SlatReqKey { slat_id, request_id })
+}
+
+pub fn BridgeState.remove_passkey_by_local_id(
+    mut st: BridgeState,
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+    local_id: u64,
+) -> Option<u64> {
+    let found_req: Option<u64> = .None
+    st.pending_passkeys.for_each { k, target =>
+        if found_req.is_none()
+            && k.slat_id == slat_id
+            && target.ctx_id == ctx_id
+            && target.local_id == local_id
+        {
+            found_req = .Some(k.request_id)
+        }
+    }
+    let .Some(req_id) = found_req else { return .None }
+    let _ = st.pending_passkeys.remove(SlatReqKey { slat_id, request_id: req_id })
+    .Some(req_id)
+}
+
+priv fn BridgeState.is_known_root_frame(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+) -> bool {
+    if st.main_frames.get_view(slat_id) is .Some(mf) {
+        if mf == frame_id {
+            return true
+        }
+    }
+    match st.frame_parents.get_view(SlatFrameKey { slat_id, frame_id: frame_id.clone() }) {
+        .Some(parent_opt) => parent_opt.is_none(),
+        .None => false,
+    }
+}
+
+priv fn BridgeState.frame_origin(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    fallback_main_url: str,
+) -> Option<str> {
+    if st.frame_urls.get_view(SlatFrameKey { slat_id, frame_id: frame_id.clone() }) is .Some(u) {
+        if !u.is_empty() {
+            if extract_authoritative_origin(u.clone()) is .Some(orig) {
+                return .Some(move orig)
+            }
+        }
+    }
+    if st.frame_default_origins.get_view(SlatFrameKey { slat_id, frame_id: frame_id.clone() }) is .Some(u) {
+        if !u.is_empty() {
+            if extract_authoritative_origin(u.clone()) is .Some(orig) {
+                return .Some(move orig)
+            }
+        }
+    }
+    let is_known_root = st.is_known_root_frame(slat_id, frame_id)
+    if is_known_root || !st.main_frames.contains(slat_id) {
+        return extract_authoritative_origin(fallback_main_url)
+    }
+    .None
+}
+
+/// Resolves the canonical web origin for `frame_id`, verifying that every ancestor frame up to
+/// the top-level frame shares that exact same origin.
+pub fn BridgeState.verified_same_origin(
+    st: BridgeState,
+    slat_id: slat_core.SlatId,
+    frame_id: str,
+    context_origin: str,
+    fallback_main_url: str,
+) -> Option<str> {
+    if frame_id.is_empty() {
+        return .None
+    }
+    let is_known_root = st.is_known_root_frame(slat_id, frame_id)
+    let leaf_origin: str = match st.frame_origin(slat_id, frame_id, fallback_main_url) {
+        .Some(o) => move o,
+        .None => {
+            if is_known_root || !st.main_frames.contains(slat_id) {
+                let .Some(co) = extract_authoritative_origin(context_origin) else { return .None }
+                move co
+            } else {
+                return .None
+            }
+        },
+    }
+
+    let cur = frame_id.clone()
+    for _step in 0u64..64u64 {
+        let parent_entry = st.frame_parents.get_view(SlatFrameKey { slat_id, frame_id: cur.clone() })
+        let .Some(parent_opt) = parent_entry else {
+            return if cur == frame_id && (is_known_root || !st.main_frames.contains(slat_id)) {
+                .Some(move leaf_origin)
+            } else {
+                .None
+            }
+        }
+        let .Some(parent_id_view) = parent_opt else {
+            return .Some(move leaf_origin)
+        }
+        let parent_id = parent_id_view.clone()
+        let .Some(parent_origin) = st.frame_origin(slat_id, parent_id, fallback_main_url) else {
+            return .None
+        }
+        if parent_origin != leaf_origin {
+            return .None
+        }
+        cur = move parent_id
+    }
+    .None
+}
+
+// --- Random Nonce & CDP Operations ---
+
+priv fn generate_passkey_nonce() -> str needs { std.sys.Random } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(16u64)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if bytes_opt is .Some(bytes) {
+        if bytes.len() >= 16u64 {
+            for i in 0u64..16u64 {
+                let b = bytes[i]
+                out.push_byte(hex[(b >> 4u8).to_u64()])
+                out.push_byte(hex[(b & 15u8).to_u64()])
+            }
+            return out.to_str() ?? "51a751a751a751a751a751a751a751a7"
+        }
+    }
+    let now = std.perf.now_ns()
+    let mix = now ^ 0x51A79E3779B97F4Au64
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[(mix >> shift) & 15u64])
+    }
+    out.push_str("51a751a751a751a7")
+    out.to_str() ?? "51a751a751a751a751a751a751a751a7"
+}
+
+/// Installs document-start main-world WebAuthn hooks and isolated relay binding for `slat_id`.
+pub fn install_passkey_bridge(
+    slat_id: slat_core.SlatId,
+    mut state: BridgeState,
+) needs { SlatCefSys, std.sys.Random } {
+    if !state.mark_passkey_installed(slat_id) {
+        return
+    }
+    let nonce = generate_passkey_nonce()
+    let nonce_lit = encode_json_str(nonce)
+    let hook_src = PASSKEY_HOOK_JS.replace("__SLAT_PASSKEY_NONCE__", nonce_lit)
+    let relay_src = PASSKEY_RELAY_JS.replace("__SLAT_PASSKEY_NONCE__", nonce_lit)
+
+    let page_id = state.alloc_cdp_id()
+    let rt_id = state.alloc_cdp_id()
+    let bind_id = state.alloc_cdp_id()
+    let hook_id = state.alloc_cdp_id()
+    let relay_id = state.alloc_cdp_id()
+    state.arm_passkey_ack(slat_id, relay_id)
+
+    let c1 = cdp_page_enable_command(page_id)
+    let c2 = cdp_runtime_enable_command(rt_id)
+    let c3 = cdp_add_binding_for_world_command(bind_id, PASSKEY_BINDING_NAME, PASSKEY_WORLD_NAME)
+    let c4 = cdp_add_script_on_new_document_command(hook_id, hook_src, .None, true)
+    let c5 = cdp_add_script_on_new_document_command(relay_id, relay_src, .Some(PASSKEY_WORLD_NAME), true)
+
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c1)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c2)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c3)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c4)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c5)
+}
+
+/// Delivers a `PasskeyReplyPayload` back into the pending WebAuthn call in `slat_id`.
+pub fn deliver_passkey_reply(
+    slat_id: slat_core.SlatId,
+    request_id: u64,
+    reply: slat_ipc.PasskeyReplyPayload,
+    mut state: BridgeState,
+) -> bool needs { SlatCefSys } {
+    let .Some(target) = state.take_passkey_target(slat_id, request_id) else {
+        return false
+    }
+    let cdp_id = state.alloc_cdp_id()
+    let expr = js_deliver_passkey_reply(target.local_id, reply)
+    let cmd = cdp_eval_in_context_command(cdp_id, target.ctx_id, expr)
+    SlatCefSys.send_dev_tools_message(slat_id.raw, cmd) != 0i32
+}
+
+priv fn deliver_immediate_passkey_reply(
+    slat_id: slat_core.SlatId,
+    ctx_id: i64,
+    local_id: u64,
+    reply: slat_ipc.PasskeyReplyPayload,
+    mut state: BridgeState,
+) needs { SlatCefSys } {
+    let cdp_id = state.alloc_cdp_id()
+    let expr = js_deliver_passkey_reply(local_id, reply)
+    let cmd = cdp_eval_in_context_command(cdp_id, ctx_id, expr)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, cmd)
+}
+
+/// Dispatches CDP setup for a committed frame (enables Page/Runtime, adds binding, queries `Page.getFrameTree`).
+pub fn install_isolated_world_for_frame(
+    slat_id: slat_core.SlatId,
+    cosmetic_css: str,
+    mut state: BridgeState,
+) needs { SlatCefSys } {
+    let page_enable_id = state.alloc_cdp_id()
+    let runtime_enable_id = state.alloc_cdp_id()
+    let bind_id = state.alloc_cdp_id()
+    let tree_id = state.alloc_cdp_id()
+    state.register_pending_frame_tree(
+        tree_id,
+        PendingFrameTree {
+            slat_id,
+            cosmetic_css: cosmetic_css.clone(),
+        },
+    )
+
+    let c1 = cdp_page_enable_command(page_enable_id)
+    let c2 = cdp_runtime_enable_command(runtime_enable_id)
+    let c3 = cdp_add_binding_command(bind_id, BRIDGE_BINDING_NAME)
+    let c4 = cdp_get_frame_tree_command(tree_id)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c1)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c2)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c3)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, c4)
+}
+
+/// Evaluates an expression inside the cached isolated world for `slat_id` (or specific `frame_id`).
+pub fn eval_in_isolated_world(
+    slat_id: slat_core.SlatId,
+    frame_id: Option<str>,
+    expression: str,
+    mut state: BridgeState,
+) -> bool needs { SlatCefSys } {
+    let ctx_opt: Option<i64> = match frame_id {
+        .Some(fid) => match state.context_for_frame(slat_id, fid) {
+            .Some(c) => .Some(c),
+            .None => state.main_context_for_slat(slat_id),
+        },
+        .None => state.main_context_for_slat(slat_id),
+    }
+    let .Some(ctx_id) = ctx_opt else {
+        return false
+    }
+    let cdp_id = state.alloc_cdp_id()
+    let cmd = cdp_eval_in_context_command(cdp_id, ctx_id, expression)
+    SlatCefSys.send_dev_tools_message(slat_id.raw, cmd) != 0i32
+}
+
+// --- CDP Method Result & Event Processing ---
+
+priv struct FlattenedFrame {
+    id: str
+    parent_id: Option<str>
+    url: str
+    is_main: bool
+}
+
+priv fn flatten_frame_tree_json(
+    node: std.json.Value,
+    is_main: bool,
+    mut out: Vec<FlattenedFrame>,
+) {
+    if node.get_view("frame") is .Some(frame) {
+        let id = json_field_str(frame, "id") ?? ""
+        let parent_id: Option<str> = if is_main {
+            .None
+        } else {
+            json_field_str(frame, "parentId")
+        }
+        let url = json_field_str(frame, "url") ?? ""
+        if !id.is_empty() {
+            out.push(FlattenedFrame {
+                id: move id,
+                parent_id: move parent_id,
+                url: move url,
+                is_main,
+            })
+        }
+    }
+    if node.get_view("childFrames") is .Some(children) {
+        if children.is_array() {
+            for i in 0u64..children.len() {
+                if children.at_view(i) is .Some(child) {
+                    flatten_frame_tree_json(child, false, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Handles a CDP `on_dev_tools_method_result` callback for `slat_id`.
+pub fn handle_dev_tools_method_result(
+    slat_id: slat_core.SlatId,
+    message_id: i32,
+    success: bool,
+    result_json: str,
+    mut state: BridgeState,
+) needs { SlatCefSys } {
+    if state.take_pending_initial_navigation(slat_id, message_id) is .Some(target_url) {
+        if !target_url.is_empty() && target_url != "about:blank" {
+            SlatCefSys.load_url(slat_id.raw, target_url)
+        }
+        return
+    }
+
+    if state.take_pending_frame_tree(message_id) is .Some(tree_req) {
+        if !success || result_json.is_empty() {
+            return
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(result_json)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(parsed) = parsed_opt else { return }
+        let .Some(ft) = parsed.get_view("frameTree") else { return }
+        let frames: Vec<FlattenedFrame> = []
+        flatten_frame_tree_json(ft, true, mut frames)
+
+        let world_cmds: Vec<str> = []
+        for f in move frames {
+            let fid = f.id.clone()
+            let furl = f.url.clone()
+            let is_main = f.is_main
+            state.set_frame_info(tree_req.slat_id, f.id, f.parent_id, f.url)
+            if is_main || furl.starts_with("http") || furl.starts_with("data:") {
+                let world_id = state.alloc_cdp_id()
+                state.register_pending_world(
+                    world_id,
+                    PendingWorldSetup {
+                        slat_id: tree_req.slat_id,
+                        frame_id: fid.clone(),
+                        is_main,
+                        cosmetic_css: if is_main { tree_req.cosmetic_css.clone() } else { "" },
+                    },
+                )
+                world_cmds.push(cdp_create_isolated_world_command(world_id, fid))
+            }
+        }
+        for cmd in move world_cmds {
+            let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, cmd)
+        }
+        return
+    }
+
+    if !success {
+        let _ = state.take_pending_world(message_id)
+        return
+    }
+
+    let .Some(setup) = state.take_pending_world(message_id) else {
+        return
+    }
+    if result_json.is_empty() {
+        return
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(result_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else { return }
+    let .Some(ctx_id) = json_field_i64(parsed, "executionContextId") else { return }
+
+    state.set_context(setup.slat_id, setup.frame_id, setup.is_main, ctx_id)
+    let eval_id = state.alloc_cdp_id()
+    let inject_cmd = cdp_eval_in_context_command(eval_id, ctx_id, BRIDGE_JS)
+    let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, inject_cmd)
+
+    if !setup.cosmetic_css.is_empty() {
+        let css_id = state.alloc_cdp_id()
+        let css_js = js_inject_cosmetic_css(setup.cosmetic_css)
+        let css_cmd = cdp_eval_in_context_command(css_id, ctx_id, css_js)
+        let _ = SlatCefSys.send_dev_tools_message(slat_id.raw, css_cmd)
+    }
+}
+
+priv fn parse_opt_i32_array(obj: std.json.Value, key: str) -> Option<Vec<Option<i32>>> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() || !v.is_array() {
+        return .None
+    }
+    let out = Vec.with_capacity<Option<i32>>(v.len())
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(elem) {
+            if elem.is_null() {
+                out.push(.None)
+            } else if elem.as_i64() is .Some(n) {
+                out.push(.Some(n.to_i32()))
+            } else {
+                out.push(.None)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn parse_str_array(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(v) {
+        if v.is_array() {
+            for i in 0u64..v.len() {
+                if v.at_view(i) is .Some(elem) {
+                    if elem.as_str() is .Some(s) {
+                        out.push(s)
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn parse_opt_str_array(obj: std.json.Value, key: str) -> Option<Vec<Option<str>>> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() || !v.is_array() {
+        return .None
+    }
+    let out = Vec.with_capacity<Option<str>>(v.len())
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(elem) {
+            if elem.is_null() {
+                out.push(.None)
+            } else if elem.as_str() is .Some(s) {
+                out.push(.Some(s))
+            } else {
+                out.push(.None)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Handles a CDP `on_dev_tools_event` callback for `slat_id`, returning zero or more `EngineMsg`s to emit.
+pub fn handle_dev_tools_event(
+    slat_id: slat_core.SlatId,
+    method: str,
+    params_json: str,
+    fallback_main_url: str,
+    mut state: BridgeState,
+) -> Vec<slat_ipc.EngineMsg> needs { SlatCefSys } {
+    let out: Vec<slat_ipc.EngineMsg> = []
+    if params_json.is_empty() && method != "Runtime.executionContextsCleared" {
+        return move out
+    }
+
+    if method == "Runtime.executionContextsCleared" {
+        let aborted = state.clear_passkey_contexts(slat_id)
+        for req_id in move aborted {
+            out.push(slat_ipc.EngineMsg.PasskeyCancelled { slat_id, request_id: req_id })
+        }
+        return move out
+    }
+
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(params_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(params) = parsed_opt else { return move out }
+
+    if method == "Runtime.executionContextCreated" {
+        if params.get_view("context") is .Some(ctx) {
+            if ctx.get_view("auxData") is .Some(aux) {
+                let fid = json_field_str(aux, "frameId") ?? ""
+                if !fid.is_empty() {
+                    let is_default = json_field_bool(aux, "isDefault") ?? false
+                    let origin = json_field_str(ctx, "origin") ?? ""
+                    let name = json_field_str(ctx, "name") ?? ""
+                    if is_default && !origin.is_empty() {
+                        state.set_frame_default_origin(slat_id, fid, origin)
+                    }
+                    if name == PASSKEY_WORLD_NAME {
+                        if json_field_i64(ctx, "id") is .Some(cid) {
+                            state.register_passkey_context(slat_id, cid, fid, origin)
+                        }
+                    }
+                }
+            }
+        }
+        return move out
+    }
+
+    if method == "Runtime.executionContextDestroyed" {
+        if json_field_i64(params, "executionContextId") is .Some(cid) {
+            let aborted = state.remove_passkey_context(slat_id, cid)
+            for req_id in move aborted {
+                out.push(slat_ipc.EngineMsg.PasskeyCancelled { slat_id, request_id: req_id })
+            }
+        }
+        return move out
+    }
+
+    if method == "Page.frameAttached" {
+        let fid = json_field_str(params, "frameId") ?? ""
+        let pid = json_field_str(params, "parentFrameId") ?? ""
+        if !fid.is_empty() {
+            state.set_frame_parent(slat_id, fid, .Some(pid))
+        }
+        return move out
+    }
+
+    if method == "Page.frameDetached" {
+        let fid = json_field_str(params, "frameId") ?? ""
+        if !fid.is_empty() {
+            state.remove_frame(slat_id, fid)
+        }
+        return move out
+    }
+
+    if method == "Page.frameNavigated" {
+        if params.get_view("frame") is .Some(frame) {
+            let fid = json_field_str(frame, "id") ?? ""
+            let pid = json_field_str(frame, "parentId")
+            let url = json_field_str(frame, "url") ?? ""
+            if !fid.is_empty() {
+                state.set_frame_info(slat_id, fid, pid, url)
+            }
+        }
+        return move out
+    }
+
+    if method != "Runtime.bindingCalled" {
+        return move out
+    }
+
+    let name = json_field_str(params, "name") ?? ""
+    let payload = json_field_str(params, "payload") ?? ""
+    let exec_ctx_id = json_field_i64(params, "executionContextId")
+
+    if name == PASSKEY_BINDING_NAME {
+        let .Some(ctx_id) = exec_ctx_id else { return move out }
+        let msg_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(payload)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(msg_obj) = msg_opt else { return move out }
+        let .Some(op) = json_field_str(msg_obj, "op") else { return move out }
+        let .Some(local_id) = json_field_u64(msg_obj, "id") else { return move out }
+        let .Some(ctx_info) = state.passkey_context(slat_id, ctx_id) else { return move out }
+
+        if op == "cancel" {
+            if state.remove_passkey_by_local_id(slat_id, ctx_id, local_id) is .Some(request_id) {
+                out.push(slat_ipc.EngineMsg.PasskeyCancelled { slat_id, request_id })
+            }
+            return move out
+        }
+
+        if op == "capabilities" {
+            if state.verified_same_origin(slat_id, ctx_info.frame_id, ctx_info.origin, fallback_main_url) is .Some(origin) {
+                let request_id = state.alloc_passkey_request(slat_id, ctx_id, local_id, ctx_info.frame_id)
+                out.push(slat_ipc.EngineMsg.PasskeyCapabilitiesRequested {
+                    slat_id,
+                    request_id,
+                    origin: move origin,
+                })
+            } else {
+                deliver_immediate_passkey_reply(
+                    slat_id,
+                    ctx_id,
+                    local_id,
+                    .Capabilities { ready: false },
+                    mut state,
+                )
+            }
+            return move out
+        }
+
+        if op == "create" {
+            let .Some(p) = msg_obj.get_view("payload") else { return move out }
+            let .Some(challenge) = json_field_str(p, "challenge") else { return move out }
+            let .Some(user) = p.get_view("user") else { return move out }
+            let .Some(user_id) = json_field_str(user, "id") else { return move out }
+            let user_name = json_field_str(user, "name") ?? ""
+            let user_display_name = json_field_str(user, "displayName") ?? ""
+            if state.verified_same_origin(slat_id, ctx_info.frame_id, ctx_info.origin, fallback_main_url) is .Some(origin) {
+                let request_id = state.alloc_passkey_request(slat_id, ctx_id, local_id, ctx_info.frame_id)
+                out.push(slat_ipc.EngineMsg.PasskeyCreateRequested {
+                    slat_id,
+                    request_id,
+                    origin: move origin,
+                    rp_id: json_field_str(p, "rpId"),
+                    challenge: move challenge,
+                    user_id: move user_id,
+                    user_name: move user_name,
+                    user_display_name: move user_display_name,
+                    algorithms: parse_opt_i32_array(p, "algorithms"),
+                    exclude: parse_str_array(p, "exclude"),
+                    user_verification: json_field_str(p, "userVerification"),
+                    attachment: json_field_str(p, "attachment"),
+                    attestation: json_field_str(p, "attestation"),
+                    has_unsupported_extensions: json_field_bool(p, "hasUnsupportedExtensions") ?? false,
+                })
+            } else {
+                deliver_immediate_passkey_reply(slat_id, ctx_id, local_id, .Fallback, mut state)
+            }
+            return move out
+        }
+
+        if op == "get" {
+            let .Some(p) = msg_obj.get_view("payload") else { return move out }
+            let .Some(challenge) = json_field_str(p, "challenge") else { return move out }
+            if state.verified_same_origin(slat_id, ctx_info.frame_id, ctx_info.origin, fallback_main_url) is .Some(origin) {
+                let request_id = state.alloc_passkey_request(slat_id, ctx_id, local_id, ctx_info.frame_id)
+                out.push(slat_ipc.EngineMsg.PasskeyGetRequested {
+                    slat_id,
+                    request_id,
+                    origin: move origin,
+                    rp_id: json_field_str(p, "rpId"),
+                    challenge: move challenge,
+                    allow: parse_opt_str_array(p, "allow"),
+                    user_verification: json_field_str(p, "userVerification"),
+                    mediation: json_field_str(p, "mediation"),
+                    has_unsupported_extensions: json_field_bool(p, "hasUnsupportedExtensions") ?? false,
+                })
+            } else {
+                deliver_immediate_passkey_reply(slat_id, ctx_id, local_id, .Fallback, mut state)
+            }
+            return move out
+        }
+
+        return move out
+    }
+
+    if name != BRIDGE_BINDING_NAME {
+        return move out
+    }
+
+    let matched_frame_id: Option<str> = match exec_ctx_id {
+        .Some(cid) => state.find_frame_for_context(slat_id, cid),
+        .None => .None,
+    }
+    let cached_url: Option<str> = match matched_frame_id {
+        .Some(fid) => state.frame_url(slat_id, fid),
+        .None => .None,
+    }
+    let frame_id = matched_frame_id ?? ""
+    let frame_url = match cached_url {
+        .Some(u) => if !u.is_empty() { move u } else { fallback_main_url.clone() },
+        .None => fallback_main_url.clone(),
+    }
+
+    if parse_binding_payload(payload, slat_id, frame_id, frame_url) is .Some(msg) {
+        out.push(move msg)
+    }
+    move out
+}

@@ -1,0 +1,378 @@
+namespace slat_engine
+
+// --- frame_crop.rs tests ---
+
+test "frame_crop: exact and one px rounding frames are accepted" {
+    let vp = SlatViewport.new(600.0f32, 400.0f32, 2.0f32)
+    assert vp.apply_resize(800.0f32, 600.0f32, 2.0f32)
+    assert vp.resize_generation == 1u64
+    assert vp.resize_pending
+    let exp = vp.expected_pixel_size()
+    assert exp.0 == 1600u32 && exp.1 == 1200u32
+    assert vp.scale_x100() == 200u32
+
+    assert evaluate_accelerated_frame(vp, (1600u32, 1200u32)) == FrameDecision.Accept {
+        width: 1600u32,
+        height: 1200u32,
+        clear_resize_pending: true,
+    }
+    assert evaluate_accelerated_frame(vp, (1602u32, 1200u32)) == FrameDecision.Accept {
+        width: 1600u32,
+        height: 1200u32,
+        clear_resize_pending: true,
+    }
+}
+
+test "frame_crop: transient and letterboxed mismatch dropped while resize pending" {
+    let vp = SlatViewport.new(800.0f32, 600.0f32, 2.0f32)
+    assert vp.apply_resize(1000.0f32, 700.0f32, 2.0f32)
+    assert vp.resize_generation == 1u64
+    assert evaluate_accelerated_frame(vp, (1600u32, 1200u32)) == FrameDecision.DropTransientMismatch
+    assert evaluate_accelerated_frame_with_content(
+        vp,
+        (2000u32, 1400u32),
+        .Some((1600u32, 1200u32)),
+    ) == FrameDecision.DropTransientMismatch
+    assert evaluate_accelerated_frame(vp, (0u32, 1200u32)) == FrameDecision.DropTransientMismatch
+    // Same-size SetVisibility does not increment generation.
+    assert !vp.apply_resize(1000.0f32, 700.0f32, 2.0f32)
+    assert vp.resize_generation == 1u64
+}
+
+// --- bundle.rs tests ---
+
+priv fn populate_stub_engine_bundle(
+    engine_app: str,
+) -> (str, str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let macos = std.path.join(engine_app, "Contents/MacOS")
+    let exe = std.path.join(macos, "slat-engine")
+    let helper_dir = std.path.join(engine_app, "Contents/Frameworks/slat-engine Helper.app/Contents/MacOS")
+    let helper = std.path.join(helper_dir, "slat-engine Helper")
+    let framework = std.path.join(engine_app, "Contents/Frameworks/Chromium Embedded Framework.framework")
+    std.sys.Fs.make_dir_all(macos)?
+    std.sys.Fs.make_dir_all(helper_dir)?
+    std.sys.Fs.make_dir_all(framework)?
+    std.sys.Fs.write(exe, [])?
+    std.sys.Fs.write(helper, [])?
+    (move exe, move helper, move framework)
+}
+
+priv fn cleanup_temp_dir(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _: bool = try {
+        std.r#test.TempDir.close(move tmp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "bundle: nested Slat Engine Blood.app resolves to engine app not outer app" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-bundle-nested-")?
+        defer cleanup_temp_dir(move tmp)
+        let root = tmp.path().clone()
+        let outer_app = std.path.join(root, "Slat.app")
+        let outer_macos = std.path.join(outer_app, "Contents/MacOS")
+        std.sys.Fs.make_dir_all(outer_macos)?
+        let engine_app = std.path.join(outer_app, "Contents/Resources/Slat Engine Blood.app")
+        let paths = populate_stub_engine_bundle(engine_app)?
+        let exe = paths.0
+        let helper = paths.1
+        let framework = paths.2
+
+        let expected_engine = std.path.resolve(engine_app)?
+        let expected_helper = std.path.resolve(helper)?
+        let expected_framework = std.path.resolve(framework)?
+        let outer_canonical = std.path.resolve(outer_app)?
+
+        let resolved = resolve_engine_bundle_paths(exe)
+        assert resolved.main_bundle_path == .Some(expected_engine.clone())
+        assert resolved.main_bundle_path != .Some(outer_canonical)
+        assert resolved.framework_dir_path == .Some(expected_framework.clone())
+        assert resolved.browser_subprocess_path == expected_helper
+
+        // Non-canonical traversal resolves identically.
+        let non_canonical = std.path.join(
+            outer_macos,
+            "../Resources/Slat Engine Blood.app/Contents/MacOS/slat-engine",
+        )
+        let resolved_nc = resolve_engine_bundle_paths(non_canonical)
+        assert resolved_nc == resolved
+    }
+}
+
+test "bundle: standalone Slat Engine.app resolves identically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-bundle-standalone-")?
+        defer cleanup_temp_dir(move tmp)
+        let engine_app = std.path.join(tmp.path().clone(), "Slat Engine.app")
+        let paths = populate_stub_engine_bundle(engine_app)?
+
+        let resolved = resolve_engine_bundle_paths(paths.0)
+        assert resolved.main_bundle_path == .Some(std.path.resolve(engine_app)?)
+        assert resolved.framework_dir_path == .Some(std.path.resolve(paths.2)?)
+        assert resolved.browser_subprocess_path == std.path.resolve(paths.1)?
+    }
+}
+
+// --- request.rs tests ---
+
+test "request: policy delegates https-first, adblock, shield, tracking params, and popups" {
+    let rules = ["||ads.example.com^"]
+    let blocker = slat_privacy.AdBlocker.from_rules(rules)
+    let engine = RequestPolicyEngine.new(move blocker)
+    let sid = slat_core.SlatId.new(3u64)
+
+    // HTTPS-First upgrade + fallback on error.
+    assert engine.evaluate_before_browse(sid, "http://example.com/news", true)
+        == BrowseDecision.UpgradeToHttps("https://example.com/news")
+    assert engine.on_load_error(sid, "https://example.com/news", true)
+        == .Some("http://example.com/news")
+
+    // Subresource ad blocking + counter increment + Sec-GPC header.
+    assert engine.evaluate_resource_load(
+        sid,
+        "https://ads.example.com/tracker.js",
+        "https://news.example.org/",
+        .Script,
+    ) == ResourceDecision.Block { total_blocked: 1u64 }
+
+    assert engine.evaluate_resource_load(
+        sid,
+        "https://news.example.org/app.js",
+        "https://news.example.org/",
+        .Script,
+    ) == ResourceDecision.Allow {
+        gpc_name: "Sec-GPC",
+        gpc_value: "1",
+        shield_enabled: true,
+    }
+
+    // Per-site shield disablement allows previously blocked subresources.
+    engine.set_site_shield("news.example.org", false)
+    assert engine.evaluate_resource_load(
+        sid,
+        "https://ads.example.com/tracker.js",
+        "https://news.example.org/",
+        .Script,
+    ) == ResourceDecision.Allow {
+        gpc_name: "Sec-GPC",
+        gpc_value: "1",
+        shield_enabled: false,
+    }
+
+    // Tracking parameter stripping respects Shield toggle.
+    assert engine.evaluate_before_browse(
+        sid,
+        "https://docs.rs/slat?utm_source=test&q=1#top",
+        true,
+    ) == BrowseDecision.StripTrackingParams("https://docs.rs/slat?q=1#top")
+    assert engine.evaluate_before_browse(
+        sid,
+        "http://public.org/a?fbclid=xyz&keep=2",
+        true,
+    ) == BrowseDecision.UpgradeToHttps("https://public.org/a?keep=2")
+
+    // Popup disposition emits SlatOpenRequested.
+    let popup = evaluate_popup(sid, "https://docs.rs/slat", CEF_WOD_NEW_FOREGROUND_TAB)
+    assert popup == .Some(slat_ipc.EngineMsg.SlatOpenRequested {
+        source_slat_id: sid,
+        url: "https://docs.rs/slat",
+    })
+}
+
+test "request: shield host matching respects subdomain boundaries" {
+    let engine = RequestPolicyEngine.new(slat_privacy.AdBlocker.with_baseline())
+    assert engine.is_shield_enabled_for_url("https://example.org/page")
+
+    engine.set_site_shield("example.org", false)
+    assert !engine.is_shield_enabled_for_url("https://example.org/page")
+    assert !engine.is_shield_enabled_for_url("HTTPS://SUB.Example.ORG:8443/a")
+    assert !engine.is_shield_enabled_for_url("https://a.b.example.org/")
+    assert engine.is_shield_enabled_for_url("https://notexample.org/")
+    assert engine.is_shield_enabled_for_url("about:blank")
+    assert engine.disabled_shield_hosts_csv() == "example.org"
+
+    assert map_cef_resource_type(CEF_RT_MAIN_FRAME) == .Document
+    assert map_cef_resource_type(CEF_RT_SCRIPT) == .Script
+    assert map_cef_resource_type(CEF_RT_XHR) == .XmlHttpRequest
+    assert map_cef_resource_type(999i32) == .Other
+}
+
+// --- bridge.rs tests ---
+
+test "bridge: authoritative origin extractor rejects opaque and extracts web origin" {
+    assert extract_authoritative_origin("https://github.com/login?next=/dashboard")
+        == .Some("https://github.com")
+    assert extract_authoritative_origin("http://localhost:3000/auth")
+        == .Some("http://localhost:3000")
+    assert extract_authoritative_origin("data:text/html,hi") == .None
+    assert extract_authoritative_origin("about:blank") == .None
+    assert extract_authoritative_origin("file:///etc/passwd") == .None
+}
+
+test "bridge: binding payload uses cef frame url as authoritative origin" {
+    let raw = r#"{"kind":"login_submitted","url":"https://evil.example/fake","title":"Sign in","username":"alice","password":"secret"}"#
+    let msg = parse_binding_payload(
+        raw,
+        slat_core.SlatId.new(7u64),
+        "frame-42",
+        "https://accounts.example.com:8443/signin",
+    )
+    assert msg == .Some(slat_ipc.EngineMsg.LoginSubmitted {
+        slat_id: slat_core.SlatId.new(7u64),
+        origin: "https://accounts.example.com:8443",
+        url: "https://evil.example/fake",
+        title: "Sign in",
+        username: "alice",
+        password: "secret",
+    })
+}
+
+test "bridge: binding payload parses input focus and hints" {
+    let focus = parse_binding_payload(
+        r#"{"kind":"input_focus","focused":true}"#,
+        slat_core.SlatId.new(1u64),
+        "main",
+        "https://example.com",
+    )
+    assert focus == .Some(slat_ipc.EngineMsg.SlatInputFocus {
+        slat_id: slat_core.SlatId.new(1u64),
+        focused: true,
+    })
+
+    let hints = parse_binding_payload(
+        r#"{"kind":"hints_scanned","hints":[{"id":3,"x":10.0,"y":20.0,"width":50.0,"height":18.0,"tag":"a"}]}"#,
+        slat_core.SlatId.new(2u64),
+        "main",
+        "https://example.com",
+    )
+    match hints {
+        .Some(.HintsScanned { slat_id, hints: hs }) => {
+            assert slat_id == slat_core.SlatId.new(2u64)
+            assert hs.len() == 1u64
+            assert hs[0u64].id == 3u64
+        },
+        _ => assert false,
+    }
+}
+
+priv fn test_json_str(v: std.json.Value, k: str) -> Option<str> {
+    if v.get_view(k) is .Some(f) {
+        return f.as_str()
+    }
+    .None
+}
+
+priv fn test_json_nested_str(v: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if v.get_view(k1) is .Some(f1) {
+        if f1.get_view(k2) is .Some(f2) {
+            return f2.as_str()
+        }
+    }
+    .None
+}
+
+priv fn test_json_nested_bool(v: std.json.Value, k1: str, k2: str) -> Option<bool> {
+    if v.get_view(k1) is .Some(f1) {
+        if f1.get_view(k2) is .Some(f2) {
+            return f2.as_bool()
+        }
+    }
+    .None
+}
+
+test "bridge: cdp command builders produce valid json" {
+    let p1 = std.json.Value.parse(cdp_page_enable_command(1i32))?
+    assert test_json_str(p1, "method") == .Some("Page.enable")
+
+    let p2 = std.json.Value.parse(cdp_runtime_enable_command(2i32))?
+    assert test_json_str(p2, "method") == .Some("Runtime.enable")
+
+    let p3 = std.json.Value.parse(cdp_get_frame_tree_command(3i32))?
+    assert test_json_str(p3, "method") == .Some("Page.getFrameTree")
+
+    let p4 = std.json.Value.parse(cdp_add_binding_command(4i32, BRIDGE_BINDING_NAME))?
+    assert test_json_str(p4, "method") == .Some("Runtime.addBinding")
+
+    let p5 = std.json.Value.parse(cdp_create_isolated_world_command(5i32, "F-1"))?
+    assert test_json_str(p5, "method") == .Some("Page.createIsolatedWorld")
+    assert test_json_nested_str(p5, "params", "frameId") == .Some("F-1")
+
+    let p6 = std.json.Value.parse(
+        cdp_add_binding_for_world_command(6i32, PASSKEY_BINDING_NAME, PASSKEY_WORLD_NAME),
+    )?
+    assert test_json_nested_str(p6, "params", "executionContextName") == .Some(PASSKEY_WORLD_NAME)
+
+    let p7 = std.json.Value.parse(
+        cdp_add_script_on_new_document_command(7i32, "console.log(1)", .Some(PASSKEY_WORLD_NAME), true),
+    )?
+    assert test_json_str(p7, "method") == .Some("Page.addScriptToEvaluateOnNewDocument")
+    assert test_json_nested_str(p7, "params", "worldName") == .Some(PASSKEY_WORLD_NAME)
+    assert test_json_nested_bool(p7, "params", "runImmediately") == .Some(true)
+}
+
+test "bridge: verified_same_origin enforces ancestor chain and js reply serialization" {
+    let state = BridgeState.new()
+    let sid = slat_core.SlatId.new(9u64)
+    state.set_frame_info(sid, "root", .None, "https://app.example.com/login")
+    state.set_frame_info(sid, "child-same", .Some("root"), "https://app.example.com/embed")
+    state.set_frame_info(sid, "child-cross", .Some("root"), "https://evil.example/iframe")
+
+    assert state.verified_same_origin(sid, "root", "", "https://app.example.com/login")
+        == .Some("https://app.example.com")
+    assert state.verified_same_origin(sid, "child-same", "", "https://app.example.com/login")
+        == .Some("https://app.example.com")
+    assert state.verified_same_origin(sid, "child-cross", "", "https://app.example.com/login")
+        == .None
+
+    let fill = js_fill_credentials("alice", "s3cr3t", .Some("123456"))
+    assert fill.contains("fillCredentials(")
+    assert fill.contains("123456")
+
+    let reply_js = js_deliver_passkey_reply(42u64, .Fallback)
+    assert reply_js.contains("__slatPasskeyDeliver(")
+    assert reply_js.contains("\"fallback\":true")
+
+    assert !BRIDGE_JS.is_empty()
+    assert !PASSKEY_HOOK_JS.is_empty()
+    assert !PASSKEY_RELAY_JS.is_empty()
+}
+
+// --- render.rs & helpers tests ---
+
+test "render: cursor mapping and devtools json list parsing" {
+    assert map_cef_cursor(CEF_CT_HAND) == .Hand
+    assert map_cef_cursor(CEF_CT_IBEAM) == .IBeam
+    assert map_cef_cursor(CEF_CT_NORTHSOUTHRESIZE) == .ResizeNs
+    assert map_cef_cursor(CEF_CT_EASTWESTRESIZE) == .ResizeEw
+    assert map_cef_cursor(CEF_CT_GRAB) == .Grab
+    assert map_cef_cursor(CEF_CT_GRABBING) == .Grabbing
+    assert map_cef_cursor(CEF_CT_CUSTOM) == .Custom
+    assert map_cef_cursor(CEF_CT_POINTER) == .Pointer
+
+    let sample = r#"[{"type":"page","id":"ABC","url":"https://example.com/","devtoolsFrontendUrl":"/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/ABC"}]"#
+    assert parse_devtools_frontend_url(9222u16, "https://example.com", sample)
+        == .Some("http://127.0.0.1:9222/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/ABC")
+}
+
+test "render: live MachTransmitter round-trip with RenderRegistry" {
+    provide { slat_ipc.SlatMachSys } {
+        let pipe = slat_ipc.MachSurfacePipe.open()?
+        defer slat_ipc.MachSurfacePipe.close(move pipe)
+        let sid = slat_core.SlatId.new(11u64)
+        assert pipe.register_slat(sid)
+
+        let tx = MachTransmitter.connect(pipe.service_name())?
+        let reg = RenderRegistry.new()
+        defer RenderRegistry.close(move reg)
+        reg.set_mach_tx(move tx)
+        reg.insert_slat(sid, 400.0f32, 300.0f32, 2.0f32, true)
+
+        let surf = slat_ipc.SlatMachSys.test_create_iosurface(800i32, 600i32)
+        assert surf != 0u64
+        let frame_id = reg.handle_accelerated_paint(sid, surf, 800i32, 600i32, 800i32, 600i32)
+        assert frame_id == .Some(1u64)
+        slat_ipc.SlatMachSys.surface_release(surf)
+    }
+}
