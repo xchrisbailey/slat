@@ -1,0 +1,27 @@
+[package]
+name = "slat-tear"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "slat-tear"
+path = "src/main.rs"
+
+[dependencies]
+deadbolt-client = { workspace = true }
+deadbolt-proto = { workspace = true }
+rune = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slat-app = { path = "../slat-app" }
+slat-core = { workspace = true }
+slat-deadbolt = { workspace = true }
+slat-engine = { path = "../slat-engine" }
+slat-ipc = { workspace = true }
+tear-host = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
