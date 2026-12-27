@@ -1,0 +1,2081 @@
+namespace slat_privacy
+
+/// Errors produced by filter list loading or snapshot serialization.
+@derive(Eq, Show)
+pub enum PrivacyError {
+    Io(str),
+    SnapshotDeserialize,
+    NoFilterLists(str),
+}
+
+/// Network resource classification matching `adblock::request::Request`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceType {
+    Document,
+    Subdocument,
+    Stylesheet,
+    Script,
+    Image,
+    Font,
+    Object,
+    XmlHttpRequest,
+    Ping,
+    Beacon,
+    CspReport,
+    Media,
+    WebSocket,
+    Other,
+}
+
+/// Returns the content-policy token matching `adblock::request::Request::new`.
+pub fn ResourceType.as_adblock_str(r: ResourceType) -> str {
+    match r {
+        .Document => "document",
+        .Subdocument => "subdocument",
+        .Stylesheet => "stylesheet",
+        .Script => "script",
+        .Image => "image",
+        .Font => "font",
+        .Object => "object",
+        .XmlHttpRequest => "xhr",
+        .Ping => "ping",
+        .Beacon => "beacon",
+        .CspReport => "csp_report",
+        .Media => "media",
+        .WebSocket => "websocket",
+        .Other => "other",
+    }
+}
+
+pub fn ResourceType.bit_mask(r: ResourceType) -> u32 {
+    match r {
+        .Document => 1u32 << 0u32,
+        .Subdocument => 1u32 << 1u32,
+        .Stylesheet => 1u32 << 2u32,
+        .Script => 1u32 << 3u32,
+        .Image => 1u32 << 4u32,
+        .Font => 1u32 << 5u32,
+        .Object => 1u32 << 6u32,
+        .XmlHttpRequest => 1u32 << 7u32,
+        .Ping => 1u32 << 8u32,
+        .Beacon => 1u32 << 9u32,
+        .CspReport => 1u32 << 10u32,
+        .Media => 1u32 << 11u32,
+        .WebSocket => 1u32 << 12u32,
+        .Other => 1u32 << 13u32,
+    }
+}
+
+/// Decision returned by `AdBlocker.check_request`.
+@derive(Eq, Show)
+pub enum BlockDecision {
+    Allow,
+    Block { rule: Option<str> },
+}
+
+pub fn BlockDecision.is_blocked(d: BlockDecision) -> bool {
+    d is .Block { .. }
+}
+
+/// Cosmetic filtering outputs ready for isolated-world DOM injection.
+@derive(Eq, Show)
+pub struct CosmeticResources {
+    pub hide_selectors: Vec<str> = []
+    pub stylesheet: str = ""
+    pub exceptions: Vec<str> = []
+    pub procedural_actions: Vec<str> = []
+    pub injected_script: str = ""
+    pub generichide: bool = false
+}
+
+pub fn CosmeticResources.default() -> CosmeticResources {
+    CosmeticResources {}
+}
+
+// --- Network rule flag & resource type constants ---
+
+const FLAG_EXCEPTION: u32 = 1u32 << 0u32
+const FLAG_IMPORTANT: u32 = 1u32 << 1u32
+const FLAG_MATCH_CASE: u32 = 1u32 << 2u32
+const FLAG_BADFILTER: u32 = 1u32 << 3u32
+const FLAG_GENERICHIDE: u32 = 1u32 << 4u32
+const FLAG_THIRD_PARTY_ONLY: u32 = 1u32 << 5u32
+const FLAG_FIRST_PARTY_ONLY: u32 = 1u32 << 6u32
+const FLAG_ANCHOR_LEFT: u32 = 1u32 << 7u32
+const FLAG_ANCHOR_DOMAIN: u32 = 1u32 << 8u32
+const FLAG_ANCHOR_RIGHT: u32 = 1u32 << 9u32
+const FLAG_IS_REGEX: u32 = 1u32 << 10u32
+const FLAG_HOSTS_RULE: u32 = 1u32 << 11u32
+const FLAG_PURE_DOMAIN_MATCH: u32 = 1u32 << 12u32
+
+const TYPE_DOCUMENT: u32 = 1u32 << 0u32
+const TYPE_SUBDOCUMENT: u32 = 1u32 << 1u32
+const TYPE_STYLESHEET: u32 = 1u32 << 2u32
+const TYPE_SCRIPT: u32 = 1u32 << 3u32
+const TYPE_IMAGE: u32 = 1u32 << 4u32
+const TYPE_FONT: u32 = 1u32 << 5u32
+const TYPE_OBJECT: u32 = 1u32 << 6u32
+const TYPE_XHR: u32 = 1u32 << 7u32
+const TYPE_PING: u32 = 1u32 << 8u32
+const TYPE_BEACON: u32 = 1u32 << 9u32
+const TYPE_CSP_REPORT: u32 = 1u32 << 10u32
+const TYPE_MEDIA: u32 = 1u32 << 11u32
+const TYPE_WEBSOCKET: u32 = 1u32 << 12u32
+const TYPE_OTHER: u32 = 1u32 << 13u32
+const TYPE_ALL: u32 = 16383u32 // (1 << 14) - 1
+
+const SNAPSHOT_MAGIC: str = "SLATBDAT"
+const SNAPSHOT_VERSION: u32 = 1u32
+
+// --- eTLD+1 / site domain extraction ---
+
+const MULTI_PART_SUFFIXES: [str; 54] = [
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "net.uk", "me.uk",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "com.br", "org.br", "net.br", "gov.br",
+    "co.nz", "org.nz", "net.nz",
+    "co.za", "co.in", "net.in", "org.in",
+    "co.kr", "or.kr",
+    "com.cn", "net.cn", "org.cn",
+    "com.tw", "org.tw", "com.hk", "com.sg",
+    "com.mx", "com.ar", "com.tr", "co.il",
+    "com.ua", "com.pl", "co.id", "com.my",
+    "com.ph", "com.vn", "co.th",
+    "github.io", "pages.dev", "vercel.app", "netlify.app",
+    "cloudfront.net", "appspot.com", "herokuapp.com",
+]
+
+priv fn is_multi_part_suffix(s: str) -> bool {
+    for i in 0..54u64 {
+        if MULTI_PART_SUFFIXES[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the registrable site domain (eTLD+1) for `$third-party` / `$first-party` matching.
+/// Expects a lowercased, normalized host string (without trailing dot).
+pub fn registrable_domain(host: str) -> str {
+    let b: [u8] = host
+    let len = b.len()
+    if len == 0u64 {
+        return ""
+    }
+    // IPv6 literal
+    if b[0u64] == 91u8 {
+        return host.clone()
+    }
+    // Find dot positions from right to left (need up to last 3 dots)
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    let dot3: Option<u64> = .None
+    let i = len
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 46u8 {
+            if dot1.is_none() {
+                dot1 = .Some(i)
+            } else if dot2.is_none() {
+                dot2 = .Some(i)
+            } else if dot3.is_none() {
+                dot3 = .Some(i)
+                break
+            }
+        }
+    }
+    // Single-label host (e.g. localhost)
+    let .Some(d1) = dot1 else { return host.clone() }
+    // Check if IPv4 (last label is all digits)
+    let all_digits = for k in (d1 + 1u64)..len {
+        if !is_ascii_digit(b[k]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        return host.clone()
+    }
+    let .Some(d2) = dot2 else { return host.clone() }
+    let last_two = host[(d2 + 1u64)..len]
+    if is_multi_part_suffix(last_two) {
+        match dot3 {
+            .Some(d3) => host[(d3 + 1u64)..len].clone(),
+            .None => host.clone(),
+        }
+    } else {
+        last_two.clone()
+    }
+}
+
+/// Returns `true` if `req_host` is third-party relative to `src_host`.
+pub fn is_third_party_host(req_host: str, src_host: str) -> bool {
+    if src_host.is_empty() || req_host.is_empty() {
+        return false
+    }
+    if req_host == src_host {
+        return false
+    }
+    registrable_domain(req_host) != registrable_domain(src_host)
+}
+
+/// Returns `true` if `host` equals `domain` or is a subdomain of `domain`.
+pub fn host_matches_domain(host: str, domain: str) -> bool {
+    let hb: [u8] = host
+    let db: [u8] = domain
+    let hlen = hb.len()
+    let dlen = db.len()
+    if dlen == 0u64 || hlen < dlen {
+        return false
+    }
+    if hlen == dlen {
+        return std.bytes.eq(hb, db)
+    }
+    let diff = hlen - dlen
+    hb[diff - 1u64] == 46u8 && std.bytes.eq(hb[diff..hlen], db)
+}
+
+/// Evaluates `include_domains` / `exclude_domains` constraints against `host`.
+priv fn matches_domain_constraints(host: str, inc: [str], exc: [str]) -> bool {
+    if inc.is_empty() && exc.is_empty() {
+        return true
+    }
+    if host.is_empty() {
+        return inc.is_empty()
+    }
+    let best_inc: u64 = 0u64
+    for d in inc {
+        if host_matches_domain(host, d) && d.len() > best_inc {
+            best_inc = d.len()
+        }
+    }
+    let best_exc: u64 = 0u64
+    for d in exc {
+        if host_matches_domain(host, d) && d.len() > best_exc {
+            best_exc = d.len()
+        }
+    }
+    if !inc.is_empty() {
+        best_inc > 0u64 && best_inc > best_exc
+    } else {
+        best_exc == 0u64
+    }
+}
+
+// --- Rule structures ---
+
+pub struct NetworkRule {
+    pub flags: u32
+    pub type_mask: u32
+    pub pattern: str
+    pub raw: str
+    pub domain_anchor: str
+    pub index_token: str
+    pub include_domains: Vec<str>
+    pub exclude_domains: Vec<str>
+    pub regex_idx: Option<u64>
+}
+
+pub struct CosmeticRule {
+    pub is_exception: bool
+    pub is_scriptlet: bool
+    pub is_procedural: bool
+    pub selector: str
+    pub include_domains: Vec<str>
+    pub exclude_domains: Vec<str>
+}
+
+/// Pure-Blood EasyList/uBlock network + cosmetic filter engine.
+pub struct AdblockEngine {
+    net_rules: Vec<NetworkRule>
+    generichide_rules: Vec<NetworkRule>
+    regex_matchers: Vec<regex.Matcher>
+
+    block_domain_index: Map<str, Vec<u64>>
+    block_token_index: Map<str, Vec<u64>>
+    block_unindexed: Vec<u64>
+
+    exc_domain_index: Map<str, Vec<u64>>
+    exc_token_index: Map<str, Vec<u64>>
+    exc_unindexed: Vec<u64>
+
+    cosmetic_rules: Vec<CosmeticRule>
+    generic_class_rules: Set<str>
+    generic_id_rules: Set<str>
+    generic_hide_selectors: Vec<str>
+    generic_procedural: Vec<str>
+    generic_scriptlets: Vec<str>
+    domain_cosmetic_index: Map<str, Vec<u64>>
+    negated_or_global_cosmetic: Vec<u64>
+}
+
+/// Builder collecting parsed filter rules before indexing & applying `$badfilter`.
+pub struct FilterSetBuilder {
+    net_rules: Vec<NetworkRule>
+    cosmetic_rules: Vec<CosmeticRule>
+}
+
+pub fn FilterSetBuilder.new() -> FilterSetBuilder {
+    FilterSetBuilder {
+        net_rules: [],
+        cosmetic_rules: [],
+    }
+}
+
+pub fn FilterSetBuilder.add_rule(mut builder: FilterSetBuilder, raw_line: str, hosts_mode: bool) {
+    let line = trim_c0_space(raw_line)
+    if line.is_empty() {
+        return
+    }
+    let lb: [u8] = line
+    // Comments & Adblock metadata headers
+    if lb[0u64] == 33u8 || lb[0u64] == 91u8 {
+        // '!' or '['
+        return
+    }
+    if hosts_mode {
+        if lb[0u64] == 35u8 {
+            // '#' comment in hosts file
+            return
+        }
+        parse_hosts_into(mut builder, line, true)
+        return
+    }
+
+    // Check for inline hosts-file entry even in standard mode (`0.0.0.0 host` or `127.0.0.1 host`)
+    if starts_with_hosts_ip(line) {
+        parse_hosts_into(mut builder, line, false)
+        return
+    }
+
+    // Check for cosmetic filter (`##` or `#@#`)
+    if try_parse_cosmetic_rule(line) is .Some(cosmetic) {
+        builder.cosmetic_rules.push(move cosmetic)
+        return
+    }
+
+    // Skip standalone `#` comment lines that are not cosmetic rules
+    if lb[0u64] == 35u8 && (lb.len() == 1u64 || lb[1u64] == 32u8) {
+        return
+    }
+
+    if try_parse_network_rule(line) is .Some(rule) {
+        builder.net_rules.push(move rule)
+    }
+}
+
+pub fn FilterSetBuilder.add_filter_list(mut builder: FilterSetBuilder, text: str, hosts_mode: bool) {
+    let b: [u8] = text
+    let len = b.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let end = pos
+        while end < len && b[end] != 10u8 && b[end] != 13u8 {
+            end = end + 1u64
+        }
+        if end > pos {
+            let line = text[pos..end].clone()
+            builder.add_rule(line, hosts_mode)
+        }
+        pos = end + 1u64
+        if pos < len && b[end] == 13u8 && b[pos] == 10u8 {
+            pos = pos + 1u64
+        }
+    }
+}
+
+priv fn starts_with_hosts_ip(line: str) -> bool {
+    if line.starts_with("0.0.0.0 ") || line.starts_with("0.0.0.0\t") {
+        return true
+    }
+    if line.starts_with("127.0.0.1 ") || line.starts_with("127.0.0.1\t") {
+        return true
+    }
+    false
+}
+
+priv fn is_ignored_hosts_entry(h: str) -> bool {
+    h.is_empty()
+        || h == "localhost"
+        || h == "localhost.localdomain"
+        || h == "local"
+        || h == "broadcasthost"
+        || h == "ip6-localhost"
+        || h == "ip6-loopback"
+        || h == "ip6-localnet"
+        || h == "ip6-mcastprefix"
+        || h == "ip6-allnodes"
+        || h == "ip6-allrouters"
+        || h == "ip6-allhosts"
+        || h == "0.0.0.0"
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "::"
+}
+
+priv fn is_valid_hostname_token(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.is_empty() {
+        return false
+    }
+    let has_dot = false
+    for c in b {
+        if c == 46u8 {
+            has_dot = true
+        } else if !(slat_core.is_ascii_alnum(c) || c == 45u8 || c == 95u8) {
+            return false
+        }
+    }
+    has_dot
+}
+
+priv fn parse_hosts_into(mut builder: FilterSetBuilder, line: str, allow_bare: bool) {
+    // Strip trailing `#` comment
+    let b: [u8] = line
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == 35u8 {
+            end = i
+            break
+        }
+    }
+    let tokens: Vec<str> = []
+    let p: u64 = 0u64
+    while p < end {
+        while p < end && slat_core.is_ascii_ws(b[p]) {
+            p = p + 1u64
+        }
+        let s = p
+        while p < end && !slat_core.is_ascii_ws(b[p]) {
+            p = p + 1u64
+        }
+        if p > s {
+            tokens.push(line[s..p].clone())
+        }
+    }
+    if tokens.is_empty() {
+        return
+    }
+    let start_idx: u64 = if tokens[0u64] == "0.0.0.0"
+        || tokens[0u64] == "127.0.0.1"
+        || tokens[0u64] == "::1"
+        || tokens[0u64] == "::"
+    {
+        1u64
+    } else if allow_bare && tokens.len() == 1u64 {
+        0u64
+    } else {
+        return
+    }
+    for i in start_idx..tokens.len() {
+        let host = normalize_host_str(tokens[i])
+        if !is_ignored_hosts_entry(host) && is_valid_hostname_token(host) {
+            let pat = "${host}^"
+            builder.net_rules.push(NetworkRule {
+                flags: FLAG_ANCHOR_DOMAIN | FLAG_HOSTS_RULE | FLAG_PURE_DOMAIN_MATCH,
+                type_mask: TYPE_ALL,
+                pattern: move pat,
+                raw: line.clone(),
+                domain_anchor: move host,
+                index_token: "",
+                include_domains: [],
+                exclude_domains: [],
+                regex_idx: .None,
+            })
+        }
+    }
+}
+
+// --- Cosmetic rule parsing ---
+
+priv fn is_valid_cosmetic_domain_prefix(prefix: [u8]) -> bool {
+    for b in prefix {
+        let ok = slat_core.is_ascii_alnum(b)
+            || b == 46u8 // '.'
+            || b == 45u8 // '-'
+            || b == 95u8 // '_'
+            || b == 44u8 // ','
+            || b == 126u8 // '~'
+            || b == 42u8 // '*'
+            || b == 32u8 // ' '
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_procedural_selector(sel: str) -> bool {
+    sel.contains(":has-text(")
+        || sel.contains(":xpath(")
+        || sel.contains(":upward(")
+        || sel.contains(":matches-css(")
+        || sel.contains(":style(")
+        || sel.contains(":remove(")
+        || sel.contains(":remove-attr(")
+}
+
+priv fn parse_domain_list(raw: str, sep: u8) -> (Vec<str>, Vec<str>) {
+    let inc: Vec<str> = []
+    let exc: Vec<str> = []
+    let b: [u8] = raw
+    let len = b.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let end = pos
+        while end < len && b[end] != sep {
+            end = end + 1u64
+        }
+        let item = trim_c0_space(raw[pos..end].clone())
+        if !item.is_empty() {
+            let ib: [u8] = item
+            if ib[0u64] == 126u8 {
+                // '~'
+                let d = normalize_host_str(item[1..ib.len()].clone())
+                if !d.is_empty() {
+                    exc.push(move d)
+                }
+            } else {
+                let d = normalize_host_str(item)
+                if !d.is_empty() {
+                    inc.push(move d)
+                }
+            }
+        }
+        pos = end + 1u64
+    }
+    (move inc, move exc)
+}
+
+priv fn try_parse_cosmetic_rule(line: str) -> Option<CosmeticRule> {
+    let b: [u8] = line
+    let len = b.len()
+    let i: u64 = 0u64
+    while i + 1u64 < len {
+        if b[i] == 35u8 {
+            if b[i + 1u64] == 35u8 {
+                // "##"
+                if !is_valid_cosmetic_domain_prefix(b[0..i]) {
+                    return .None
+                }
+                let body = trim_c0_space(line[(i + 2u64)..len].clone())
+                if body.is_empty() {
+                    return .None
+                }
+                let (inc, exc) = parse_domain_list(line[0..i], 44u8)
+                let is_scriptlet = body.starts_with("+js(") && body.ends_with(")")
+                let is_proc = !is_scriptlet && is_procedural_selector(body)
+                return .Some(CosmeticRule {
+                    is_exception: false,
+                    is_scriptlet,
+                    is_procedural: is_proc,
+                    selector: move body,
+                    include_domains: move inc,
+                    exclude_domains: move exc,
+                })
+            } else if i + 2u64 < len && b[i + 1u64] == 64u8 && b[i + 2u64] == 35u8 {
+                // "#@#"
+                if !is_valid_cosmetic_domain_prefix(b[0..i]) {
+                    return .None
+                }
+                let body = trim_c0_space(line[(i + 3u64)..len].clone())
+                if body.is_empty() {
+                    return .None
+                }
+                let (inc, exc) = parse_domain_list(line[0..i], 44u8)
+                let is_scriptlet = body.starts_with("+js(") && body.ends_with(")")
+                let is_proc = !is_scriptlet && is_procedural_selector(body)
+                return .Some(CosmeticRule {
+                    is_exception: true,
+                    is_scriptlet,
+                    is_procedural: is_proc,
+                    selector: move body,
+                    include_domains: move inc,
+                    exclude_domains: move exc,
+                })
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// --- Network rule parsing ---
+
+priv fn is_common_token(tok: str) -> bool {
+    tok == "http"
+        || tok == "https"
+        || tok == "www"
+        || tok == "com"
+        || tok == "net"
+        || tok == "org"
+        || tok == "html"
+        || tok == "htm"
+        || tok == "php"
+        || tok == "js"
+        || tok == "css"
+        || tok == "png"
+        || tok == "jpg"
+        || tok == "gif"
+}
+
+/// Extracts the longest non-trivial `[a-z0-9]` literal token from a non-regex pattern.
+/// Skips tokens adjacent to `*` only when they could be split? Wait: a literal token `foo`
+/// between wildcards (`*foo*`) is STILL guaranteed to appear as a substring, wait — if the rule
+/// is `*foo*` and URL is `xfooy`, `xfooy` is ONE token `"xfooy"`, NOT `"foo"`!
+/// Therefore, a token is ONLY safe for word-boundary token indexing if it is bounded on BOTH
+/// sides by non-alnum characters (e.g. `/`, `.`, `-`, `_`, `^`, `|`, start/end of pattern — NOT `*`)!
+priv fn extract_safe_index_token(pattern: str, anchor_left: bool, anchor_right: bool) -> str {
+    let b: [u8] = pattern
+    let len = b.len()
+    let best_start: u64 = 0u64
+    let best_len: u64 = 0u64
+    let best_non_common = false
+
+    let i: u64 = 0u64
+    while i < len {
+        if slat_core.is_ascii_alnum(b[i]) {
+            let s = i
+            while i < len && slat_core.is_ascii_alnum(b[i]) {
+                i = i + 1u64
+            }
+            let tlen = i - s
+            let left_ok = if s == 0u64 {
+                anchor_left
+            } else {
+                b[s - 1u64] != 42u8 // not '*'
+            }
+            let right_ok = if i == len {
+                anchor_right
+            } else {
+                b[i] != 42u8 // not '*'
+            }
+            if left_ok && right_ok && tlen >= 2u64 {
+                let tok = slat_core.to_ascii_lower(pattern[s..i].clone())
+                let non_common = !is_common_token(tok)
+                if (non_common && !best_non_common)
+                    || (non_common == best_non_common && tlen > best_len)
+                {
+                    best_start = s
+                    best_len = tlen
+                    best_non_common = non_common
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if best_len >= 2u64 {
+        slat_core.to_ascii_lower(pattern[best_start..(best_start + best_len)].clone())
+    } else {
+        ""
+    }
+}
+
+/// Extracts a concrete domain prefix from a `||...` pattern (empty if wildcard/invalid).
+priv fn extract_domain_anchor(pattern: str) -> (str, bool) {
+    let b: [u8] = pattern
+    let len = b.len()
+    let end: u64 = 0u64
+    while end < len {
+        let c = b[end]
+        if slat_core.is_ascii_alnum(c) || c == 45u8 || c == 46u8 || c == 95u8 {
+            end = end + 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return ("", false)
+    }
+    // If immediately followed by '*', the domain prefix is partial (e.g. `||ad*`) -> unsafe as exact host suffix!
+    if end < len && b[end] == 42u8 {
+        return ("", false)
+    }
+    // Pure domain match if pattern is `<domain>^` (exact)
+    let is_pure = end + 1u64 == len && b[end] == 94u8
+    let dom = normalize_host_str(pattern[0..end].clone())
+    if dom.is_empty() {
+        return ("", false)
+    }
+    (move dom, is_pure)
+}
+
+priv fn find_regex_closing_slash(body: str) -> Option<u64> {
+    let b: [u8] = body
+    let len = b.len()
+    if len < 2u64 || b[0u64] != 47u8 {
+        return .None
+    }
+    let escaped = false
+    let in_class = false
+    for i in 1..len {
+        let c = b[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if c == 92u8 {
+            escaped = true
+            continue
+        }
+        if c == 91u8 {
+            in_class = true
+            continue
+        }
+        if c == 93u8 && in_class {
+            in_class = false
+            continue
+        }
+        if c == 47u8 && !in_class {
+            // Valid regex close if at end or immediately followed by '$'
+            if i + 1u64 == len || b[i + 1u64] == 36u8 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_options_dollar(body: str) -> Option<u64> {
+    let b: [u8] = body
+    let len = b.len()
+    if len == 0u64 {
+        return .None
+    }
+    // Scan from the right for the last '$'
+    let i = len
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 36u8 {
+            // Validate suffix looks like options (non-empty, starts with alnum or '~', no '/')
+            if i + 1u64 >= len {
+                return .None
+            }
+            let first = b[i + 1u64]
+            if !(slat_core.is_ascii_alnum(first) || first == 126u8) {
+                return .None
+            }
+            let ok = for j in (i + 1u64)..len {
+                let c = b[j]
+                if c == 47u8 || c == 63u8 || c <= 32u8 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return .Some(i)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn parse_resource_type_opt(name: str) -> Option<u32> {
+    if name == "script" { return .Some(TYPE_SCRIPT) }
+    if name == "image" { return .Some(TYPE_IMAGE) }
+    if name == "stylesheet" || name == "css" { return .Some(TYPE_STYLESHEET) }
+    if name == "xmlhttprequest" || name == "xhr" { return .Some(TYPE_XHR) }
+    if name == "subdocument" || name == "frame" { return .Some(TYPE_SUBDOCUMENT) }
+    if name == "ping" { return .Some(TYPE_PING) }
+    if name == "beacon" { return .Some(TYPE_BEACON) }
+    if name == "csp_report" { return .Some(TYPE_CSP_REPORT) }
+    if name == "websocket" { return .Some(TYPE_WEBSOCKET) }
+    if name == "media" { return .Some(TYPE_MEDIA) }
+    if name == "font" { return .Some(TYPE_FONT) }
+    if name == "object" || name == "object-subrequest" { return .Some(TYPE_OBJECT) }
+    if name == "document" || name == "doc" { return .Some(TYPE_DOCUMENT) }
+    if name == "other" { return .Some(TYPE_OTHER) }
+    if name == "all" { return .Some(TYPE_ALL) }
+    .None
+}
+
+priv fn try_parse_network_rule(line: str) -> Option<NetworkRule> {
+    let flags: u32 = 0u32
+    let body_start: u64 = 0u64
+    let lb: [u8] = line
+    if lb.len() >= 2u64 && lb[0u64] == 64u8 && lb[1u64] == 64u8 {
+        flags = flags | FLAG_EXCEPTION
+        body_start = 2u64
+    }
+    let body = line[body_start..lb.len()]
+    if body.is_empty() {
+        return .None
+    }
+
+    let pat_raw: str = ""
+    let opts_str: str = ""
+    let is_regex = false
+
+    if find_regex_closing_slash(body) is .Some(close_slash) {
+        is_regex = true
+        flags = flags | FLAG_IS_REGEX
+        pat_raw = body[1..close_slash].clone()
+        if close_slash + 1u64 < body.len() {
+            // skip '$'
+            opts_str = body[(close_slash + 2u64)..body.len()].clone()
+        }
+    } else if find_options_dollar(body) is .Some(dollar_pos) {
+        pat_raw = body[0..dollar_pos].clone()
+        opts_str = body[(dollar_pos + 1u64)..body.len()].clone()
+    } else {
+        pat_raw = body.clone()
+    }
+
+    // Parse options
+    let pos_types: u32 = 0u32
+    let neg_types: u32 = 0u32
+    let include_domains: Vec<str> = []
+    let exclude_domains: Vec<str> = []
+
+    if !opts_str.is_empty() {
+        let ob: [u8] = opts_str
+        let olen = ob.len()
+        let p: u64 = 0u64
+        while p < olen {
+            let e = p
+            while e < olen && ob[e] != 44u8 {
+                e = e + 1u64
+            }
+            let opt = slat_core.to_ascii_lower(trim_c0_space(opts_str[p..e].clone()))
+            if !opt.is_empty() {
+                if opt.starts_with("domain=") || opt.starts_with("from=") {
+                    let eq_off: u64 = if opt.starts_with("domain=") { 7u64 } else { 5u64 }
+                    let (inc, exc) = parse_domain_list(opt[eq_off..opt.len()], 124u8) // '|'
+                    for d in move inc { include_domains.push(move d) }
+                    for d in move exc { exclude_domains.push(move d) }
+                } else if opt == "third-party" || opt == "3p" || opt == "~first-party" || opt == "~1p" {
+                    flags = flags | FLAG_THIRD_PARTY_ONLY
+                } else if opt == "~third-party" || opt == "first-party" || opt == "1p" || opt == "~3p" {
+                    flags = flags | FLAG_FIRST_PARTY_ONLY
+                } else if opt == "important" {
+                    flags = flags | FLAG_IMPORTANT
+                } else if opt == "match-case" {
+                    flags = flags | FLAG_MATCH_CASE
+                } else if opt == "badfilter" {
+                    flags = flags | FLAG_BADFILTER
+                } else if opt == "generichide" || opt == "ghide" {
+                    flags = flags | FLAG_GENERICHIDE
+                } else if opt.starts_with("csp=")
+                    || opt.starts_with("redirect=")
+                    || opt.starts_with("redirect-rule=")
+                    || opt.starts_with("removeparam=")
+                    || opt.starts_with("replace=")
+                    || opt.starts_with("permissions=")
+                    || opt.starts_with("header=")
+                    || opt == "csp"
+                    || opt == "removeparam"
+                    || opt == "popup"
+                    || opt == "popunder"
+                    || opt == "elemhide"
+                    || opt == "ehide"
+                    || opt == "specifichide"
+                    || opt == "shide"
+                    || opt == "genericblock"
+                {
+                    // Non-blocking modifier or action rule: skip to avoid over-blocking
+                    return .None
+                } else if opt.starts_with("~") {
+                    let inner = opt[1..opt.len()]
+                    if parse_resource_type_opt(inner) is .Some(mask) {
+                        neg_types = neg_types | mask
+                    } else {
+                        return .None
+                    }
+                } else if parse_resource_type_opt(opt) is .Some(mask) {
+                    pos_types = pos_types | mask
+                } else {
+                    // Unknown option -> conservatively skip rule
+                    return .None
+                }
+            }
+            p = e + 1u64
+        }
+    }
+
+    let type_mask: u32 = if pos_types != 0u32 {
+        pos_types & (TYPE_ALL ^ neg_types)
+    } else if neg_types != 0u32 {
+        TYPE_ALL ^ neg_types
+    } else {
+        TYPE_ALL
+    }
+
+    let pattern: str = ""
+    let domain_anchor: str = ""
+    let index_token: str = ""
+
+    if is_regex {
+        if pat_raw.is_empty() {
+            return .None
+        }
+        pattern = move pat_raw
+    } else {
+        let pb: [u8] = pat_raw
+        let p_start: u64 = 0u64
+        let p_end = pb.len()
+        if p_end >= 2u64 && pb[0u64] == 124u8 && pb[1u64] == 124u8 {
+            flags = flags | FLAG_ANCHOR_DOMAIN
+            p_start = 2u64
+        } else if p_end >= 1u64 && pb[0u64] == 124u8 {
+            flags = flags | FLAG_ANCHOR_LEFT
+            p_start = 1u64
+        }
+        if p_end > p_start && pb[p_end - 1u64] == 124u8 {
+            flags = flags | FLAG_ANCHOR_RIGHT
+            p_end = p_end - 1u64
+        }
+        let core_pat = pat_raw[p_start..p_end].clone()
+        if core_pat.is_empty() && include_domains.is_empty() && (flags & FLAG_GENERICHIDE) == 0u32 {
+            return .None
+        }
+        pattern = if (flags & FLAG_MATCH_CASE) != 0u32 {
+            move core_pat
+        } else {
+            slat_core.to_ascii_lower(core_pat)
+        }
+        if (flags & FLAG_ANCHOR_DOMAIN) != 0u32 {
+            let (dom, is_pure) = extract_domain_anchor(pattern)
+            domain_anchor = move dom
+            if is_pure && (flags & FLAG_MATCH_CASE) == 0u32 && (flags & FLAG_ANCHOR_RIGHT) == 0u32 {
+                flags = flags | FLAG_PURE_DOMAIN_MATCH
+            }
+        }
+        if domain_anchor.is_empty() {
+            index_token = extract_safe_index_token(
+                pattern,
+                (flags & FLAG_ANCHOR_LEFT) != 0u32,
+                (flags & FLAG_ANCHOR_RIGHT) != 0u32,
+            )
+        }
+    }
+
+    .Some(NetworkRule {
+        flags,
+        type_mask,
+        pattern: move pattern,
+        raw: line.clone(),
+        domain_anchor: move domain_anchor,
+        index_token: move index_token,
+        include_domains: move include_domains,
+        exclude_domains: move exclude_domains,
+        regex_idx: .None,
+    })
+}
+
+// --- Indexing & building AdblockEngine ---
+
+priv fn map_push_index(mut m: Map<str, Vec<u64>>, key: str, idx: u64) {
+    let bucket = m.remove(key) ?? Vec.new<u64>()
+    bucket.push(idx)
+    m.insert(key.clone(), move bucket)
+}
+
+priv fn rule_badfilter_key(r: NetworkRule) -> str {
+    let norm_flags = r.flags & (0xffffffffu32 ^ FLAG_BADFILTER)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u64(norm_flags.to_u64())
+    out.push_byte(58u8)
+    out.push_u64(r.type_mask.to_u64())
+    out.push_byte(58u8)
+    out.push_str(r.pattern)
+    out.push_byte(124u8)
+    let inc: Vec<str> = []
+    for d in r.include_domains { inc.push(d.clone()) }
+    inc.sort()
+    for d in inc {
+        out.push_str(d)
+        out.push_byte(44u8)
+    }
+    out.push_byte(124u8)
+    let exc: Vec<str> = []
+    for d in r.exclude_domains { exc.push(d.clone()) }
+    exc.sort()
+    for d in exc {
+        out.push_str(d)
+        out.push_byte(44u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_simple_css_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    for c in b {
+        if !(slat_core.is_ascii_alnum(c) || c == 45u8 || c == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compile_rule_regex(pattern: str, match_case: bool) -> Option<regex.Matcher> {
+    let full_pat = if match_case { pattern.clone() } else { "(?i)${pattern}" }
+    let opts = regex.CompileOptions {
+        unicode: false,
+        budget: .Runtime,
+    }
+    let m = try {
+        regex.Matcher.compile(full_pat, opts)?
+    } catch {
+        regex.Refused { .. } => return .None,
+    }
+    .Some(move m)
+}
+
+/// Finalizes a `FilterSetBuilder` into an indexed `AdblockEngine`, applying `$badfilter`
+/// cancellations and compiling `/regex/` rules.
+pub fn FilterSetBuilder.build(move builder: FilterSetBuilder) -> AdblockEngine {
+    // 1. Collect all $badfilter signatures
+    let badfilter_keys = Set.new<str>()
+    for r in builder.net_rules {
+        if (r.flags & FLAG_BADFILTER) != 0u32 {
+            let _ = badfilter_keys.insert(rule_badfilter_key(r))
+        }
+    }
+
+    let active_net: Vec<NetworkRule> = []
+    for r in move builder.net_rules {
+        if (r.flags & FLAG_BADFILTER) != 0u32 {
+            continue
+        }
+        if !badfilter_keys.is_empty() && badfilter_keys.contains(rule_badfilter_key(r)) {
+            continue
+        }
+        active_net.push(move r)
+    }
+
+    build_engine_from_parts(move active_net, move builder.cosmetic_rules)
+}
+
+priv fn build_engine_from_parts(
+    move raw_net_rules: Vec<NetworkRule>,
+    move raw_cosmetic_rules: Vec<CosmeticRule>,
+) -> AdblockEngine {
+    let net_rules: Vec<NetworkRule> = []
+    let generichide_rules: Vec<NetworkRule> = []
+    let regex_matchers: Vec<regex.Matcher> = []
+
+    let block_domain_index = Map.new<str, Vec<u64>>()
+    let block_token_index = Map.new<str, Vec<u64>>()
+    let block_unindexed: Vec<u64> = []
+
+    let exc_domain_index = Map.new<str, Vec<u64>>()
+    let exc_token_index = Map.new<str, Vec<u64>>()
+    let exc_unindexed: Vec<u64> = []
+
+    for r in move raw_net_rules {
+        if (r.flags & FLAG_IS_REGEX) != 0u32 {
+            let .Some(m) = compile_rule_regex(r.pattern, (r.flags & FLAG_MATCH_CASE) != 0u32) else {
+                continue
+            }
+            let ridx = regex_matchers.len()
+            regex_matchers.push(move m)
+            r.regex_idx = .Some(ridx)
+        } else {
+            r.regex_idx = .None
+        }
+
+        if (r.flags & FLAG_GENERICHIDE) != 0u32 {
+            generichide_rules.push(move r)
+            continue
+        }
+
+        let idx = net_rules.len()
+        let is_exc = (r.flags & FLAG_EXCEPTION) != 0u32
+        let dom = r.domain_anchor.clone()
+        let tok = r.index_token.clone()
+        net_rules.push(move r)
+
+        if is_exc {
+            if !dom.is_empty() {
+                map_push_index(mut exc_domain_index, dom, idx)
+            } else if !tok.is_empty() {
+                map_push_index(mut exc_token_index, tok, idx)
+            } else {
+                exc_unindexed.push(idx)
+            }
+        } else {
+            if !dom.is_empty() {
+                map_push_index(mut block_domain_index, dom, idx)
+            } else if !tok.is_empty() {
+                map_push_index(mut block_token_index, tok, idx)
+            } else {
+                block_unindexed.push(idx)
+            }
+        }
+    }
+
+    let generic_class_rules = Set.new<str>()
+    let generic_id_rules = Set.new<str>()
+    let generic_hide_selectors: Vec<str> = []
+    let generic_procedural: Vec<str> = []
+    let generic_scriptlets: Vec<str> = []
+    let domain_cosmetic_index = Map.new<str, Vec<u64>>()
+    let negated_or_global_cosmetic: Vec<u64> = []
+
+    for i in 0..raw_cosmetic_rules.len() {
+        let cr = raw_cosmetic_rules[i]
+        let is_generic = !cr.is_exception && cr.include_domains.is_empty() && cr.exclude_domains.is_empty()
+        if is_generic {
+            if cr.is_scriptlet {
+                generic_scriptlets.push(cr.selector.clone())
+            } else if cr.is_procedural {
+                generic_procedural.push(cr.selector.clone())
+            } else {
+                let sb: [u8] = cr.selector
+                if sb.len() >= 2u64 && sb[0u64] == 46u8 && is_simple_css_ident(cr.selector[1..sb.len()]) {
+                    let _ = generic_class_rules.insert(cr.selector[1..sb.len()].clone())
+                } else if sb.len() >= 2u64 && sb[0u64] == 35u8 && is_simple_css_ident(cr.selector[1..sb.len()]) {
+                    let _ = generic_id_rules.insert(cr.selector[1..sb.len()].clone())
+                } else {
+                    generic_hide_selectors.push(cr.selector.clone())
+                }
+            }
+        } else if !cr.include_domains.is_empty() {
+            for d in cr.include_domains {
+                map_push_index(mut domain_cosmetic_index, d, i)
+            }
+        } else {
+            negated_or_global_cosmetic.push(i)
+        }
+    }
+
+    AdblockEngine {
+        net_rules: move net_rules,
+        generichide_rules: move generichide_rules,
+        regex_matchers: move regex_matchers,
+        block_domain_index: move block_domain_index,
+        block_token_index: move block_token_index,
+        block_unindexed: move block_unindexed,
+        exc_domain_index: move exc_domain_index,
+        exc_token_index: move exc_token_index,
+        exc_unindexed: move exc_unindexed,
+        cosmetic_rules: move raw_cosmetic_rules,
+        generic_class_rules: move generic_class_rules,
+        generic_id_rules: move generic_id_rules,
+        generic_hide_selectors: move generic_hide_selectors,
+        generic_procedural: move generic_procedural,
+        generic_scriptlets: move generic_scriptlets,
+        domain_cosmetic_index: move domain_cosmetic_index,
+        negated_or_global_cosmetic: move negated_or_global_cosmetic,
+    }
+}
+
+// --- Pattern matching ---
+
+priv fn is_separator_byte(b: u8) -> bool {
+    !(slat_core.is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 37u8)
+}
+
+priv fn match_segment_at(hay: [u8], pos: u64, pat: [u8], p_from: u64, p_to: u64) -> Option<u64> {
+    let h = pos
+    let hlen = hay.len()
+    let i = p_from
+    while i < p_to {
+        let pc = pat[i]
+        if pc == 94u8 {
+            // '^' separator or EOF
+            if h == hlen {
+                if i + 1u64 == p_to {
+                    return .Some(h)
+                }
+                return .None
+            }
+            if !is_separator_byte(hay[h]) {
+                return .None
+            }
+            h = h + 1u64
+        } else {
+            if h >= hlen || hay[h] != pc {
+                return .None
+            }
+            h = h + 1u64
+        }
+        i = i + 1u64
+    }
+    .Some(h)
+}
+
+priv fn match_segment_at_end(hay: [u8], min_pos: u64, pat: [u8], p_from: u64, p_to: u64) -> bool {
+    let hlen = hay.len()
+    let slen = p_to - p_from
+    if slen == 0u64 {
+        return true
+    }
+    // Case 1: exact length match ending at hlen
+    if hlen >= slen {
+        let start = hlen - slen
+        if start >= min_pos {
+            if match_segment_at(hay, start, pat, p_from, p_to) == .Some(hlen) {
+                return true
+            }
+        }
+    }
+    // Case 2: segment ends with '^' matching EOF (consumes slen - 1 bytes)
+    if pat[p_to - 1u64] == 94u8 && hlen >= slen - 1u64 {
+        let start = hlen - (slen - 1u64)
+        if start >= min_pos {
+            if match_segment_at(hay, start, pat, p_from, p_to) == .Some(hlen) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn match_wildcard(
+    hay: [u8],
+    start: u64,
+    pat: [u8],
+    anchor_start: bool,
+    anchor_end: bool,
+) -> bool {
+    let plen = pat.len()
+    let hlen = hay.len()
+    if plen == 0u64 {
+        return if anchor_start && anchor_end { start == hlen } else { true }
+    }
+
+    // Collect non-empty '*'-separated segments
+    let seg_starts: Vec<u64> = []
+    let seg_ends: Vec<u64> = []
+    let has_leading_star = pat[0u64] == 42u8
+    let has_trailing_star = pat[plen - 1u64] == 42u8
+    let p: u64 = 0u64
+    while p < plen {
+        while p < plen && pat[p] == 42u8 {
+            p = p + 1u64
+        }
+        let s = p
+        while p < plen && pat[p] != 42u8 {
+            p = p + 1u64
+        }
+        if p > s {
+            seg_starts.push(s)
+            seg_ends.push(p)
+        }
+    }
+
+    let nseg = seg_starts.len()
+    let must_start = anchor_start && !has_leading_star
+    let must_end = anchor_end && !has_trailing_star
+
+    if nseg == 0u64 {
+        return true
+    }
+
+    if nseg == 1u64 {
+        let s0 = seg_starts[0u64]
+        let e0 = seg_ends[0u64]
+        if must_start && must_end {
+            return match_segment_at(hay, start, pat, s0, e0) == .Some(hlen)
+        }
+        if must_start {
+            return match_segment_at(hay, start, pat, s0, e0).is_some()
+        }
+        if must_end {
+            return match_segment_at_end(hay, start, pat, s0, e0)
+        }
+        let pos = start
+        while pos <= hlen {
+            if match_segment_at(hay, pos, pat, s0, e0).is_some() {
+                return true
+            }
+            pos = pos + 1u64
+        }
+        return false
+    }
+
+    // Multi-segment linear matching
+    let cursor = start
+    if must_start {
+        let .Some(next_c) = match_segment_at(hay, cursor, pat, seg_starts[0u64], seg_ends[0u64]) else {
+            return false
+        }
+        cursor = next_c
+    } else {
+        let found = false
+        let pos = cursor
+        while pos <= hlen {
+            if match_segment_at(hay, pos, pat, seg_starts[0u64], seg_ends[0u64]) is .Some(next_c) {
+                cursor = next_c
+                found = true
+                break
+            }
+            pos = pos + 1u64
+        }
+        if !found {
+            return false
+        }
+    }
+
+    // Middle segments
+    for si in 1..(nseg - 1u64) {
+        let ss = seg_starts[si]
+        let se = seg_ends[si]
+        let found = false
+        let pos = cursor
+        while pos <= hlen {
+            if match_segment_at(hay, pos, pat, ss, se) is .Some(next_c) {
+                cursor = next_c
+                found = true
+                break
+            }
+            pos = pos + 1u64
+        }
+        if !found {
+            return false
+        }
+    }
+
+    // Final segment
+    let ls = seg_starts[nseg - 1u64]
+    let le = seg_ends[nseg - 1u64]
+    if must_end {
+        return match_segment_at_end(hay, cursor, pat, ls, le)
+    }
+    let pos = cursor
+    while pos <= hlen {
+        if match_segment_at(hay, pos, pat, ls, le).is_some() {
+            return true
+        }
+        pos = pos + 1u64
+    }
+    false
+}
+
+/// Fast extraction of `(host_start, host_end, normalized_host)` from a URL.
+pub fn extract_url_host_span(raw_url: str) -> Option<(u64, u64, str)> {
+    let b: [u8] = raw_url
+    let len = b.len()
+    let scheme_len: u64 = if len >= 8u64 && bytes_eq_ignore_ascii_case(b, 0u64, 8u64, "https://") {
+        8u64
+    } else if len >= 7u64 && bytes_eq_ignore_ascii_case(b, 0u64, 7u64, "http://") {
+        7u64
+    } else if len >= 6u64 && bytes_eq_ignore_ascii_case(b, 0u64, 6u64, "wss://") {
+        6u64
+    } else if len >= 5u64 && bytes_eq_ignore_ascii_case(b, 0u64, 5u64, "ws://") {
+        5u64
+    } else {
+        return .None
+    }
+
+    let auth_end = len
+    for i in scheme_len..len {
+        let c = b[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= scheme_len {
+        return .None
+    }
+
+    // Handle optional userinfo
+    let host_start = scheme_len
+    for i in scheme_len..auth_end {
+        if b[i] == 64u8 {
+            host_start = i + 1u64
+        }
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+
+    let host_end = auth_end
+    if b[host_start] == 91u8 {
+        // IPv6 bracketed
+        for i in (host_start + 1u64)..auth_end {
+            if b[i] == 93u8 {
+                host_end = i + 1u64
+                break
+            }
+        }
+    } else {
+        for i in host_start..auth_end {
+            if b[i] == 58u8 {
+                host_end = i
+                break
+            }
+        }
+    }
+    if host_end <= host_start {
+        return .None
+    }
+
+    let end_trimmed = host_end
+    while end_trimmed > host_start && b[end_trimmed - 1u64] == 46u8 {
+        end_trimmed = end_trimmed - 1u64
+    }
+    if end_trimmed <= host_start {
+        return .None
+    }
+
+    let has_upper = for i in host_start..end_trimmed {
+        if b[i] >= 65u8 && b[i] <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    let host = if !has_upper {
+        raw_url[host_start..end_trimmed].clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(end_trimmed - host_start)
+        for i in host_start..end_trimmed {
+            out.push_byte(slat_core.ascii_lower_byte(b[i]))
+        }
+        out.to_str() ?? ""
+    }
+    .Some((host_start, end_trimmed, move host))
+}
+
+priv fn rule_matches_request(
+    engine: AdblockEngine,
+    rule: NetworkRule,
+    url: str,
+    url_lower: str,
+    host_start: u64,
+    host_end: u64,
+    req_host: str,
+    src_host: str,
+    type_bit: u32,
+    is_tp: bool,
+) -> bool {
+    if (rule.type_mask & type_bit) == 0u32 {
+        return false
+    }
+    if (rule.flags & FLAG_THIRD_PARTY_ONLY) != 0u32 && !is_tp {
+        return false
+    }
+    if (rule.flags & FLAG_FIRST_PARTY_ONLY) != 0u32 && is_tp {
+        return false
+    }
+    if !matches_domain_constraints(src_host, rule.include_domains.view_of(), rule.exclude_domains.view_of()) {
+        return false
+    }
+
+    // Fast path for pure domain anchor `||domain^`
+    if (rule.flags & FLAG_PURE_DOMAIN_MATCH) != 0u32 {
+        return host_matches_domain(req_host, rule.domain_anchor)
+    }
+
+    if (rule.flags & FLAG_IS_REGEX) != 0u32 {
+        let .Some(ridx) = rule.regex_idx else { return false }
+        return regex.is_match(engine.regex_matchers[ridx], url)
+    }
+
+    let hay: [u8] = if (rule.flags & FLAG_MATCH_CASE) != 0u32 { url } else { url_lower }
+    let pat: [u8] = rule.pattern
+    let anchor_right = (rule.flags & FLAG_ANCHOR_RIGHT) != 0u32
+
+    if (rule.flags & FLAG_ANCHOR_DOMAIN) != 0u32 {
+        // Try host_start and every character right after '.' inside [host_start..host_end]
+        if host_start < host_end {
+            if match_wildcard(hay, host_start, pat, true, anchor_right) {
+                return true
+            }
+            for i in host_start..host_end {
+                if hay[i] == 46u8 && i + 1u64 < host_end {
+                    if match_wildcard(hay, i + 1u64, pat, true, anchor_right) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    let anchor_left = (rule.flags & FLAG_ANCHOR_LEFT) != 0u32
+    match_wildcard(hay, 0u64, pat, anchor_left, anchor_right)
+}
+
+/// Scans candidate buckets (domain suffixes, URL tokens, unindexed list) for matching rules.
+/// Returns `(matched_rule_idx, matched_is_important)`.
+priv fn match_rule_group(
+    engine: AdblockEngine,
+    domain_index: Map<str, Vec<u64>>,
+    token_index: Map<str, Vec<u64>>,
+    unindexed: [u64],
+    url: str,
+    url_lower: str,
+    host_start: u64,
+    host_end: u64,
+    req_host: str,
+    src_host: str,
+    type_bit: u32,
+    is_tp: bool,
+    stop_on_first: bool,
+) -> (Option<u64>, bool) {
+    let first_match: Option<u64> = .None
+
+    // 1. Domain-anchor index lookup along dot boundaries of `req_host`
+    if !domain_index.is_empty() && !req_host.is_empty() {
+        let hb: [u8] = req_host
+        let hlen = hb.len()
+        let pos: u64 = 0u64
+        while pos < hlen {
+            let suffix = req_host[pos..hlen]
+            if domain_index.get_view_str(suffix) is .Some(bucket) {
+                for ridx in bucket.view_of() {
+                    let rule = engine.net_rules[ridx]
+                    if rule_matches_request(engine, rule, url, url_lower, host_start, host_end, req_host, src_host, type_bit, is_tp) {
+                        if (rule.flags & FLAG_IMPORTANT) != 0u32 {
+                            return (.Some(ridx), true)
+                        }
+                        if first_match.is_none() {
+                            first_match = .Some(ridx)
+                            if stop_on_first {
+                                return (first_match, false)
+                            }
+                        }
+                    }
+                }
+            }
+            // Advance to next dot
+            let next_dot = hlen
+            for i in pos..hlen {
+                if hb[i] == 46u8 {
+                    next_dot = i + 1u64
+                    break
+                }
+            }
+            pos = next_dot
+        }
+    }
+
+    // 2. Token index lookup over alphanumeric runs in `url_lower`
+    if !token_index.is_empty() {
+        let ub: [u8] = url_lower
+        let ulen = ub.len()
+        let i: u64 = 0u64
+        while i < ulen {
+            if slat_core.is_ascii_alnum(ub[i]) {
+                let s = i
+                while i < ulen && slat_core.is_ascii_alnum(ub[i]) {
+                    i = i + 1u64
+                }
+                if i - s >= 2u64 {
+                    let tok = url_lower[s..i]
+                    if token_index.get_view_str(tok) is .Some(bucket) {
+                        for ridx in bucket.view_of() {
+                            let rule = engine.net_rules[ridx]
+                            if rule_matches_request(engine, rule, url, url_lower, host_start, host_end, req_host, src_host, type_bit, is_tp) {
+                                if (rule.flags & FLAG_IMPORTANT) != 0u32 {
+                                    return (.Some(ridx), true)
+                                }
+                                if first_match.is_none() {
+                                    first_match = .Some(ridx)
+                                    if stop_on_first {
+                                        return (first_match, false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+    }
+
+    // 3. Unindexed fallback rules (wildcards without safe tokens, regex rules)
+    for ridx in unindexed {
+        let rule = engine.net_rules[ridx]
+        if rule_matches_request(engine, rule, url, url_lower, host_start, host_end, req_host, src_host, type_bit, is_tp) {
+            if (rule.flags & FLAG_IMPORTANT) != 0u32 {
+                return (.Some(ridx), true)
+            }
+            if first_match.is_none() {
+                first_match = .Some(ridx)
+                if stop_on_first {
+                    return (first_match, false)
+                }
+            }
+        }
+    }
+
+    (first_match, false)
+}
+
+/// Checks a network request against the indexed engine.
+pub fn AdblockEngine.check_network_request(
+    engine: AdblockEngine,
+    url: str,
+    source_url: str,
+    resource_type: ResourceType,
+) -> BlockDecision {
+    let .Some((host_start, host_end, req_host)) = extract_url_host_span(url) else {
+        return .Allow
+    }
+    let src_host: str = match extract_url_host_span(source_url) {
+        .Some((_s, _e, h)) => move h,
+        .None => req_host.clone(),
+    }
+    let type_bit = resource_type.bit_mask()
+    let is_tp = is_third_party_host(req_host, src_host)
+    let url_lower = slat_core.to_ascii_lower(url)
+
+    let (block_idx_opt, is_important) = match_rule_group(
+        engine,
+        engine.block_domain_index,
+        engine.block_token_index,
+        engine.block_unindexed.view_of(),
+        url,
+        url_lower,
+        host_start,
+        host_end,
+        req_host,
+        src_host,
+        type_bit,
+        is_tp,
+        false,
+    )
+
+    let .Some(bidx) = block_idx_opt else { return .Allow }
+
+    if is_important {
+        return .Block { rule: .Some(engine.net_rules[bidx].raw.clone()) }
+    }
+
+    // Check exception rules (`@@`)
+    let (exc_idx_opt, _exc_imp) = match_rule_group(
+        engine,
+        engine.exc_domain_index,
+        engine.exc_token_index,
+        engine.exc_unindexed.view_of(),
+        url,
+        url_lower,
+        host_start,
+        host_end,
+        req_host,
+        src_host,
+        type_bit,
+        is_tp,
+        true,
+    )
+
+    if exc_idx_opt.is_some() {
+        return .Allow
+    }
+
+    .Block { rule: .Some(engine.net_rules[bidx].raw.clone()) }
+}
+
+// --- Cosmetic lookup ---
+
+priv fn check_generichide(engine: AdblockEngine, url: str, url_lower: str, host_start: u64, host_end: u64, host: str) -> bool {
+    for rule in engine.generichide_rules {
+        if rule_matches_request(engine, rule, url, url_lower, host_start, host_end, host, host, TYPE_DOCUMENT, false) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates cosmetic hiding rules, exceptions, procedural actions, and scriptlets for `url`.
+pub fn AdblockEngine.url_cosmetic_resources(engine: AdblockEngine, url: str) -> CosmeticResources {
+    let .Some((host_start, host_end, host)) = extract_url_host_span(url) else {
+        return CosmeticResources.default()
+    }
+    let url_lower = slat_core.to_ascii_lower(url)
+    let generichide = check_generichide(engine, url, url_lower, host_start, host_end, host)
+
+    let exception_set = Set.new<str>()
+    let scriptlet_exc = Set.new<str>()
+    let hide_set = Set.new<str>()
+    let proc_set = Set.new<str>()
+    let script_set = Set.new<str>()
+
+    // Gather candidate domain-scoped & negated/global cosmetic rules
+    let candidate_indices: Vec<u64> = []
+    let seen_idx = Set.new<u64>()
+
+    // Walk host suffixes in `domain_cosmetic_index`
+    if !engine.domain_cosmetic_index.is_empty() && !host.is_empty() {
+        let hb: [u8] = host
+        let hlen = hb.len()
+        let pos: u64 = 0u64
+        while pos < hlen {
+            let suffix = host[pos..hlen]
+            if engine.domain_cosmetic_index.get_view_str(suffix) is .Some(bucket) {
+                for ci in bucket.view_of() {
+                    if seen_idx.insert(ci) {
+                        candidate_indices.push(ci)
+                    }
+                }
+            }
+            let next_dot = hlen
+            for i in pos..hlen {
+                if hb[i] == 46u8 {
+                    next_dot = i + 1u64
+                    break
+                }
+            }
+            pos = next_dot
+        }
+    }
+
+    for ci in engine.negated_or_global_cosmetic {
+        if seen_idx.insert(ci) {
+            candidate_indices.push(ci)
+        }
+    }
+
+    // Pass 1: collect all matching exceptions (`#@#`)
+    for ci in candidate_indices {
+        let cr = engine.cosmetic_rules[ci]
+        if cr.is_exception && matches_domain_constraints(host, cr.include_domains.view_of(), cr.exclude_domains.view_of()) {
+            if cr.is_scriptlet {
+                let _ = scriptlet_exc.insert(cr.selector.clone())
+            } else {
+                let _ = exception_set.insert(cr.selector.clone())
+            }
+        }
+    }
+
+    // Pass 2: collect generic non-class/id selectors (unless generichide)
+    if !generichide {
+        for sel in engine.generic_hide_selectors {
+            if !exception_set.contains(sel) {
+                let _ = hide_set.insert(sel.clone())
+            }
+        }
+        for sel in engine.generic_procedural {
+            if !exception_set.contains(sel) {
+                let _ = proc_set.insert(sel.clone())
+            }
+        }
+        for sc in engine.generic_scriptlets {
+            if !scriptlet_exc.contains(sc) {
+                let _ = script_set.insert(sc.clone())
+            }
+        }
+    }
+
+    // Pass 3: collect domain-specific and negated-domain cosmetic rules
+    for ci in candidate_indices {
+        let cr = engine.cosmetic_rules[ci]
+        if cr.is_exception {
+            continue
+        }
+        // Negated-only rules (empty include_domains) count as generic under generichide
+        if generichide && cr.include_domains.is_empty() {
+            continue
+        }
+        if matches_domain_constraints(host, cr.include_domains.view_of(), cr.exclude_domains.view_of()) {
+            if cr.is_scriptlet {
+                if !scriptlet_exc.contains(cr.selector) {
+                    let _ = script_set.insert(cr.selector.clone())
+                }
+            } else if cr.is_procedural {
+                if !exception_set.contains(cr.selector) {
+                    let _ = proc_set.insert(cr.selector.clone())
+                }
+            } else {
+                if !exception_set.contains(cr.selector) {
+                    let _ = hide_set.insert(cr.selector.clone())
+                }
+            }
+        }
+    }
+
+    let hide_selectors: Vec<str> = []
+    for s in hide_set.items_view() { hide_selectors.push(s.clone()) }
+    hide_selectors.sort()
+
+    let exceptions: Vec<str> = []
+    for s in exception_set.items_view() { exceptions.push(s.clone()) }
+    exceptions.sort()
+
+    let procedural_actions: Vec<str> = []
+    for s in proc_set.items_view() { procedural_actions.push(s.clone()) }
+    procedural_actions.sort()
+
+    let scripts: Vec<str> = []
+    for s in script_set.items_view() { scripts.push(s.clone()) }
+    scripts.sort()
+
+    let injected_script = build_injected_script(scripts.view_of())
+    let stylesheet = build_hide_stylesheet(hide_selectors.view_of())
+
+    CosmeticResources {
+        hide_selectors: move hide_selectors,
+        stylesheet: move stylesheet,
+        exceptions: move exceptions,
+        procedural_actions: move procedural_actions,
+        injected_script: move injected_script,
+        generichide,
+    }
+}
+
+priv fn build_injected_script(scriptlets: [str]) -> str {
+    if scriptlets.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(scriptlets.len() * 48u64)
+    for i in 0..scriptlets.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str("// slat-scriptlet: ")
+        out.push_str(scriptlets[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Resolves generic class/id cosmetic hiding selectors for DOM classes and IDs,
+/// excluding any selectors listed in `exceptions`.
+pub fn AdblockEngine.hidden_class_id_selectors(
+    engine: AdblockEngine,
+    classes: [str],
+    ids: [str],
+    exceptions: [str],
+) -> Vec<str> {
+    let exc_set = Set.new<str>()
+    for e in exceptions {
+        let _ = exc_set.insert(e.clone())
+    }
+    let out_set = Set.new<str>()
+    for cls in classes {
+        if engine.generic_class_rules.contains(cls) {
+            let sel = ".${cls}"
+            if !exc_set.contains(sel) {
+                let _ = out_set.insert(move sel)
+            }
+        }
+    }
+    for id in ids {
+        if engine.generic_id_rules.contains(id) {
+            let sel = "#${id}"
+            if !exc_set.contains(sel) {
+                let _ = out_set.insert(move sel)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for s in out_set.items_view() {
+        out.push(s.clone())
+    }
+    out.sort()
+    move out
+}
+
+/// Formats CSS hiding selectors into a combined stylesheet string.
+pub fn build_hide_stylesheet(selectors: [str]) -> str {
+    if selectors.is_empty() {
+        return ""
+    }
+    let suffix = " { display: none !important; }"
+    let cap: u64 = 0u64
+    for s in selectors {
+        cap = cap + s.len() + suffix.len() + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..selectors.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str(selectors[i])
+        out.push_str(suffix)
+    }
+    out.to_str() ?? ""
+}
+
+// --- Binary snapshot format (`filters.bdat`, magic "SLATBDAT", v1, FNV-1a 64-bit) ---
+
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for b in data {
+        hash = hash ^ b.to_u64()
+        hash = hash * 0x100000001b3u64
+    }
+    hash
+}
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn push_str_vec(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_u32_le(xs.len().to_u32())
+    for s in xs {
+        push_len_str(mut out, s)
+    }
+}
+
+priv fn read_u8_checked(data: [u8], mut cur: u64) -> u8 fails { PrivacyError } {
+    if cur >= data.len() {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let v = data[cur]
+    cur = cur + 1u64
+    v
+}
+
+priv fn read_u32_checked(data: [u8], mut cur: u64) -> u32 fails { PrivacyError } {
+    if cur + 4u64 > data.len() {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let v = std.bytes.load_u32_le(data, cur)
+    cur = cur + 4u64
+    v
+}
+
+priv fn read_len_str_checked(data: [u8], mut cur: u64) -> str fails { PrivacyError } {
+    let slen = read_u32_checked(data, mut cur)?.to_u64()
+    if cur + slen > data.len() {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let s = try {
+        std.bytes.to_str(data[cur..(cur + slen)])?
+    } catch {
+        std.Malformed { .. } => fail PrivacyError.SnapshotDeserialize,
+    }
+    cur = cur + slen
+    move s
+}
+
+priv fn read_str_vec_checked(data: [u8], mut cur: u64) -> Vec<str> fails { PrivacyError } {
+    let count = read_u32_checked(data, mut cur)?.to_u64()
+    if count > 1000000u64 {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let out = Vec.with_capacity<str>(count)
+    for _i in 0..count {
+        out.push(read_len_str_checked(data, mut cur)?)
+    }
+    move out
+}
+
+priv fn serialize_net_rule(mut payload: std.bytes.Bytes, r: NetworkRule) {
+    payload.push_u32_le(r.flags)
+    payload.push_u32_le(r.type_mask)
+    push_len_str(mut payload, r.pattern)
+    push_len_str(mut payload, r.raw)
+    push_len_str(mut payload, r.domain_anchor)
+    push_len_str(mut payload, r.index_token)
+    push_str_vec(mut payload, r.include_domains.view_of())
+    push_str_vec(mut payload, r.exclude_domains.view_of())
+}
+
+/// Serializes the compiled engine into the binary `filters.bdat` snapshot format.
+pub fn AdblockEngine.serialize_snapshot(engine: AdblockEngine) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(2048u64)
+
+    let total_net = engine.net_rules.len() + engine.generichide_rules.len()
+    payload.push_u32_le(total_net.to_u32())
+    for r in engine.net_rules {
+        serialize_net_rule(mut payload, r)
+    }
+    for r in engine.generichide_rules {
+        serialize_net_rule(mut payload, r)
+    }
+
+    payload.push_u32_le(engine.cosmetic_rules.len().to_u32())
+    for cr in engine.cosmetic_rules {
+        let cf: u8 = (if cr.is_exception { 1u8 } else { 0u8 })
+            | (if cr.is_scriptlet { 2u8 } else { 0u8 })
+            | (if cr.is_procedural { 4u8 } else { 0u8 })
+        payload.push_byte(cf)
+        push_len_str(mut payload, cr.selector)
+        push_str_vec(mut payload, cr.include_domains.view_of())
+        push_str_vec(mut payload, cr.exclude_domains.view_of())
+    }
+
+    let checksum = fnv1a_64(payload.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(20u64 + payload.len())
+    out.push_str(SNAPSHOT_MAGIC)
+    out.push_u32_le(SNAPSHOT_VERSION)
+    out.push_u64_le(checksum)
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deserializes a binary `filters.bdat` snapshot, verifying magic, version, FNV-1a checksum,
+/// and payload bounds.
+pub fn AdblockEngine.deserialize_snapshot(bytes: [u8]) -> AdblockEngine fails { PrivacyError } {
+    if bytes.len() < 20u64 {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    if !std.bytes.eq(bytes[0..8u64], SNAPSHOT_MAGIC) {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let version = std.bytes.load_u32_le(bytes, 8u64)
+    if version != SNAPSHOT_VERSION {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let expected_checksum = std.bytes.load_u64_le(bytes, 12u64)
+    let actual_checksum = fnv1a_64(bytes[20..bytes.len()])
+    if actual_checksum != expected_checksum {
+        fail PrivacyError.SnapshotDeserialize
+    }
+
+    let cur: u64 = 20u64
+    let net_count = read_u32_checked(bytes, mut cur)?.to_u64()
+    if net_count > 5000000u64 {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let net_rules = Vec.with_capacity<NetworkRule>(net_count)
+    for _i in 0..net_count {
+        let flags = read_u32_checked(bytes, mut cur)?
+        let type_mask = read_u32_checked(bytes, mut cur)?
+        let pattern = read_len_str_checked(bytes, mut cur)?
+        let raw = read_len_str_checked(bytes, mut cur)?
+        let domain_anchor = read_len_str_checked(bytes, mut cur)?
+        let index_token = read_len_str_checked(bytes, mut cur)?
+        let include_domains = read_str_vec_checked(bytes, mut cur)?
+        let exclude_domains = read_str_vec_checked(bytes, mut cur)?
+        net_rules.push(NetworkRule {
+            flags,
+            type_mask,
+            pattern: move pattern,
+            raw: move raw,
+            domain_anchor: move domain_anchor,
+            index_token: move index_token,
+            include_domains: move include_domains,
+            exclude_domains: move exclude_domains,
+            regex_idx: .None,
+        })
+    }
+
+    let cos_count = read_u32_checked(bytes, mut cur)?.to_u64()
+    if cos_count > 5000000u64 {
+        fail PrivacyError.SnapshotDeserialize
+    }
+    let cosmetic_rules = Vec.with_capacity<CosmeticRule>(cos_count)
+    for _i in 0..cos_count {
+        let cf = read_u8_checked(bytes, mut cur)?
+        let selector = read_len_str_checked(bytes, mut cur)?
+        let include_domains = read_str_vec_checked(bytes, mut cur)?
+        let exclude_domains = read_str_vec_checked(bytes, mut cur)?
+        cosmetic_rules.push(CosmeticRule {
+            is_exception: (cf & 1u8) != 0u8,
+            is_scriptlet: (cf & 2u8) != 0u8,
+            is_procedural: (cf & 4u8) != 0u8,
+            selector: move selector,
+            include_domains: move include_domains,
+            exclude_domains: move exclude_domains,
+        })
+    }
+
+    if cur != bytes.len() {
+        fail PrivacyError.SnapshotDeserialize
+    }
+
+    build_engine_from_parts(move net_rules, move cosmetic_rules)
+}

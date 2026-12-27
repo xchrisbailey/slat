@@ -1,0 +1,193 @@
+namespace slat_privacy
+
+@derive(Eq, Show)
+priv struct InFlightUpgrade {
+    original_http_url: str
+    upgraded_https_url: str
+    host: str
+}
+
+/// Session-scoped HTTPS-First navigation policy.
+///
+/// Upgrades `http://` main-frame navigations to `https://`, exempting local/private
+/// development hosts and IP ranges. If an upgraded navigation fails before committing
+/// (`on_load_error`), records a session-scoped HTTP fallback exception for that host and
+/// returns the original `http://` URL.
+pub struct HttpsFirstPolicy {
+    in_flight: Map<slat_core.SlatId, InFlightUpgrade>
+    fallback_hosts: Set<str>
+}
+
+pub fn HttpsFirstPolicy.new() -> HttpsFirstPolicy {
+    HttpsFirstPolicy {
+        in_flight: Map.new<slat_core.SlatId, InFlightUpgrade>(),
+        fallback_hosts: Set.new<str>(),
+    }
+}
+
+/// Evaluates a main-frame navigation URL for `slat_id`.
+///
+/// Returns `.Some(upgraded_https_url)` if `raw_url` is an `http://` URL for a non-exempt
+/// host without a session fallback exception. Returns `.None` if no upgrade applies.
+pub fn HttpsFirstPolicy.upgrade_main_frame(
+    mut policy: HttpsFirstPolicy,
+    slat_id: slat_core.SlatId,
+    raw_url: str,
+) -> Option<str> {
+    let trimmed = trim_c0_space(raw_url)
+    if trimmed.len() < 7u64 || !starts_with_ignore_ascii_case(trimmed, "http://") {
+        return .None
+    }
+    let .Some(parsed) = parse_url(raw_url) else { return .None }
+    if parsed.scheme != "http" {
+        return .None
+    }
+    if is_exempt_parsed(parsed) {
+        return .None
+    }
+    if parsed.host_str.is_empty() {
+        return .None
+    }
+    let host_key = normalize_host_str(parsed.host_str)
+    if policy.fallback_hosts.contains(host_key) {
+        return .None
+    }
+
+    parsed.scheme = "https"
+    if parsed.port == .Some(443u16) {
+        parsed.port = .None
+    }
+    let upgraded_https_url = parsed.to_str()
+
+    policy.in_flight.insert(
+        slat_id,
+        InFlightUpgrade {
+            original_http_url: raw_url.clone(),
+            upgraded_https_url: upgraded_https_url.clone(),
+            host: move host_key,
+        },
+    )
+
+    .Some(move upgraded_https_url)
+}
+
+/// Handles a main-frame load failure (`on_load_error`) for `slat_id`.
+///
+/// If `slat_id` has an active in-flight HTTPS upgrade matching `failed_url` (an `https://`
+/// URL for the upgraded target or host), records a session-scoped HTTP fallback exception
+/// for that host, clears the in-flight entry, and returns the original `http://` URL.
+pub fn HttpsFirstPolicy.on_load_error(
+    mut policy: HttpsFirstPolicy,
+    slat_id: slat_core.SlatId,
+    failed_url: str,
+) -> Option<str> {
+    let matches_upgrade = match policy.in_flight.get_view(slat_id) {
+        .Some(entry) => {
+            match (parse_url(failed_url), parse_url(entry.upgraded_https_url)) {
+                (.Some(failed), .Some(upgraded)) => {
+                    failed.scheme == "https"
+                        && (failed == upgraded
+                            || (!failed.host_str.is_empty()
+                                && normalize_host_str(failed.host_str) == entry.host))
+                },
+                _ => failed_url == entry.upgraded_https_url,
+            }
+        },
+        .None => return .None,
+    }
+
+    if !matches_upgrade {
+        return .None
+    }
+
+    let .Some(entry) = policy.in_flight.remove(slat_id) else { return .None }
+    let _ = policy.fallback_hosts.insert(entry.host)
+    .Some(entry.original_http_url)
+}
+
+/// Clears any in-flight upgrade state for `slat_id` once a navigation commits.
+pub fn HttpsFirstPolicy.on_load_committed(mut policy: HttpsFirstPolicy, slat_id: slat_core.SlatId) {
+    let _ = policy.in_flight.remove(slat_id)
+}
+
+/// Returns `true` if `slat_id` currently has an in-flight HTTPS upgrade.
+pub fn HttpsFirstPolicy.is_in_flight(policy: HttpsFirstPolicy, slat_id: slat_core.SlatId) -> bool {
+    policy.in_flight.contains(slat_id)
+}
+
+/// Returns `true` if `host` currently has a session-scoped HTTP fallback exception.
+pub fn HttpsFirstPolicy.is_fallback_host(policy: HttpsFirstPolicy, host: str) -> bool {
+    let key = normalize_host_str(host)
+    policy.fallback_hosts.contains(key)
+}
+
+/// Returns `true` if `raw_url` targets an exempt local/private/development host or IP.
+pub fn HttpsFirstPolicy.is_exempt_url(raw_url: str) -> bool {
+    match parse_url(raw_url) {
+        .Some(parsed) => is_exempt_parsed(parsed),
+        .None => false,
+    }
+}
+
+priv fn is_exempt_parsed(url: ParsedUrl) -> bool {
+    match url.host {
+        .Domain(domain) => is_exempt_domain(domain),
+        .Ipv4(ip) => is_exempt_ipv4(ip),
+        .Ipv6(s0, s1, s2, s3, s4, s5, s6, s7) => is_exempt_ipv6(s0, s1, s2, s3, s4, s5, s6, s7),
+        .None => true,
+    }
+}
+
+priv fn is_exempt_domain(domain: str) -> bool {
+    let normalized = normalize_host_str(domain)
+    normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".test")
+}
+
+priv fn is_exempt_ipv4(ip: u32) -> bool {
+    let a = (ip >> 24u32) & 255u32
+    let b = (ip >> 16u32) & 255u32
+    // 127.0.0.0/8 loopback
+    if a == 127u32 { return true }
+    // 10.0.0.0/8 private
+    if a == 10u32 { return true }
+    // 172.16.0.0/12 private
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    // 192.168.0.0/16 private
+    if a == 192u32 && b == 168u32 { return true }
+    // 169.254.0.0/16 link-local
+    if a == 169u32 && b == 254u32 { return true }
+    false
+}
+
+priv fn is_exempt_ipv6(
+    s0: u16,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    s4: u16,
+    s5: u16,
+    s6: u16,
+    s7: u16,
+) -> bool {
+    // ::1 loopback
+    if s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16
+        && s4 == 0u16 && s5 == 0u16 && s6 == 0u16 && s7 == 1u16
+    {
+        return true
+    }
+    // fe80::/10 link-local
+    let is_link_local = (s0 & 0xffc0u16) == 0xfe80u16
+    // fc00::/7 unique local address (ULA)
+    let is_ula = (s0 & 0xfe00u16) == 0xfc00u16
+    if is_link_local || is_ula {
+        return true
+    }
+    // ::ffff:a.b.c.d IPv4-mapped IPv6
+    if s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0xffffu16 {
+        let mapped = (s6.to_u32() << 16u32) | s7.to_u32()
+        return is_exempt_ipv4(mapped)
+    }
+    false
+}

@@ -1,0 +1,482 @@
+namespace slat_privacy
+
+/// Returns `true` if the byte slice `name[from..to]` matches `utm_*` or one of the 22 known
+/// tracking query parameter names (ASCII case-insensitive).
+pub fn is_tracking_param_bytes(name: [u8], from: u64, to: u64) -> bool {
+    if to < from || to > name.len() {
+        return false
+    }
+    let n = to - from
+    if n >= 4u64
+        && slat_core.ascii_lower_byte(name[from]) == 117u8 // 'u'
+        && slat_core.ascii_lower_byte(name[from + 1u64]) == 116u8 // 't'
+        && slat_core.ascii_lower_byte(name[from + 2u64]) == 109u8 // 'm'
+        && name[from + 3u64] == 95u8 // '_'
+    {
+        return true
+    }
+    if n == 2u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "si")
+    }
+    if n == 4u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "igsh")
+    }
+    if n == 5u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "gclid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "dclid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "yclid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "_hsmi")
+            || bytes_eq_ignore_ascii_case(name, from, to, "s_cid")
+    }
+    if n == 6u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "fbclid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "gbraid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "wbraid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "mc_cid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "mc_eid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "igshid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "_hsenc")
+            || bytes_eq_ignore_ascii_case(name, from, to, "twclid")
+    }
+    if n == 7u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "msclkid")
+            || bytes_eq_ignore_ascii_case(name, from, to, "mkt_tok")
+            || bytes_eq_ignore_ascii_case(name, from, to, "vero_id")
+    }
+    if n == 8u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "wickedid")
+    }
+    if n == 10u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "oly_enc_id")
+            || bytes_eq_ignore_ascii_case(name, from, to, "rb_clickid")
+    }
+    if n == 11u64 {
+        return bytes_eq_ignore_ascii_case(name, from, to, "oly_anon_id")
+    }
+    false
+}
+
+/// Returns `true` if `name` is a known tracking query parameter (ASCII case-insensitive).
+pub fn is_tracking_param(name: str) -> bool {
+    let b: [u8] = name
+    is_tracking_param_bytes(b, 0u64, b.len())
+}
+
+priv fn form_url_decode(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = bytes[i]
+        if c == 43u8 {
+            // '+' -> ' '
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if c == 37u8 && i + 2u64 < to {
+            if hex_val(bytes[i + 1u64]) is .Some(hi) {
+                if hex_val(bytes[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+            out.push_byte(c)
+            i = i + 1u64
+        } else {
+            out.push_byte(c)
+            i = i + 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_form_url_encoded(mut out: std.bytes.Bytes, raw: [u8]) {
+    let hex: [u8] = "0123456789ABCDEF"
+    for b in raw {
+        if b == 32u8 {
+            out.push_byte(43u8) // '+'
+        } else if slat_core.is_ascii_alnum(b) || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+}
+
+priv fn strip_tracking_params_url_fallback(raw_url: str) -> Option<str> {
+    let .Some(parsed) = parse_url(raw_url) else { return .None }
+    if !parsed.is_http {
+        return .None
+    }
+    let .Some(query_str) = parsed.query else { return .None }
+
+    let qb: [u8] = query_str
+    let qlen = qb.len()
+    let kept_keys: Vec<Vec<u8>> = []
+    let kept_vals: Vec<Vec<u8>> = []
+    let orig_count: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos <= qlen {
+        let seg_end = pos
+        let eq_pos = qlen
+        while seg_end < qlen && qb[seg_end] != 38u8 {
+            if qb[seg_end] == 61u8 && eq_pos == qlen {
+                eq_pos = seg_end
+            }
+            seg_end = seg_end + 1u64
+        }
+        if seg_end > pos {
+            orig_count = orig_count + 1u64
+            let key_end = if eq_pos < seg_end { eq_pos } else { seg_end }
+            let dk = form_url_decode(qb, pos, key_end)
+            if !is_tracking_param_bytes(dk.view_of(), 0u64, dk.len()) {
+                let dv: Vec<u8> = if eq_pos < seg_end {
+                    form_url_decode(qb, eq_pos + 1u64, seg_end)
+                } else {
+                    []
+                }
+                kept_keys.push(move dk)
+                kept_vals.push(move dv)
+            }
+        }
+        if seg_end >= qlen {
+            break
+        }
+        pos = seg_end + 1u64
+    }
+
+    if kept_keys.len() == orig_count {
+        return .None
+    }
+
+    if kept_keys.is_empty() {
+        parsed.query = .None
+    } else {
+        let qout = std.bytes.Bytes.with_capacity(qlen)
+        for i in 0..kept_keys.len() {
+            if i > 0u64 {
+                qout.push_byte(38u8) // '&'
+            }
+            push_form_url_encoded(mut qout, kept_keys[i].view_of())
+            qout.push_byte(61u8) // '='
+            push_form_url_encoded(mut qout, kept_vals[i].view_of())
+        }
+        parsed.query = .Some(qout.to_str() ?? "")
+    }
+    .Some(parsed.to_str())
+}
+
+/// Strips known tracking query parameters from `raw_url` while keeping functional query
+/// parameters and any URL fragment intact. Returns `.None` when nothing changed or `raw_url` is
+/// not an HTTP(S) URL.
+pub fn strip_tracking_params(raw_url: str) -> Option<str> {
+    let bytes: [u8] = raw_url
+    let len = bytes.len()
+
+    let scheme_len: u64 = if len >= 8u64 && bytes_eq_ignore_ascii_case(bytes, 0u64, 8u64, "https://") {
+        8u64
+    } else if len >= 7u64 && bytes_eq_ignore_ascii_case(bytes, 0u64, 7u64, "http://") {
+        7u64
+    } else {
+        return .None
+    }
+
+    let q_pos = len
+    let hash_pos = len
+    for idx in scheme_len..len {
+        let b = bytes[idx]
+        if b == 63u8 && q_pos == len {
+            q_pos = idx
+        } else if b == 35u8 {
+            hash_pos = idx
+            break
+        }
+    }
+    if q_pos == len || q_pos <= scheme_len {
+        return .None
+    }
+
+    let q_start = q_pos + 1u64
+    let q_end = hash_pos
+
+    // Zero-allocation fast scan: bail out immediately if no tracking param is present.
+    // Fall back to full URL decoding if any parameter key contains '%' or '+'.
+    let any_stripped = false
+    let pos = q_start
+    while pos <= q_end {
+        let seg_end = pos
+        let eq_pos = q_end
+        let key_needs_decode = false
+        while seg_end < q_end && bytes[seg_end] != 38u8 {
+            let b = bytes[seg_end]
+            if b == 61u8 && eq_pos == q_end {
+                eq_pos = seg_end
+            } else if eq_pos == q_end && (b == 37u8 || b == 43u8) {
+                key_needs_decode = true
+            }
+            seg_end = seg_end + 1u64
+        }
+        if key_needs_decode {
+            return strip_tracking_params_url_fallback(raw_url)
+        }
+        let key_end = if eq_pos < seg_end { eq_pos } else { seg_end }
+        if seg_end > pos && is_tracking_param_bytes(bytes, pos, key_end) {
+            any_stripped = true
+            break
+        }
+        if seg_end >= q_end {
+            break
+        }
+        pos = seg_end + 1u64
+    }
+    if !any_stripped {
+        return .None
+    }
+
+    // Second pass: rebuild directly into `Bytes` (all split points are ASCII bytes).
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(bytes[0..q_pos])
+    let wrote_query = false
+    let pos2 = q_start
+    while pos2 <= q_end {
+        let seg_end = pos2
+        let eq_pos = q_end
+        let key_needs_decode = false
+        while seg_end < q_end && bytes[seg_end] != 38u8 {
+            let b = bytes[seg_end]
+            if b == 61u8 && eq_pos == q_end {
+                eq_pos = seg_end
+            } else if eq_pos == q_end && (b == 37u8 || b == 43u8) {
+                key_needs_decode = true
+            }
+            seg_end = seg_end + 1u64
+        }
+        if key_needs_decode {
+            return strip_tracking_params_url_fallback(raw_url)
+        }
+        let key_end = if eq_pos < seg_end { eq_pos } else { seg_end }
+        if seg_end > pos2 && !is_tracking_param_bytes(bytes, pos2, key_end) {
+            out.push_byte(if wrote_query { 38u8 } else { 63u8 })
+            out.push_bytes(bytes[pos2..seg_end])
+            wrote_query = true
+        }
+        if seg_end >= q_end {
+            break
+        }
+        pos2 = seg_end + 1u64
+    }
+    if hash_pos < len {
+        out.push_bytes(bytes[hash_pos..len])
+    }
+    .Some(out.to_str() ?? "")
+}
+
+@derive(Copy)
+priv struct FastHttpOrigin {
+    is_https: bool
+    scheme_is_lower: bool
+    host_start: u64
+    host_end: u64
+    host_has_upper: bool
+    port: Option<u16>
+    auth_end: u64
+}
+
+/// Zero-allocation fast-path parser for canonical ASCII `http://` / `https://` DNS origins.
+priv fn parse_fast_http_origin(raw: str) -> Option<FastHttpOrigin> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let is_https = false
+    let scheme_len: u64 = 0u64
+    let scheme_is_lower = false
+
+    if len >= 8u64 && bytes_eq_ignore_ascii_case(bytes, 0u64, 8u64, "https://") {
+        is_https = true
+        scheme_len = 8u64
+        scheme_is_lower = std.bytes.eq(bytes[0..8u64], "https://")
+    } else if len >= 7u64 && bytes_eq_ignore_ascii_case(bytes, 0u64, 7u64, "http://") {
+        is_https = false
+        scheme_len = 7u64
+        scheme_is_lower = std.bytes.eq(bytes[0..7u64], "http://")
+    } else {
+        return .None
+    }
+
+    let auth_end = len
+    let colon_pos: Option<u64> = .None
+    let host_has_upper = false
+    let last_dot: Option<u64> = .None
+
+    for i in scheme_len..len {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        } else if b == 58u8 {
+            if colon_pos.is_some() {
+                return .None
+            }
+            colon_pos = .Some(i)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 {
+            // valid lowercase / digit / hyphen
+        } else if b >= 65u8 && b <= 90u8 {
+            if colon_pos.is_none() {
+                host_has_upper = true
+            } else {
+                return .None
+            }
+        } else if b == 46u8 {
+            if colon_pos.is_some() {
+                return .None
+            }
+            last_dot = .Some(i)
+        } else {
+            return .None
+        }
+    }
+
+    let host_end = colon_pos ?? auth_end
+    if host_end <= scheme_len {
+        return .None
+    }
+    let last_label_start: u64 = match last_dot {
+        .Some(dot) => {
+            if dot + 1u64 < host_end {
+                dot + 1u64
+            } else {
+                return .None
+            }
+        },
+        .None => scheme_len,
+    }
+    if !is_ascii_alpha(bytes[last_label_start]) {
+        return .None
+    }
+
+    let port: Option<u16> = match colon_pos {
+        .Some(cpos) => {
+            let p_start = cpos + 1u64
+            let p_len = auth_end - p_start
+            if p_len == 0u64 || bytes[p_start] == 48u8 || p_len > 5u64 {
+                return .None
+            }
+            let p: u32 = 0u32
+            for j in p_start..auth_end {
+                let b = bytes[j]
+                if !is_ascii_digit(b) {
+                    return .None
+                }
+                p = p * 10u32 + (b - 48u8).to_u32()
+            }
+            if p > 65535u32 {
+                return .None
+            }
+            let p16 = p.to_u16()
+            if (is_https && p16 == 443u16) || (!is_https && p16 == 80u16) {
+                return .None
+            }
+            .Some(p16)
+        },
+        .None => .None,
+    }
+
+    .Some(FastHttpOrigin {
+        is_https,
+        scheme_is_lower,
+        host_start: scheme_len,
+        host_end,
+        host_has_upper,
+        port,
+        auth_end,
+    })
+}
+
+/// Reference fallback implementation of `hardened_referrer` using full `parse_url`.
+pub fn hardened_referrer_url_fallback(request_url: str, trimmed: str) -> Option<str> {
+    let .Some(req) = parse_url(request_url) else { return .Some("") }
+    let .Some(ref_url) = parse_url(trimmed) else { return .Some("") }
+
+    if ref_url.scheme == "https" && req.scheme == "http" {
+        return .Some("")
+    }
+
+    if ParsedUrl.same_origin(req, ref_url) {
+        return .None
+    }
+
+    if !ref_url.is_http {
+        return .Some("")
+    }
+
+    if ref_url.host_str.is_empty() {
+        return .Some("")
+    }
+
+    let origin_ref = match ref_url.port {
+        .Some(p) => "${ref_url.scheme}://${ref_url.host_str}:${p}/",
+        .None => "${ref_url.scheme}://${ref_url.host_str}/",
+    }
+    if origin_ref == trimmed {
+        .None
+    } else {
+        .Some(move origin_ref)
+    }
+}
+
+/// Applies strict-origin cross-origin referrer hardening and HTTPS->HTTP downgrade clearing.
+///
+/// Returns `.Some(updated_referrer)` only when the outgoing `referrer_url` must be replaced
+/// (with `""` meaning clear completely). Returns `.None` for same-origin requests or empty referrers.
+pub fn hardened_referrer(request_url: str, referrer_url: str) -> Option<str> {
+    let trimmed = referrer_url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    if parse_fast_http_origin(request_url) is .Some(req) {
+        if parse_fast_http_origin(trimmed) is .Some(ref_o) {
+            if ref_o.is_https && !req.is_https {
+                return .Some("")
+            }
+            let req_b: [u8] = request_url
+            let ref_b: [u8] = trimmed
+            let same_host = bytes_eq_ignore_ascii_case(
+                ref_b,
+                ref_o.host_start,
+                ref_o.host_end,
+                req_b[req.host_start..req.host_end],
+            )
+            if ref_o.is_https == req.is_https && ref_o.port == req.port && same_host {
+                return .None
+            }
+            if ref_o.scheme_is_lower
+                && !ref_o.host_has_upper
+                && ref_b.len() == ref_o.auth_end + 1u64
+                && ref_b[ref_o.auth_end] == 47u8
+            {
+                return .None
+            }
+            let scheme = if ref_o.is_https { "https://" } else { "http://" }
+            let out = std.bytes.Bytes.with_capacity(scheme.len() + (ref_o.host_end - ref_o.host_start) + 7u64)
+            out.push_str(scheme)
+            if ref_o.host_has_upper {
+                for i in ref_o.host_start..ref_o.host_end {
+                    out.push_byte(slat_core.ascii_lower_byte(ref_b[i]))
+                }
+            } else {
+                out.push_bytes(ref_b[ref_o.host_start..ref_o.host_end])
+            }
+            if ref_o.port is .Some(p) {
+                out.push_byte(58u8)
+                out.push_u64(p.to_u64())
+            }
+            out.push_byte(47u8) // '/'
+            let res = out.to_str() ?? ""
+            return if res == trimmed { .None } else { .Some(move res) }
+        }
+    }
+
+    hardened_referrer_url_fallback(request_url, trimmed)
+}

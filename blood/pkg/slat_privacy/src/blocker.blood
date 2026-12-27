@@ -1,0 +1,414 @@
+namespace slat_privacy
+
+/// Preferred binary snapshot filename inside the local filter directory.
+pub const DEFAULT_SNAPSHOT_NAME: str = "filters.bdat"
+
+/// Exact 30-rule minimal offline privacy baseline used when no `.bdat` snapshot or `.txt`
+/// filter lists exist on disk. Zero network traffic is performed at startup.
+pub const BASELINE_FILTER_RULES: [str; 31] = [
+    "! Slat built-in minimal privacy baseline",
+    "||doubleclick.net^",
+    "||googlesyndication.com^",
+    "||googleadservices.com^",
+    "||adservice.google.com^",
+    "||google-analytics.com^",
+    "||googletagmanager.com^",
+    "||connect.facebook.net^$$third-party",
+    "||pixel.facebook.com^",
+    "||bat.bing.com^",
+    "||analytics.tiktok.com^",
+    "||analytics.twitter.com^",
+    "||ads-twitter.com^",
+    "||scorecardresearch.com^",
+    "||quantserve.com^",
+    "||outbrain.com^$$third-party",
+    "||taboola.com^$$third-party",
+    "||criteo.com^$$third-party",
+    "||pubmatic.com^$$third-party",
+    "||rubiconproject.com^$$third-party",
+    "||openx.net^$$third-party",
+    "||adnxs.com^$$third-party",
+    "||amazon-adsystem.com^$$third-party",
+    "||hotjar.com^$$third-party",
+    "||demdex.net^",
+    "||omtrdc.net^",
+    "##.ad-banner",
+    "##.advertisement",
+    "##.ad-slot",
+    "##[data-ad-slot]",
+    "##.sponsored-content",
+]
+
+/// Returns the default local filter directory:
+/// `$SLAT_FILTER_DIR` if set and non-empty, otherwise `$HOME/Library/Application Support/slat/filters`.
+pub fn default_filter_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SLAT_FILTER_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return .Some(move dir)
+        }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() {
+        return .None
+    }
+    .Some(std.path.join(home, "Library/Application Support/slat/filters"))
+}
+
+priv fn is_hosts_filter_path(path: str) -> bool {
+    let b: [u8] = path
+    let base_start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 47u8 {
+            base_start = i + 1u64
+        }
+    }
+    let base = path[base_start..b.len()].clone()
+    let lower = slat_core.to_ascii_lower(base)
+    lower.contains("hosts")
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .File
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+priv fn collect_sorted_files(dir: str, ext_with_dot: str) -> Vec<str> needs { std.sys.Fs } fails { PrivacyError } {
+    if !is_directory(dir) {
+        return []
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail PrivacyError.Io("failed to list ${path}"),
+    }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.name.len() > ext_with_dot.len() && entry.name.ends_with(ext_with_dot) {
+            let full = std.path.join(dir, entry.name)
+            if entry.kind == .File || is_regular_file(full) {
+                paths.push(move full)
+            }
+        }
+    }
+    paths.sort()
+    move paths
+}
+
+/// Compiles all `.txt` filter lists in `filter_dir` into a binary `.bdat` snapshot at `output_path`.
+/// Returns the number of bytes written.
+pub fn compile_snapshot(filter_dir: str, output_path: str) -> u64 needs { std.sys.Fs } fails { PrivacyError } {
+    let txt_paths = collect_sorted_files(filter_dir, ".txt")?
+    if txt_paths.is_empty() {
+        fail PrivacyError.NoFilterLists(filter_dir.clone())
+    }
+
+    let builder = FilterSetBuilder.new()
+    for path in txt_paths {
+        let contents = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail PrivacyError.Io("failed to read ${path}"),
+        }
+        builder.add_filter_list(contents, is_hosts_filter_path(path))
+    }
+
+    let engine = builder.build()
+    let bytes = engine.serialize_snapshot()
+    let byte_len = bytes.len()
+
+    let parent_opt = try {
+        Option.Some(std.path.parent(output_path)?)
+    } catch {
+        std.NotFound { .. } => Option<str>.None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail PrivacyError.Io("failed to create directory ${parent}"),
+            }
+        }
+    }
+
+    try {
+        std.sys.Fs.write(output_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail PrivacyError.Io("failed to write ${output_path}"),
+    }
+    byte_len
+}
+
+/// Request-layer ad/tracker blocker backed by the pure-Blood `AdblockEngine`.
+pub struct AdBlocker {
+    engine: AdblockEngine
+    allowlisted_hosts: Set<str>
+}
+
+/// Loads filters from `default_filter_dir()` (`.bdat` snapshot, then `.txt` lists),
+/// falling back to the built-in minimal baseline ruleset with zero network traffic.
+pub fn AdBlocker.new() -> AdBlocker needs { std.sys.Env, std.sys.Fs } {
+    match default_filter_dir() {
+        .Some(dir) => AdBlocker.from_dir(dir),
+        .None => AdBlocker.with_baseline(),
+    }
+}
+
+/// Constructs an `AdBlocker` from the built-in minimal baseline ruleset only.
+pub fn AdBlocker.with_baseline() -> AdBlocker {
+    let builder = FilterSetBuilder.new()
+    for i in 0..31u64 {
+        builder.add_rule(BASELINE_FILTER_RULES[i], false)
+    }
+    AdBlocker {
+        engine: builder.build(),
+        allowlisted_hosts: Set.new<str>(),
+    }
+}
+
+/// Loads from `filter_dir`: prefers a `.bdat` snapshot (`filters.bdat` first, then any `.bdat`),
+/// then `.txt` filter lists sorted by filename, falling back to the baseline ruleset.
+pub fn AdBlocker.from_dir(filter_dir: str) -> AdBlocker needs { std.sys.Fs } {
+    if try_load_snapshot_from_dir(filter_dir) is .Some(blocker) {
+        return move blocker
+    }
+    if try_load_txt_from_dir(filter_dir) is .Some(blocker) {
+        return move blocker
+    }
+    AdBlocker.with_baseline()
+}
+
+/// Deserializes a precompiled `.bdat` snapshot from memory.
+pub fn AdBlocker.from_snapshot_bytes(bytes: [u8]) -> AdBlocker fails { PrivacyError } {
+    let engine = AdblockEngine.deserialize_snapshot(bytes)?
+    AdBlocker {
+        engine: move engine,
+        allowlisted_hosts: Set.new<str>(),
+    }
+}
+
+/// Deserializes a precompiled `.bdat` snapshot file from disk.
+pub fn AdBlocker.from_snapshot_file(path: str) -> AdBlocker needs { std.sys.Fs } fails { PrivacyError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail PrivacyError.Io("failed to read ${path}"),
+    }
+    AdBlocker.from_snapshot_bytes(bytes.view_of())?
+}
+
+/// Builds an `AdBlocker` from one or more raw filter list strings.
+pub fn AdBlocker.from_filter_lists(lists: [str]) -> AdBlocker {
+    let builder = FilterSetBuilder.new()
+    for list in lists {
+        builder.add_filter_list(list, false)
+    }
+    AdBlocker {
+        engine: builder.build(),
+        allowlisted_hosts: Set.new<str>(),
+    }
+}
+
+/// Builds an `AdBlocker` from individual filter rule lines.
+pub fn AdBlocker.from_rules(rules: [str]) -> AdBlocker {
+    let builder = FilterSetBuilder.new()
+    for rule in rules {
+        builder.add_rule(rule, false)
+    }
+    AdBlocker {
+        engine: builder.build(),
+        allowlisted_hosts: Set.new<str>(),
+    }
+}
+
+/// Serializes the active engine into a `.bdat` snapshot.
+pub fn AdBlocker.serialize_snapshot(blocker: AdBlocker) -> Vec<u8> {
+    blocker.engine.serialize_snapshot()
+}
+
+/// Adds a host to the per-site shield allowlist (disables blocking for pages on this host).
+pub fn AdBlocker.allow_host(mut blocker: AdBlocker, host: str) {
+    let normalized = normalize_host_str(host)
+    if !normalized.is_empty() {
+        let _ = blocker.allowlisted_hosts.insert(move normalized)
+    }
+}
+
+/// Removes a host from the per-site shield allowlist.
+pub fn AdBlocker.disallow_host(mut blocker: AdBlocker, host: str) {
+    let normalized = normalize_host_str(host)
+    let _ = blocker.allowlisted_hosts.remove(normalized)
+}
+
+/// Returns `true` if `host` is currently in the shield allowlist.
+pub fn AdBlocker.is_host_allowlisted(blocker: AdBlocker, host: str) -> bool {
+    let normalized = normalize_host_str(host)
+    blocker.allowlisted_hosts.contains(normalized)
+}
+
+/// Replaces the entire per-site shield allowlist.
+pub fn AdBlocker.set_allowlisted_hosts(mut blocker: AdBlocker, hosts: [str]) {
+    let next = Set.new<str>()
+    for h in hosts {
+        let normalized = normalize_host_str(h)
+        if !normalized.is_empty() {
+            let _ = next.insert(move normalized)
+        }
+    }
+    blocker.allowlisted_hosts = move next
+}
+
+/// Evaluates whether `url` requested by `source_url` as `resource_type` should be blocked.
+///
+/// Returns `BlockDecision.Allow` immediately if `shield_enabled` is `false` or if the
+/// initiating page's host is on the shield allowlist.
+pub fn AdBlocker.check_request(
+    blocker: AdBlocker,
+    url: str,
+    source_url: str,
+    resource_type: ResourceType,
+    shield_enabled: bool,
+) -> BlockDecision {
+    if !shield_enabled {
+        return .Allow
+    }
+
+    let effective_source = if source_url.is_empty() { url } else { source_url }
+
+    if !blocker.allowlisted_hosts.is_empty() {
+        if extract_normalized_host_fast(effective_source) is .Some(host) {
+            if blocker.allowlisted_hosts.contains(host) {
+                return .Allow
+            }
+        }
+    }
+
+    blocker.engine.check_network_request(url, effective_source, resource_type)
+}
+
+/// Returns cosmetic hiding selectors and a combined CSS stylesheet for `url`.
+/// Returns an empty `CosmeticResources` if `url`'s host is allowlisted.
+pub fn AdBlocker.url_cosmetic_resources(blocker: AdBlocker, url: str) -> CosmeticResources {
+    blocker.url_cosmetic_resources_for_shield(url, true)
+}
+
+/// Returns cosmetic hiding resources for `url`, respecting `shield_enabled` and host allowlists.
+pub fn AdBlocker.url_cosmetic_resources_for_shield(
+    blocker: AdBlocker,
+    url: str,
+    shield_enabled: bool,
+) -> CosmeticResources {
+    if !shield_enabled {
+        return CosmeticResources.default()
+    }
+    if !blocker.allowlisted_hosts.is_empty() {
+        if extract_normalized_host_fast(url) is .Some(host) {
+            if blocker.allowlisted_hosts.contains(host) {
+                return CosmeticResources.default()
+            }
+        }
+    }
+    blocker.engine.url_cosmetic_resources(url)
+}
+
+/// Resolves generic class/id cosmetic hiding selectors for DOM classes and ids observed on a
+/// page, excluding any selectors listed in `exceptions`.
+pub fn AdBlocker.hidden_class_id_selectors(
+    blocker: AdBlocker,
+    classes: [str],
+    ids: [str],
+    exceptions: [str],
+) -> Vec<str> {
+    blocker.engine.hidden_class_id_selectors(classes, ids, exceptions)
+}
+
+/// Formats a slice of CSS hiding selectors into a combined stylesheet string.
+pub fn AdBlocker.format_hide_stylesheet(selectors: [str]) -> str {
+    build_hide_stylesheet(selectors)
+}
+
+priv fn extract_normalized_host_fast(raw_url: str) -> Option<str> {
+    match extract_url_host_span(raw_url) {
+        .Some((_s, _e, host)) => .Some(move host),
+        .None => match parse_url(raw_url) {
+            .Some(u) => if u.host_str.is_empty() { .None } else { .Some(normalize_host_str(u.host_str)) },
+            .None => .None,
+        },
+    }
+}
+
+priv fn try_load_snapshot_from_dir(filter_dir: str) -> Option<AdBlocker> needs { std.sys.Fs } {
+    let preferred = std.path.join(filter_dir, DEFAULT_SNAPSHOT_NAME)
+    if is_regular_file(preferred) {
+        let loaded = try {
+            Option.Some(AdBlocker.from_snapshot_file(preferred)?)
+        } catch {
+            PrivacyError.Io(_) | PrivacyError.SnapshotDeserialize | PrivacyError.NoFilterLists(_) => Option<AdBlocker>.None,
+        }
+        if loaded is .Some(blocker) {
+            return .Some(move blocker)
+        }
+    }
+
+    let bdat_files = try {
+        collect_sorted_files(filter_dir, ".bdat")?
+    } catch {
+        PrivacyError.Io(_) | PrivacyError.SnapshotDeserialize | PrivacyError.NoFilterLists(_) => return .None,
+    }
+    for path in bdat_files {
+        let loaded = try {
+            Option.Some(AdBlocker.from_snapshot_file(path)?)
+        } catch {
+            PrivacyError.Io(_) | PrivacyError.SnapshotDeserialize | PrivacyError.NoFilterLists(_) => Option<AdBlocker>.None,
+        }
+        if loaded is .Some(blocker) {
+            return .Some(move blocker)
+        }
+    }
+    .None
+}
+
+priv fn try_load_txt_from_dir(filter_dir: str) -> Option<AdBlocker> needs { std.sys.Fs } {
+    let txt_files = try {
+        collect_sorted_files(filter_dir, ".txt")?
+    } catch {
+        PrivacyError.Io(_) | PrivacyError.SnapshotDeserialize | PrivacyError.NoFilterLists(_) => return .None,
+    }
+    if txt_files.is_empty() {
+        return .None
+    }
+
+    let builder = FilterSetBuilder.new()
+    let loaded_any = false
+    for path in txt_files {
+        let text_opt = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None,
+        }
+        if text_opt is .Some(contents) {
+            builder.add_filter_list(contents, is_hosts_filter_path(path))
+            loaded_any = true
+        }
+    }
+    if !loaded_any {
+        return .None
+    }
+    .Some(AdBlocker {
+        engine: builder.build(),
+        allowlisted_hosts: Set.new<str>(),
+    })
+}
