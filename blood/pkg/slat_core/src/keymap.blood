@@ -158,27 +158,80 @@ pub enum RouteOutcome {
 /// Dual-Layer Vimium + `Cmd` key router that preserves Spaceman WM chords.
 @derive(Eq, Show)
 pub struct KeyRouter {
-    priv pending_prefix: Option<u8> = .None
+    priv pending_prefix: u8 = 0u8
+    priv has_overrides: bool = false
     priv overrides: KeymapOverrides = KeymapOverrides.new()
 }
 
 pub fn KeyRouter.new(move overrides: KeymapOverrides) -> KeyRouter {
+    let has_overrides = !overrides.is_empty()
     KeyRouter {
-        pending_prefix: .None,
+        pending_prefix: 0u8,
+        has_overrides,
         overrides: move overrides,
     }
 }
 
 pub fn KeyRouter.default() -> KeyRouter {
-    KeyRouter.new(KeymapOverrides.new())
+    KeyRouter {
+        pending_prefix: 0u8,
+        has_overrides: false,
+        overrides: KeymapOverrides.new(),
+    }
 }
 
 pub fn KeyRouter.clear_pending(mut r: KeyRouter) {
-    r.pending_prefix = .None
+    r.pending_prefix = 0u8
 }
 
 pub fn KeyRouter.set_overrides(mut r: KeyRouter, move overrides: KeymapOverrides) {
+    r.has_overrides = !overrides.is_empty()
     r.overrides = move overrides
+}
+
+priv fn is_escape_key(bytes: [u8]) -> bool {
+    bytes.len() == 6u64
+        && bytes[0u64] == 69u8
+        && bytes[1u64] == 115u8
+        && bytes[2u64] == 99u8
+        && bytes[3u64] == 97u8
+        && bytes[4u64] == 112u8
+        && bytes[5u64] == 101u8
+}
+
+priv fn route_cmd_default_byte(b_raw: u8, shift: bool) -> RouteOutcome {
+    let b = ascii_lower_byte(b_raw)
+    match b {
+        91u8 => if shift { .Action(.MoveSlatDelta(-1i32)) } else { .Action(.FocusSlatDelta(-1i32)) },
+        93u8 => if shift { .Action(.MoveSlatDelta(1i32)) } else { .Action(.FocusSlatDelta(1i32)) },
+        123u8 => if shift { .Action(.MoveSlatDelta(-1i32)) } else { .ForwardToPage },
+        125u8 => if shift { .Action(.MoveSlatDelta(1i32)) } else { .ForwardToPage },
+        113u8 => if !shift { .Action(.Quit) } else { .ForwardToPage },
+        49u8 | 50u8 | 51u8 | 52u8 | 53u8 | 54u8 | 55u8 | 56u8 | 57u8 => {
+            if !shift { .Action(.SwitchSpace((b - 48u8).to_u64())) } else { .ForwardToPage }
+        },
+        108u8 => if !shift { .Action(.OpenOmnibar) } else { .ForwardToPage },
+        107u8 => if !shift { .Action(.OpenSpaceSwitcher) } else { .ForwardToPage },
+        116u8 => if shift { .Action(.ReopenClosedSlat) } else { .Action(.NewSlat) },
+        111u8 => if shift { .Action(.ToggleOverview) } else { .ForwardToPage },
+        119u8 => if !shift { .Action(.CloseSlat) } else { .ForwardToPage },
+        114u8 => if !shift { .Action(.Reload) } else { .ForwardToPage },
+        100u8 => if !shift { .Action(.ToggleBookmark) } else { .ForwardToPage },
+        98u8 => if shift { .Action(.OpenBookmarks) } else { .ForwardToPage },
+        121u8 => if !shift { .Action(.OpenHistory) } else { .ForwardToPage },
+        102u8 => if !shift { .Action(.OpenFind) } else { .ForwardToPage },
+        105u8 => if shift { .Action(.ToggleDevTools) } else { .ForwardToPage },
+        106u8 => if shift { .Action(.ToggleDownloads) } else { .ForwardToPage },
+        112u8 => if shift { .Action(.OpenDeadboltPicker) } else { .ForwardToPage },
+        115u8 => if shift { .Action(.ToggleSidebar) } else { .ForwardToPage },
+        63u8 => .Action(.ToggleHelp),
+        47u8 => if shift { .Action(.ToggleHelp) } else { .ForwardToPage },
+        44u8 => if !shift { .Action(.ToggleSettings) } else { .ForwardToPage },
+        61u8 | 43u8 => .Action(.ZoomIn),
+        45u8 => if !shift { .Action(.ZoomOut) } else { .ForwardToPage },
+        48u8 => if !shift { .Action(.ZoomReset) } else { .ForwardToPage },
+        _ => .ForwardToPage,
+    }
 }
 
 /// Routes a keystroke according to Dual-Layer precedence:
@@ -196,189 +249,242 @@ pub fn KeyRouter.route(
 ) -> RouteOutcome {
     let key = stroke.key
     let mods = stroke.modifiers
+    let bytes: [u8] = key
+    let klen = bytes.len()
+
+    if !(mods.cmd || mods.opt || mods.ctrl) {
+        if mode == .Normal && !page_input_focused {
+            if !r.has_overrides {
+                if klen == 1u64 {
+                    let b = bytes[0u64]
+                    let prev = r.pending_prefix
+                    if prev != 0u8 {
+                        r.pending_prefix = 0u8
+                        if prev == 103u8 && b == 103u8 {
+                            return .Action(.ScrollTop)
+                        }
+                        if prev == 121u8 && b == 121u8 {
+                            return .Action(.CopyUrl)
+                        }
+                    }
+                    return match b {
+                        103u8 => {
+                            r.pending_prefix = 103u8
+                            .PendingChord
+                        },
+                        121u8 => {
+                            r.pending_prefix = 121u8
+                            .PendingChord
+                        },
+                        71u8 => .Action(.ScrollBottom),
+                        106u8 => .Action(.ScrollBy { dx: 0i32, dy: 80i32 }),
+                        107u8 => .Action(.ScrollBy { dx: 0i32, dy: -80i32 }),
+                        104u8 => .Action(.ScrollBy { dx: -80i32, dy: 0i32 }),
+                        108u8 => .Action(.ScrollBy { dx: 80i32, dy: 0i32 }),
+                        100u8 => .Action(.ScrollBy { dx: 0i32, dy: 320i32 }),
+                        117u8 => .Action(.ScrollBy { dx: 0i32, dy: -320i32 }),
+                        72u8 => .Action(.GoBack),
+                        76u8 => .Action(.GoForward),
+                        91u8 => .Action(.FocusSlatDelta(-1i32)),
+                        93u8 => .Action(.FocusSlatDelta(1i32)),
+                        123u8 => .Action(.MoveSlatDelta(-1i32)),
+                        125u8 => .Action(.MoveSlatDelta(1i32)),
+                        116u8 => .Action(.ToggleLayoutMode),
+                        122u8 => .Action(.ToggleOverview),
+                        114u8 => .Action(.CycleWidthPreset),
+                        111u8 => .Action(.OpenOmnibar),
+                        79u8 => .Action(.OpenOmnibarNewSlat),
+                        120u8 => .Action(.CloseSlat),
+                        88u8 => .Action(.ReopenClosedSlat),
+                        102u8 => .Action(.EnterHintMode { new_slat: false }),
+                        70u8 => .Action(.EnterHintMode { new_slat: true }),
+                        105u8 => .Action(.EnterPassThrough),
+                        63u8 => .Action(.ToggleHelp),
+                        _ => .ForwardToPage,
+                    }
+                }
+                if r.pending_prefix != 0u8 { r.pending_prefix = 0u8 }
+                return if is_escape_key(bytes) { .Action(.ExitToNormal) } else { .ForwardToPage }
+            }
+
+            // Normal mode with custom overrides active.
+            if r.overrides.lookup_bare(key) is .Some(action) {
+                r.pending_prefix = 0u8
+                return .Action(action)
+            }
+            if klen == 1u64 {
+                let b = bytes[0u64]
+                let prev = r.pending_prefix
+                if prev != 0u8 {
+                    r.pending_prefix = 0u8
+                    if prev == 103u8 && b == 103u8 {
+                        return .Action(.ScrollTop)
+                    }
+                    if prev == 121u8 && b == 121u8 {
+                        return .Action(.CopyUrl)
+                    }
+                }
+                if b == 103u8 {
+                    r.pending_prefix = 103u8
+                    return .PendingChord
+                }
+                if b == 121u8 {
+                    r.pending_prefix = 121u8
+                    return .PendingChord
+                }
+                if lookup_default_bare_byte(b) is .Some((action_id, action)) {
+                    if !r.overrides.is_action_rebound(action_id) {
+                        return .Action(action)
+                    }
+                }
+                return .ForwardToPage
+            }
+            if r.pending_prefix != 0u8 { r.pending_prefix = 0u8 }
+            return if is_escape_key(bytes) { .Action(.ExitToNormal) } else { .ForwardToPage }
+        }
+
+        // Non-Normal mode or focused page input (no Cmd/Opt/Ctrl).
+        if r.pending_prefix != 0u8 { r.pending_prefix = 0u8 }
+        if mode == .PassThrough {
+            return if is_escape_key(bytes) { .Action(.ExitToNormal) } else { .ForwardToPage }
+        }
+        if mode == .WebInput {
+            return if is_escape_key(bytes) { .Action(.BlurPageInput) } else { .ForwardToPage }
+        }
+        if mode != .Normal {
+            if is_escape_key(bytes) {
+                return .Action(.ExitToNormal)
+            }
+            if mode == .Help && klen == 1u64 && bytes[0u64] == 63u8 {
+                return .Action(.ToggleHelp)
+            }
+            return .Ignore
+        }
+        return if is_escape_key(bytes) { .Action(.BlurPageInput) } else { .ForwardToPage }
+    }
+
+    // Modifier chord path (Cmd, Opt, or Ctrl is held).
+    if r.pending_prefix != 0u8 { r.pending_prefix = 0u8 }
+
+    // Layer 1: Cmd chords always preempt web page focus, Option, and pass-through.
+    if mods.cmd {
+        if !r.has_overrides {
+            if klen == 1u64 {
+                return route_cmd_default_byte(bytes[0u64], mods.shift)
+            }
+            if klen == 6u64 && eq_ignore_ascii_case(key, "escape") {
+                return .Action(.ExitToNormal)
+            }
+            return .ForwardToPage
+        }
+        return match route_cmd_with_overrides(r.overrides, key, bytes, mods) {
+            .Some(action) => .Action(action),
+            .None => .ForwardToPage,
+        }
+    }
 
     // Spaceman WM compatibility: Option/Option+Shift chords without Cmd are untouched.
-    if mods.opt && !mods.cmd {
-        r.pending_prefix = .None
+    if mods.opt {
         return .ForwardToPage
     }
 
-    // Layer 1: Cmd chords always preempt web page focus & pass-through.
-    if mods.cmd {
-        r.pending_prefix = .None
-        if route_cmd(r.overrides, key, mods) is .Some(action) {
-            return .Action(action)
+    // Ctrl-only bindings (only active in Normal mode without focused page input).
+    if mode != .Normal || page_input_focused {
+        if mode == .PassThrough {
+            return if is_escape_key(bytes) { .Action(.ExitToNormal) } else { .ForwardToPage }
         }
-        return .ForwardToPage
+        if mode == .WebInput {
+            return if is_escape_key(bytes) { .Action(.BlurPageInput) } else { .ForwardToPage }
+        }
+        if mode != .Normal {
+            if is_escape_key(bytes) {
+                return .Action(.ExitToNormal)
+            }
+            if mode == .Help && klen == 1u64 && bytes[0u64] == 63u8 {
+                return .Action(.ToggleHelp)
+            }
+            return .Ignore
+        }
+        return if is_escape_key(bytes) { .Action(.BlurPageInput) } else { .ForwardToPage }
     }
-
-    // Modal overlays handle their own non-Cmd input.
-    if mode.is_modal() {
-        r.pending_prefix = .None
-        if key == "Escape" {
-            return .Action(.ExitToNormal)
-        }
-        if mode == .Help && key == "?" {
-            return .Action(.ToggleHelp)
-        }
-        return .Ignore
-    }
-
-    // Pass-through mode forwards everything except Esc / Cmd+Esc.
-    if mode == .PassThrough {
-        r.pending_prefix = .None
-        if key == "Escape" {
-            return .Action(.ExitToNormal)
-        }
-        return .ForwardToPage
-    }
-
-    // Auto-yield when a page input is focused.
-    if mode == .WebInput || page_input_focused {
-        r.pending_prefix = .None
-        if key == "Escape" {
-            return .Action(.BlurPageInput)
-        }
-        return .ForwardToPage
-    }
-
-    // Ctrl-only bindings.
-    if mods.ctrl {
-        r.pending_prefix = .None
-        if key == "d" {
+    if klen == 1u64 {
+        let cb = bytes[0u64]
+        if cb == 100u8 {
             return .Action(.ScrollBy { dx: 0i32, dy: 320i32 })
         }
-        if key == "u" {
+        if cb == 117u8 {
             return .Action(.ScrollBy { dx: 0i32, dy: -320i32 })
-        }
-        return .ForwardToPage
-    }
-
-    // Configurable overrides on bare keys.
-    if r.overrides.lookup_bare(key) is .Some(action) {
-        r.pending_prefix = .None
-        return .Action(action)
-    }
-
-    // Two-key sequences (`gg`, `yy`).
-    let prev = r.pending_prefix
-    r.pending_prefix = .None
-    if prev is .Some(prefix) {
-        if prefix == 103u8 && key == "g" {
-            return .Action(.ScrollTop)
-        }
-        if prefix == 121u8 && key == "y" {
-            return .Action(.CopyUrl)
-        }
-    }
-
-    if key == "g" {
-        r.pending_prefix = .Some(103u8)
-        return .PendingChord
-    }
-    if key == "y" {
-        r.pending_prefix = .Some(121u8)
-        return .PendingChord
-    }
-    if key == "Escape" {
-        return .Action(.ExitToNormal)
-    }
-
-    let default_bare = lookup_default_bare(key)
-    if default_bare is .Some((action_id, action)) {
-        if !r.overrides.is_action_rebound(action_id) {
-            return .Action(action)
         }
     }
     .ForwardToPage
 }
 
-priv fn lookup_default_bare(key: str) -> Option<(str, Action)> {
-    if key == "G" { return .Some(("scroll_bottom", .ScrollBottom)) }
-    if key == "j" { return .Some(("scroll_down", .ScrollBy { dx: 0i32, dy: 80i32 })) }
-    if key == "k" { return .Some(("scroll_up", .ScrollBy { dx: 0i32, dy: -80i32 })) }
-    if key == "h" { return .Some(("scroll_left", .ScrollBy { dx: -80i32, dy: 0i32 })) }
-    if key == "l" { return .Some(("scroll_right", .ScrollBy { dx: 80i32, dy: 0i32 })) }
-    if key == "d" { return .Some(("scroll_half_down", .ScrollBy { dx: 0i32, dy: 320i32 })) }
-    if key == "u" { return .Some(("scroll_half_up", .ScrollBy { dx: 0i32, dy: -320i32 })) }
-    if key == "H" { return .Some(("go_back", .GoBack)) }
-    if key == "L" { return .Some(("go_forward", .GoForward)) }
-    if key == "[" { return .Some(("focus_prev_slat", .FocusSlatDelta(-1i32))) }
-    if key == "]" { return .Some(("focus_next_slat", .FocusSlatDelta(1i32))) }
-    if key == "{" { return .Some(("move_slat_left", .MoveSlatDelta(-1i32))) }
-    if key == "}" { return .Some(("move_slat_right", .MoveSlatDelta(1i32))) }
-    if key == "t" { return .Some(("toggle_layout_mode", .ToggleLayoutMode)) }
-    if key == "z" { return .Some(("toggle_overview", .ToggleOverview)) }
-    if key == "r" { return .Some(("cycle_width_preset", .CycleWidthPreset)) }
-    if key == "o" { return .Some(("open_omnibar", .OpenOmnibar)) }
-    if key == "O" { return .Some(("open_omnibar_new_slat", .OpenOmnibarNewSlat)) }
-    if key == "x" { return .Some(("close_slat", .CloseSlat)) }
-    if key == "X" { return .Some(("reopen_closed_slat", .ReopenClosedSlat)) }
-    if key == "f" { return .Some(("enter_hint_mode", .EnterHintMode { new_slat: false })) }
-    if key == "F" { return .Some(("enter_hint_mode_new_slat", .EnterHintMode { new_slat: true })) }
-    if key == "i" { return .Some(("enter_pass_through", .EnterPassThrough)) }
-    if key == "?" { return .Some(("toggle_help", .ToggleHelp)) }
-    .None
+priv fn lookup_default_bare_byte(b: u8) -> Option<(str, Action)> {
+    match b {
+        71u8 => .Some(("scroll_bottom", .ScrollBottom)),
+        106u8 => .Some(("scroll_down", .ScrollBy { dx: 0i32, dy: 80i32 })),
+        107u8 => .Some(("scroll_up", .ScrollBy { dx: 0i32, dy: -80i32 })),
+        104u8 => .Some(("scroll_left", .ScrollBy { dx: -80i32, dy: 0i32 })),
+        108u8 => .Some(("scroll_right", .ScrollBy { dx: 80i32, dy: 0i32 })),
+        100u8 => .Some(("scroll_half_down", .ScrollBy { dx: 0i32, dy: 320i32 })),
+        117u8 => .Some(("scroll_half_up", .ScrollBy { dx: 0i32, dy: -320i32 })),
+        72u8 => .Some(("go_back", .GoBack)),
+        76u8 => .Some(("go_forward", .GoForward)),
+        91u8 => .Some(("focus_prev_slat", .FocusSlatDelta(-1i32))),
+        93u8 => .Some(("focus_next_slat", .FocusSlatDelta(1i32))),
+        123u8 => .Some(("move_slat_left", .MoveSlatDelta(-1i32))),
+        125u8 => .Some(("move_slat_right", .MoveSlatDelta(1i32))),
+        116u8 => .Some(("toggle_layout_mode", .ToggleLayoutMode)),
+        122u8 => .Some(("toggle_overview", .ToggleOverview)),
+        114u8 => .Some(("cycle_width_preset", .CycleWidthPreset)),
+        111u8 => .Some(("open_omnibar", .OpenOmnibar)),
+        79u8 => .Some(("open_omnibar_new_slat", .OpenOmnibarNewSlat)),
+        120u8 => .Some(("close_slat", .CloseSlat)),
+        88u8 => .Some(("reopen_closed_slat", .ReopenClosedSlat)),
+        102u8 => .Some(("enter_hint_mode", .EnterHintMode { new_slat: false })),
+        70u8 => .Some(("enter_hint_mode_new_slat", .EnterHintMode { new_slat: true })),
+        105u8 => .Some(("enter_pass_through", .EnterPassThrough)),
+        63u8 => .Some(("toggle_help", .ToggleHelp)),
+        _ => .None,
+    }
 }
 
-priv fn route_cmd(overrides: KeymapOverrides, key: str, mods: Modifiers) -> Option<Action> {
+priv fn route_cmd_with_overrides(overrides: KeymapOverrides, key: str, bytes: [u8], mods: Modifiers) -> Option<Action> {
     if overrides.lookup_cmd(key, mods) is .Some(action) {
         return .Some(action)
     }
-    let bytes: [u8] = key
     if bytes.len() == 1u64 {
         let b = ascii_lower_byte(bytes[0u64])
-        if b == 91u8 && !mods.shift { return .Some(.FocusSlatDelta(-1i32)) }
-        if b == 93u8 && !mods.shift { return .Some(.FocusSlatDelta(1i32)) }
-        if (b == 123u8 || b == 91u8) && mods.shift { return .Some(.MoveSlatDelta(-1i32)) }
-        if (b == 125u8 || b == 93u8) && mods.shift { return .Some(.MoveSlatDelta(1i32)) }
-        if b == 113u8 && !mods.shift { return .Some(.Quit) }
-        if !mods.shift && b >= 49u8 && b <= 57u8 {
-            return .Some(.SwitchSpace((b - 48u8).to_u64()))
-        }
-
-        let pair: Option<(str, Action)> = if b == 108u8 && !mods.shift {
-            .Some(("open_omnibar_cmd", .OpenOmnibar))
-        } else if b == 107u8 && !mods.shift {
-            .Some(("open_space_switcher", .OpenSpaceSwitcher))
-        } else if b == 116u8 && !mods.shift {
-            .Some(("new_slat", .NewSlat))
-        } else if b == 116u8 && mods.shift {
-            .Some(("reopen_closed_slat_cmd", .ReopenClosedSlat))
-        } else if b == 111u8 && mods.shift {
-            .Some(("toggle_overview_cmd", .ToggleOverview))
-        } else if b == 119u8 && !mods.shift {
-            .Some(("close_slat_cmd", .CloseSlat))
-        } else if b == 114u8 && !mods.shift {
-            .Some(("reload", .Reload))
-        } else if b == 100u8 && !mods.shift {
-            .Some(("toggle_bookmark", .ToggleBookmark))
-        } else if b == 98u8 && mods.shift {
-            .Some(("open_bookmarks", .OpenBookmarks))
-        } else if b == 121u8 && !mods.shift {
-            .Some(("open_history", .OpenHistory))
-        } else if b == 102u8 && !mods.shift {
-            .Some(("open_find", .OpenFind))
-        } else if b == 105u8 && mods.shift {
-            .Some(("toggle_devtools", .ToggleDevTools))
-        } else if b == 106u8 && mods.shift {
-            .Some(("toggle_downloads", .ToggleDownloads))
-        } else if b == 112u8 && mods.shift {
-            .Some(("open_deadbolt_picker", .OpenDeadboltPicker))
-        } else if b == 115u8 && mods.shift {
-            .Some(("toggle_sidebar", .ToggleSidebar))
-        } else if b == 63u8 || (b == 47u8 && mods.shift) {
-            .Some(("toggle_help", .ToggleHelp))
-        } else if b == 44u8 && !mods.shift {
-            .Some(("toggle_settings", .ToggleSettings))
-        } else if b == 61u8 || b == 43u8 {
-            .Some(("zoom_in", .ZoomIn))
-        } else if b == 45u8 && !mods.shift {
-            .Some(("zoom_out", .ZoomOut))
-        } else if b == 48u8 && !mods.shift {
-            .Some(("zoom_reset", .ZoomReset))
-        } else {
-            .None
+        let pair: Option<(str, Action)> = match b {
+            91u8 => return if mods.shift { .Some(.MoveSlatDelta(-1i32)) } else { .Some(.FocusSlatDelta(-1i32)) },
+            93u8 => return if mods.shift { .Some(.MoveSlatDelta(1i32)) } else { .Some(.FocusSlatDelta(1i32)) },
+            123u8 => return if mods.shift { .Some(.MoveSlatDelta(-1i32)) } else { .None },
+            125u8 => return if mods.shift { .Some(.MoveSlatDelta(1i32)) } else { .None },
+            113u8 => return if !mods.shift { .Some(.Quit) } else { .None },
+            49u8 | 50u8 | 51u8 | 52u8 | 53u8 | 54u8 | 55u8 | 56u8 | 57u8 => {
+                return if !mods.shift { .Some(.SwitchSpace((b - 48u8).to_u64())) } else { .None }
+            },
+            108u8 => if !mods.shift { .Some(("open_omnibar_cmd", .OpenOmnibar)) } else { .None },
+            107u8 => if !mods.shift { .Some(("open_space_switcher", .OpenSpaceSwitcher)) } else { .None },
+            116u8 => if mods.shift { .Some(("reopen_closed_slat_cmd", .ReopenClosedSlat)) } else { .Some(("new_slat", .NewSlat)) },
+            111u8 => if mods.shift { .Some(("toggle_overview_cmd", .ToggleOverview)) } else { .None },
+            119u8 => if !mods.shift { .Some(("close_slat_cmd", .CloseSlat)) } else { .None },
+            114u8 => if !mods.shift { .Some(("reload", .Reload)) } else { .None },
+            100u8 => if !mods.shift { .Some(("toggle_bookmark", .ToggleBookmark)) } else { .None },
+            98u8 => if mods.shift { .Some(("open_bookmarks", .OpenBookmarks)) } else { .None },
+            121u8 => if !mods.shift { .Some(("open_history", .OpenHistory)) } else { .None },
+            102u8 => if !mods.shift { .Some(("open_find", .OpenFind)) } else { .None },
+            105u8 => if mods.shift { .Some(("toggle_devtools", .ToggleDevTools)) } else { .None },
+            106u8 => if mods.shift { .Some(("toggle_downloads", .ToggleDownloads)) } else { .None },
+            112u8 => if mods.shift { .Some(("open_deadbolt_picker", .OpenDeadboltPicker)) } else { .None },
+            115u8 => if mods.shift { .Some(("toggle_sidebar", .ToggleSidebar)) } else { .None },
+            63u8 => .Some(("toggle_help", .ToggleHelp)),
+            47u8 => if mods.shift { .Some(("toggle_help", .ToggleHelp)) } else { .None },
+            44u8 => if !mods.shift { .Some(("toggle_settings", .ToggleSettings)) } else { .None },
+            61u8 | 43u8 => .Some(("zoom_in", .ZoomIn)),
+            45u8 => if !mods.shift { .Some(("zoom_out", .ZoomOut)) } else { .None },
+            48u8 => if !mods.shift { .Some(("zoom_reset", .ZoomReset)) } else { .None },
+            _ => .None,
         }
 
         if pair is .Some((action_id, action)) {
@@ -389,7 +495,7 @@ priv fn route_cmd(overrides: KeymapOverrides, key: str, mods: Modifiers) -> Opti
         }
         return .None
     }
-    if eq_ignore_ascii_case(key, "escape") {
+    if bytes.len() == 6u64 && eq_ignore_ascii_case(key, "escape") {
         return .Some(.ExitToNormal)
     }
     .None

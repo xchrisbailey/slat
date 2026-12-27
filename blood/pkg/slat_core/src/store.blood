@@ -6,6 +6,8 @@ pub extern service SlatSqliteSys {
     fn close(db: u64) -> i32 = "slat_sqlite_close"
     fn exec(db: u64, sql: [u8]) -> i32 = "slat_sqlite_exec"
     fn prepare(db: u64, sql: [u8], @ptr mut out_rc: [i32]) -> u64 = "slat_sqlite_prepare"
+    fn prepare_cached(db: u64, sql: [u8], @ptr mut out_rc: [i32]) -> u64 = "slat_sqlite_prepare_cached"
+    fn release_cached(db: u64, stmt: u64) -> i32 = "slat_sqlite_release_cached"
     fn finalize(stmt: u64) -> i32 = "slat_sqlite_finalize"
     fn reset(stmt: u64) -> i32 = "slat_sqlite_reset"
     fn clear_bindings(stmt: u64) -> i32 = "slat_sqlite_clear_bindings"
@@ -21,11 +23,27 @@ pub extern service SlatSqliteSys {
     fn col_text_copy(stmt: u64, col: i32, mut out_buf: [u8]) -> u64 = "slat_sqlite_column_text_copy"
     fn changes(db: u64) -> i32 = "slat_sqlite_changes"
     fn errmsg(db: u64, mut out_buf: [u8]) -> u64 = "slat_sqlite_errmsg"
+    fn record_visit(db: u64, url: [u8], title: [u8], now_epoch: i64) -> i32 = "slat_sqlite_record_visit"
+    fn begin_history_search(
+        db: u64,
+        now_epoch: i64,
+        fts_query: [u8],
+        limit: i64,
+        @ptr mut out_rc: [i32],
+    ) -> u64 = "slat_sqlite_begin_history_search"
+    fn step_history_row(
+        stmt: u64,
+        mut out_buf: [u8],
+        @ptr mut out_meta: [i64],
+        @ptr mut out_frecency: [f64],
+    ) -> i32 = "slat_sqlite_step_history_row"
+    fn end_history_search(stmt: u64) -> i32 = "slat_sqlite_end_history_search"
 }
 
 priv const SQLITE_OK: i32 = 0i32
 priv const SQLITE_ROW: i32 = 100i32
 priv const SQLITE_DONE: i32 = 101i32
+priv const SQLITE_ROW_OVERFLOW: i32 = 102i32
 
 @derive(Eq, Show)
 pub enum StoreError {
@@ -252,6 +270,15 @@ priv fn prep(db: u64, sql: str) -> u64 needs { SlatSqliteSys } fails { StoreErro
     stmt
 }
 
+priv fn prep_cached(db: u64, sql: str) -> u64 needs { SlatSqliteSys } fails { StoreError } {
+    let rc_buf: [i32; 1] = [0i32]
+    let stmt = SlatSqliteSys.prepare_cached(db, sql, mut rc_buf)
+    if stmt == 0u64 || rc_buf[0u64] != SQLITE_OK {
+        fail db_err(db, rc_buf[0u64])
+    }
+    stmt
+}
+
 priv fn exec_sql(db: u64, sql: str) needs { SlatSqliteSys } fails { StoreError } {
     let rc = SlatSqliteSys.exec(db, sql)
     if rc != SQLITE_OK {
@@ -262,6 +289,8 @@ priv fn exec_sql(db: u64, sql: str) needs { SlatSqliteSys } fails { StoreError }
 priv const SCHEMA_SQL: str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA checkpoint_fullfsync = OFF;
+PRAGMA journal_size_limit = -1;
 PRAGMA temp_store = MEMORY;
 PRAGMA foreign_keys = ON;
 
@@ -446,8 +475,8 @@ pub fn Store.save_workspace(mut s: Store, ws: WorkspaceState) needs { SlatSqlite
     exec_sql(s.db, "DELETE FROM slats")?
     exec_sql(s.db, "DELETE FROM spaces")?
 
-    let meta_stmt = prep(s.db, "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_space_id', ?1)")?
-    defer { let _ = SlatSqliteSys.finalize(meta_stmt) }
+    let meta_stmt = prep_cached(s.db, "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_space_id', ?1)")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, meta_stmt) }
     let active_str = "${ws.active_space.raw}"
     let _ = SlatSqliteSys.bind_text(meta_stmt, 1i32, active_str)
     let mrc = SlatSqliteSys.step(meta_stmt)
@@ -455,17 +484,17 @@ pub fn Store.save_workspace(mut s: Store, ws: WorkspaceState) needs { SlatSqlite
         fail db_err(s.db, mrc)
     }
 
-    let sp_stmt = prep(
+    let sp_stmt = prep_cached(
         s.db,
         "INSERT INTO spaces (id, ord, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?
-    defer { let _ = SlatSqliteSys.finalize(sp_stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, sp_stmt) }
 
-    let sl_stmt = prep(
+    let sl_stmt = prep_cached(
         s.db,
         "INSERT INTO slats (id, space_id, ord, url, title, width_preset, zoom_level) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
-    defer { let _ = SlatSqliteSys.finalize(sl_stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, sl_stmt) }
 
     for sp_ord in 0..ws.spaces.len() {
         let space = ws.spaces[sp_ord]
@@ -515,11 +544,11 @@ pub fn Store.save_workspace(mut s: Store, ws: WorkspaceState) needs { SlatSqlite
 
 /// Loads persisted Spaces and Slats if any exist in the store.
 pub fn Store.load_workspace(s: Store) -> Option<WorkspaceState> needs { SlatSqliteSys } fails { StoreError } {
-    let sp_stmt = prep(
+    let sp_stmt = prep_cached(
         s.db,
         "SELECT id, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start FROM spaces ORDER BY ord ASC",
     )?
-    defer { let _ = SlatSqliteSys.finalize(sp_stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, sp_stmt) }
 
     let spaces: Vec<SpaceState> = []
     let idx_by_id = Map.new<u64, u64>()
@@ -565,11 +594,11 @@ pub fn Store.load_workspace(s: Store) -> Option<WorkspaceState> needs { SlatSqli
         return .None
     }
 
-    let sl_stmt = prep(
+    let sl_stmt = prep_cached(
         s.db,
         "SELECT space_id, id, url, title, width_preset, zoom_level FROM slats ORDER BY space_id ASC, ord ASC",
     )?
-    defer { let _ = SlatSqliteSys.finalize(sl_stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, sl_stmt) }
 
     while true {
         let rc = SlatSqliteSys.step(sl_stmt)
@@ -593,8 +622,8 @@ pub fn Store.load_workspace(s: Store) -> Option<WorkspaceState> needs { SlatSqli
         }
     }
 
-    let meta_stmt = prep(s.db, "SELECT value FROM meta WHERE key = 'active_space_id'")?
-    defer { let _ = SlatSqliteSys.finalize(meta_stmt) }
+    let meta_stmt = prep_cached(s.db, "SELECT value FROM meta WHERE key = 'active_space_id'")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, meta_stmt) }
     let active_space: Option<SpaceId> = if SlatSqliteSys.step(meta_stmt) == SQLITE_ROW {
         let raw_val = read_col_str(meta_stmt, 0i32)
         let parsed = try { Option.Some(std.num.parse_u64(raw_val)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None }
@@ -609,31 +638,121 @@ pub fn Store.load_workspace(s: Store) -> Option<WorkspaceState> needs { SlatSqli
     .Some(WorkspaceState.from_persisted(move spaces, active_space))
 }
 
+priv fn needs_slow_trim(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = b[0u64]
+    let last = b[n - 1u64]
+    first <= 32u8 || first >= 128u8 || last <= 32u8 || last >= 128u8
+}
+
+priv fn should_skip_history_url(url: str) -> bool {
+    let b: [u8] = url
+    let n = b.len()
+    if n == 0u64 {
+        return true
+    }
+    let b0 = b[0u64]
+    if b0 == 97u8 && n == 11u64 && url == "about:blank" {
+        return true
+    }
+    if b0 == 100u8 && n >= 11u64 && url.starts_with("devtools://") {
+        return true
+    }
+    if b0 == 104u8 && n >= 17u64 {
+        if n >= 44u64 && b[4u64] == 115u8 && b[8u64] == 99u8 && url.starts_with("https://chrome-devtools-frontend.appspot.com/") {
+            return true
+        }
+        if b[4u64] == 58u8 && url.starts_with("http://127.0.0.1:") && url.contains("/devtools/") {
+            return true
+        }
+    }
+    false
+}
+
 /// Records or increments a URL visit for FTS5 frecency autocomplete.
 pub fn Store.record_visit(s: Store, url: str, title: str, now_epoch: i64) needs { SlatSqliteSys } fails { StoreError } {
+    let url_bytes: [u8] = url
+    let title_bytes: [u8] = title
+    if !needs_slow_trim(url_bytes) && !needs_slow_trim(title_bytes) {
+        if should_skip_history_url(url) {
+            return
+        }
+        let disp_title: [u8] = if title_bytes.is_empty() { url_bytes } else { title_bytes }
+        let rc = SlatSqliteSys.record_visit(s.db, url_bytes, disp_title, now_epoch)
+        if rc != SQLITE_DONE {
+            fail db_err(s.db, rc)
+        }
+        return
+    }
     let trimmed_url = url.trim()
-    if trimmed_url.is_empty()
-        || trimmed_url == "about:blank"
-        || trimmed_url.starts_with("devtools://")
-        || trimmed_url.starts_with("https://chrome-devtools-frontend.appspot.com/")
-        || (trimmed_url.starts_with("http://127.0.0.1:") && trimmed_url.contains("/devtools/"))
-    {
+    if should_skip_history_url(trimmed_url) {
         return
     }
     let trimmed_title = title.trim()
-    let display_title = if trimmed_title.is_empty() { trimmed_url.clone() } else { trimmed_title }
-    let stmt = prep(
-        s.db,
-        "INSERT INTO history (url, title, visit_count, last_visit_epoch) VALUES (?1, ?2, 1, ?3) ON CONFLICT(url) DO UPDATE SET title = excluded.title, visit_count = history.visit_count + 1, last_visit_epoch = MAX(history.last_visit_epoch, excluded.last_visit_epoch)",
-    )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
-    let _ = SlatSqliteSys.bind_text(stmt, 1i32, trimmed_url)
-    let _ = SlatSqliteSys.bind_text(stmt, 2i32, display_title)
-    let _ = SlatSqliteSys.bind_i64(stmt, 3i32, now_epoch)
-    let rc = SlatSqliteSys.step(stmt)
+    let t_url_b: [u8] = trimmed_url
+    let t_title_b: [u8] = trimmed_title
+    let disp_title: [u8] = if t_title_b.is_empty() { t_url_b } else { t_title_b }
+    let rc = SlatSqliteSys.record_visit(s.db, t_url_b, disp_title, now_epoch)
     if rc != SQLITE_DONE {
         fail db_err(s.db, rc)
     }
+}
+
+priv fn build_fts_prefix_query_into(query: str, mut out_buf: [u8]) -> Option<u64> {
+    let bytes: [u8] = query
+    let n = bytes.len()
+    let cap = out_buf.len()
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    let first = true
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let tok_start = i
+        let has_valid = false
+        while i < n && !is_ascii_ws(bytes[i]) {
+            let b = bytes[i]
+            if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b >= 128u8 {
+                has_valid = true
+            }
+            i = i + 1u64
+        }
+        if has_valid {
+            let needed = (if first { 0u64 } else { 5u64 }) + 1u64 + (i - tok_start) + 2u64
+            if pos + needed > cap {
+                return .None
+            }
+            if !first {
+                out_buf[pos] = 32u8
+                out_buf[pos + 1u64] = 65u8
+                out_buf[pos + 2u64] = 78u8
+                out_buf[pos + 3u64] = 68u8
+                out_buf[pos + 4u64] = 32u8
+                pos = pos + 5u64
+            }
+            first = false
+            out_buf[pos] = 34u8
+            pos = pos + 1u64
+            let j = tok_start
+            while j < i {
+                let b = bytes[j]
+                if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b >= 128u8 {
+                    out_buf[pos] = b
+                    pos = pos + 1u64
+                }
+                j = j + 1u64
+            }
+            out_buf[pos] = 34u8
+            out_buf[pos + 1u64] = 42u8
+            pos = pos + 2u64
+        }
+    }
+    .Some(pos)
 }
 
 priv fn build_fts_prefix_query(query: str) -> str {
@@ -647,25 +766,78 @@ priv fn build_fts_prefix_query(query: str) -> str {
             i = i + 1u64
         }
         if i >= n { break }
-        let tok_buf = std.bytes.Bytes.new()
+        let tok_start = i
+        let has_valid = false
         while i < n && !is_ascii_ws(bytes[i]) {
             let b = bytes[i]
             if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b >= 128u8 {
-                tok_buf.push_byte(b)
+                has_valid = true
             }
             i = i + 1u64
         }
-        if !tok_buf.is_empty() {
+        if has_valid {
             if !first {
                 out.push_str(" AND ")
             }
             first = false
             out.push_byte(34u8)
-            out.push_bytes(tok_buf.view_of())
+            let j = tok_start
+            while j < i {
+                let b = bytes[j]
+                if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b >= 128u8 {
+                    out.push_byte(b)
+                }
+                j = j + 1u64
+            }
             out.push_str("\"*")
         }
     }
     out.to_str() ?? ""
+}
+
+priv fn collect_history_hits(db: u64, stmt: u64, limit: u64) -> Vec<HistoryHit> needs { SlatSqliteSys } fails { StoreError } {
+    let cap = if limit < 64u64 { limit } else { 64u64 }
+    let hits = Vec.with_capacity<HistoryHit>(cap)
+    let row_buf: [u8; 512] = [0u8; 512]
+    let meta: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+    let frec: [f64; 1] = [0.0]
+
+    while true {
+        let rc = SlatSqliteSys.step_history_row(stmt, mut row_buf, mut meta, mut frec)
+        if rc == SQLITE_DONE { break }
+        if rc == SQLITE_ROW {
+            let ulen = meta[0u64].to_u64()
+            let tlen = meta[1u64].to_u64()
+            let url = if ulen > 0u64 {
+                std.text.from_utf8_slice(row_buf[0u64..ulen]) ?? ""
+            } else {
+                ""
+            }
+            let title = if tlen > 0u64 {
+                std.text.from_utf8_slice(row_buf[ulen..(ulen + tlen)]) ?? ""
+            } else {
+                ""
+            }
+            hits.push(HistoryHit {
+                url,
+                title,
+                visit_count: meta[2u64],
+                last_visit_epoch: meta[3u64],
+                frecency: frec[0u64],
+            })
+        } else if rc == SQLITE_ROW_OVERFLOW {
+            hits.push(HistoryHit {
+                url: read_col_str(stmt, 0i32),
+                title: read_col_str(stmt, 1i32),
+                visit_count: meta[2u64],
+                last_visit_epoch: meta[3u64],
+                frecency: frec[0u64],
+            })
+        } else {
+            fail db_err(db, rc)
+        }
+    }
+    move hits
 }
 
 /// Searches history via FTS5 prefix tokens (or recent entries when `query` is blank),
@@ -677,58 +849,30 @@ pub fn Store.search_history(
     limit: u64,
 ) -> Vec<HistoryHit> needs { SlatSqliteSys } fails { StoreError } {
     let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
-    let fts_query = build_fts_prefix_query(query)
-    let hits: Vec<HistoryHit> = []
+    let rc_buf: [i32; 1] = [0i32]
+    let fts_buf: [u8; 512] = [0u8; 512]
 
-    if fts_query.is_empty() {
-        let stmt = prep(
-            s.db,
-            "SELECT url, title, visit_count, last_visit_epoch, (CAST(visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - last_visit_epoch) AS REAL)) / 86400.0)) AS frecency FROM history ORDER BY frecency DESC, last_visit_epoch DESC LIMIT ?2",
-        )?
-        defer { let _ = SlatSqliteSys.finalize(stmt) }
-        let _ = SlatSqliteSys.bind_i64(stmt, 1i32, now_epoch)
-        let _ = SlatSqliteSys.bind_i64(stmt, 2i32, lim)
-        while true {
-            let rc = SlatSqliteSys.step(stmt)
-            if rc == SQLITE_DONE { break }
-            if rc != SQLITE_ROW { fail db_err(s.db, rc) }
-            hits.push(HistoryHit {
-                url: read_col_str(stmt, 0i32),
-                title: read_col_str(stmt, 1i32),
-                visit_count: SlatSqliteSys.col_i64(stmt, 2i32),
-                last_visit_epoch: SlatSqliteSys.col_i64(stmt, 3i32),
-                frecency: SlatSqliteSys.col_f64(stmt, 4i32),
-            })
+    if build_fts_prefix_query_into(query, mut fts_buf) is .Some(fts_len) {
+        let stmt = SlatSqliteSys.begin_history_search(s.db, now_epoch, fts_buf[0u64..fts_len], lim, mut rc_buf)
+        if stmt == 0u64 || rc_buf[0u64] != SQLITE_OK {
+            fail db_err(s.db, rc_buf[0u64])
         }
-    } else {
-        let stmt = prep(
-            s.db,
-            "SELECT h.url, h.title, h.visit_count, h.last_visit_epoch, (CAST(h.visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - h.last_visit_epoch) AS REAL)) / 86400.0)) AS frecency FROM history_fts JOIN history h ON h.id = history_fts.rowid WHERE history_fts MATCH ?2 ORDER BY frecency DESC, h.last_visit_epoch DESC LIMIT ?3",
-        )?
-        defer { let _ = SlatSqliteSys.finalize(stmt) }
-        let _ = SlatSqliteSys.bind_i64(stmt, 1i32, now_epoch)
-        let _ = SlatSqliteSys.bind_text(stmt, 2i32, fts_query)
-        let _ = SlatSqliteSys.bind_i64(stmt, 3i32, lim)
-        while true {
-            let rc = SlatSqliteSys.step(stmt)
-            if rc == SQLITE_DONE { break }
-            if rc != SQLITE_ROW { fail db_err(s.db, rc) }
-            hits.push(HistoryHit {
-                url: read_col_str(stmt, 0i32),
-                title: read_col_str(stmt, 1i32),
-                visit_count: SlatSqliteSys.col_i64(stmt, 2i32),
-                last_visit_epoch: SlatSqliteSys.col_i64(stmt, 3i32),
-                frecency: SlatSqliteSys.col_f64(stmt, 4i32),
-            })
-        }
+        defer { let _ = SlatSqliteSys.end_history_search(stmt) }
+        return collect_history_hits(s.db, stmt, limit)?
     }
 
-    move hits
+    let fts_query = build_fts_prefix_query(query)
+    let stmt = SlatSqliteSys.begin_history_search(s.db, now_epoch, fts_query, lim, mut rc_buf)
+    if stmt == 0u64 || rc_buf[0u64] != SQLITE_OK {
+        fail db_err(s.db, rc_buf[0u64])
+    }
+    defer { let _ = SlatSqliteSys.end_history_search(stmt) }
+    collect_history_hits(s.db, stmt, limit)?
 }
 
 pub fn Store.delete_history_url(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(s.db, "DELETE FROM history WHERE url = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "DELETE FROM history WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
     let rc = SlatSqliteSys.step(stmt)
     if rc != SQLITE_DONE { fail db_err(s.db, rc) }
@@ -769,11 +913,11 @@ pub fn Store.upsert_bookmark(
     let display_title = if trimmed_title.is_empty() { trimmed_url.clone() } else { trimmed_title }
     let clean_folder = folder.trim()
 
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "INSERT INTO bookmarks (title, url, folder, space_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder, space_id = excluded.space_id",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, display_title)
     let _ = SlatSqliteSys.bind_text(stmt, 2i32, trimmed_url)
     let _ = SlatSqliteSys.bind_text(stmt, 3i32, clean_folder)
@@ -786,8 +930,8 @@ pub fn Store.upsert_bookmark(
     let rc = SlatSqliteSys.step(stmt)
     if rc != SQLITE_DONE { fail db_err(s.db, rc) }
 
-    let sel = prep(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(sel) }
+    let sel = prep_cached(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, sel) }
     let _ = SlatSqliteSys.bind_text(sel, 1i32, trimmed_url)
     let src = SlatSqliteSys.step(sel)
     if src != SQLITE_ROW { fail db_err(s.db, src) }
@@ -795,8 +939,8 @@ pub fn Store.upsert_bookmark(
 }
 
 pub fn Store.remove_bookmark_by_url(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(s.db, "DELETE FROM bookmarks WHERE url = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "DELETE FROM bookmarks WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
     let rc = SlatSqliteSys.step(stmt)
     if rc != SQLITE_DONE { fail db_err(s.db, rc) }
@@ -804,8 +948,8 @@ pub fn Store.remove_bookmark_by_url(s: Store, url: str) -> bool needs { SlatSqli
 }
 
 pub fn Store.remove_bookmark_by_id(s: Store, id: i64) -> bool needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(s.db, "DELETE FROM bookmarks WHERE id = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "DELETE FROM bookmarks WHERE id = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_i64(stmt, 1i32, id)
     let rc = SlatSqliteSys.step(stmt)
     if rc != SQLITE_DONE { fail db_err(s.db, rc) }
@@ -813,16 +957,16 @@ pub fn Store.remove_bookmark_by_id(s: Store, id: i64) -> bool needs { SlatSqlite
 }
 
 pub fn Store.is_bookmarked(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(s.db, "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
     SlatSqliteSys.step(stmt) == SQLITE_ROW
 }
 
 pub fn Store.list_bookmarks(s: Store, limit: u64) -> Vec<BookmarkRecord> needs { SlatSqliteSys } fails { StoreError } {
     let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
-    let stmt = prep(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks ORDER BY created_at DESC, id DESC LIMIT ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks ORDER BY created_at DESC, id DESC LIMIT ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_i64(stmt, 1i32, lim)
     let out: Vec<BookmarkRecord> = []
     while true {
@@ -840,11 +984,11 @@ pub fn Store.search_bookmarks(s: Store, query: str, limit: u64) -> Vec<BookmarkR
         return s.list_bookmarks(limit)?
     }
     let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "SELECT b.id, b.title, b.url, b.folder, b.space_id, b.created_at FROM bookmarks_fts JOIN bookmarks b ON b.id = bookmarks_fts.rowid WHERE bookmarks_fts MATCH ?1 ORDER BY b.created_at DESC, b.id DESC LIMIT ?2",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, fts_query)
     let _ = SlatSqliteSys.bind_i64(stmt, 2i32, lim)
     let out: Vec<BookmarkRecord> = []
@@ -967,11 +1111,11 @@ pub fn Store.import_bookmarks_html(s: Store, html: str, now: i64) -> u64 needs {
     exec_sql(s.db, "SAVEPOINT import_bookmarks")?
     errdefer { let _ = SlatSqliteSys.exec(s.db, "ROLLBACK TO SAVEPOINT import_bookmarks; RELEASE SAVEPOINT import_bookmarks;") }
 
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "INSERT INTO bookmarks (title, url, folder, space_id, created_at) VALUES (?1, ?2, ?3, NULL, ?4) ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder, space_id = excluded.space_id",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
 
     let imported: u64 = 0u64
     let current_folder = ""
@@ -1033,8 +1177,8 @@ pub fn Store.import_bookmarks_html(s: Store, html: str, now: i64) -> u64 needs {
 
 pub fn Store.get_site_pref(s: Store, host: str) -> SitePref needs { SlatSqliteSys } fails { StoreError } {
     let normalized = to_ascii_lower(host.trim())
-    let stmt = prep(s.db, "SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, normalized)
     if SlatSqliteSys.step(stmt) == SQLITE_ROW {
         SitePref {
@@ -1049,11 +1193,11 @@ pub fn Store.get_site_pref(s: Store, host: str) -> SitePref needs { SlatSqliteSy
 pub fn Store.set_site_pref(s: Store, host: str, pref: SitePref) needs { SlatSqliteSys } fails { StoreError } {
     let normalized = to_ascii_lower(host.trim())
     if normalized.is_empty() { return }
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "INSERT INTO site_prefs (host, zoom_level, shield_enabled) VALUES (?1, ?2, ?3) ON CONFLICT(host) DO UPDATE SET zoom_level = excluded.zoom_level, shield_enabled = excluded.shield_enabled",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_text(stmt, 1i32, normalized)
     let _ = SlatSqliteSys.bind_f64(stmt, 2i32, pref.zoom_level)
     let _ = SlatSqliteSys.bind_i64(stmt, 3i32, if pref.shield_enabled { 1i64 } else { 0i64 })
@@ -1062,11 +1206,11 @@ pub fn Store.set_site_pref(s: Store, host: str, pref: SitePref) needs { SlatSqli
 }
 
 pub fn Store.upsert_download(s: Store, rec: DownloadRecord) needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "INSERT INTO downloads (download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(download_id) DO UPDATE SET filename = excluded.filename, url = excluded.url, path = COALESCE(excluded.path, downloads.path), received_bytes = excluded.received_bytes, total_bytes = COALESCE(excluded.total_bytes, downloads.total_bytes), status = excluded.status, error = excluded.error",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_i64(stmt, 1i32, rec.download_id.to_i64())
     let _ = SlatSqliteSys.bind_text(stmt, 2i32, rec.filename)
     let _ = SlatSqliteSys.bind_text(stmt, 3i32, rec.url)
@@ -1094,11 +1238,11 @@ pub fn Store.upsert_download(s: Store, rec: DownloadRecord) needs { SlatSqliteSy
 
 pub fn Store.list_downloads(s: Store, limit: u64) -> Vec<DownloadRecord> needs { SlatSqliteSys } fails { StoreError } {
     let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
-    let stmt = prep(
+    let stmt = prep_cached(
         s.db,
         "SELECT download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch FROM downloads ORDER BY started_at_epoch DESC, download_id DESC LIMIT ?1",
     )?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_i64(stmt, 1i32, lim)
     let out: Vec<DownloadRecord> = []
     while true {
@@ -1125,8 +1269,8 @@ pub fn Store.list_downloads(s: Store, limit: u64) -> Vec<DownloadRecord> needs {
 }
 
 pub fn Store.delete_download(s: Store, download_id: u64) -> bool needs { SlatSqliteSys } fails { StoreError } {
-    let stmt = prep(s.db, "DELETE FROM downloads WHERE download_id = ?1")?
-    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let stmt = prep_cached(s.db, "DELETE FROM downloads WHERE download_id = ?1")?
+    defer { let _ = SlatSqliteSys.release_cached(s.db, stmt) }
     let _ = SlatSqliteSys.bind_i64(stmt, 1i32, download_id.to_i64())
     let rc = SlatSqliteSys.step(stmt)
     if rc != SQLITE_DONE { fail db_err(s.db, rc) }
