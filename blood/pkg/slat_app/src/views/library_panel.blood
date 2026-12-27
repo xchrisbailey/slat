@@ -1,0 +1,352 @@
+namespace slat_app
+
+priv fn library_unique_folders(bookmarks: [slat_core.BookmarkRecord]) -> Vec<str> {
+    let folders: Vec<str> = []
+    for bm in bookmarks {
+        if !bm.folder.is_empty() {
+            let exists = for f in folders {
+                if f == bm.folder { break true }
+            } else { false }
+            if !exists {
+                folders.push(bm.folder.clone())
+            }
+        }
+    }
+    folders.sort()
+    move folders
+}
+
+priv fn draw_lib_tab_pill(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let pill_st = if active {
+        v.style(ui.Style { bg: .Some(pal.accent), radius: 7.0f32, pad: ui.Insets.xy(10.0f32, 5.0f32) })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.well),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(10.0f32, 5.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { pal.accent_fg } else { pal.fg_muted }),
+        font: pal.font_sans(12.0f32, if active { 600.0f32 } else { 500.0f32 }),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_lib_action_pill(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let btn_st = if primary {
+        v.style(ui.Style { bg: .Some(pal.accent), radius: 6.0f32, pad: ui.Insets.xy(8.0f32, 4.0f32) })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(8.0f32, 4.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if primary { pal.accent_fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.0f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+/// Renders the frosted Library overlay for Bookmarks (`Cmd+Shift+B`) & History FTS5 search (`Cmd+Y`).
+pub fn draw_library_panel(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let modal_w = slat_core.f32_clamp(vp.w - 32.0f32, 320.0f32, 680.0f32)
+    let modal_h = slat_core.f32_clamp(vp.h - 48.0f32, 280.0f32, 560.0f32)
+    let list_max_h = slat_core.f32_clamp(modal_h - 196.0f32, 100.0f32, 340.0f32)
+    let tab = app.library.tab
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 9.0f32,
+        pad: ui.Insets.xy(12.0f32, 9.0f32),
+        clip_children: true,
+    })
+    let input_font = pal.font_sans(13.0f32, 450.0f32)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        color: .Some(pal.fg),
+        font: input_font,
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(14.5f32, 650.0f32), text_trim: .Cap })
+    let item_title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let mono_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let hint_accent_st = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let empty_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(12.5f32, 500.0f32), text_trim: .Cap })
+    let folder_pill_st = v.style(ui.Style { bg: .Some(pal.surface), corners: .Capsule, pad: ui.Insets.xy(6.0f32, 1.0f32) })
+
+    v.col("library-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseLibrary)
+
+        v.col("library-dialog", ui.Box {
+            w: .Fixed { pt: modal_w },
+            max_w: modal_w,
+            h: .Hug,
+            max_h: modal_h,
+            gap: 10.0f32,
+            pad: ui.Insets.all(16.0f32),
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("library-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 10.0f32,
+                align: .Center,
+                justify: .SpaceBetween,
+            }) { mut v =>
+                v.row("tabs-left", ui.Box { w: .Hug, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                    v.text("title", "Library", title_st)
+                    draw_lib_tab_pill(
+                        mut v,
+                        "library-tab-bookmarks",
+                        "Bookmarks (${app.library_bookmarks.len()})",
+                        tab == .Bookmarks,
+                        pal,
+                        .OpenLibraryTab(.Bookmarks),
+                    )
+                    draw_lib_tab_pill(
+                        mut v,
+                        "library-tab-history",
+                        "History (${app.library_history.len()})",
+                        tab == .History,
+                        pal,
+                        .OpenLibraryTab(.History),
+                    )
+                }
+                v.row("hdr-right", ui.Box { w: .Hug, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                    draw_kbd_pill(mut v, "esc", "Esc", pal)
+                    draw_close_button(mut v, "library-panel-close", pal, .CloseLibrary)
+                }
+            }
+
+            draw_hairline_h(mut v, "library-hairline", pal)
+
+            // Search input
+            let placeholder = match tab {
+                .Bookmarks => "Search bookmarks by title, URL, or folder..."
+                .History => "Search browsing history..."
+            }
+            v.field(
+                "library-search-input",
+                placeholder,
+                app.library.query,
+                ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed { pt: 34.0f32 },
+                    font: .Some(input_font),
+                    style: input_st,
+                },
+                { move next => SlatMsg.LibraryQueryChanged(move next) },
+            )
+            v.on_key(.Escape, ui.Mods {}, .CloseLibrary)
+
+            // Toolbar (folder filters + export/import OR history clear)
+            match tab {
+                .Bookmarks => {
+                    let folders = library_unique_folders(app.library_bookmarks.view_of())
+                    let max_folders = if folders.len() > 4u64 { 4u64 } else { folders.len() }
+                    v.row("library-toolbar", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 6.0f32,
+                        align: .Center,
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.row("library-folder-pills", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 5.0f32,
+                            align: .Center,
+                            style: v.style(ui.Style { clip_children: true }),
+                        }) { mut v =>
+                            draw_lib_tab_pill(
+                                mut v,
+                                "library-folder-all",
+                                "All",
+                                app.library.selected_folder.is_none(),
+                                pal,
+                                .LibrarySelectFolder(.None),
+                            )
+                            for fi in 0u64..max_folders {
+                                let f = folders[fi]
+                                let active = match app.library.selected_folder {
+                                    .Some(sel) => sel == f
+                                    .None => false
+                                }
+                                draw_lib_tab_pill(
+                                    mut v,
+                                    "library-folder-${fi}",
+                                    elide_text(f, 12u64),
+                                    active,
+                                    pal,
+                                    .LibrarySelectFolder(.Some(f.clone())),
+                                )
+                            }
+                        }
+                        v.row("library-bm-actions", ui.Box { w: .Hug, h: .Hug, gap: 5.0f32, align: .Center }) { mut v =>
+                            draw_lib_action_pill(mut v, "library-export-html", "Export HTML", false, pal, .LibraryExportBookmarks)
+                            draw_lib_action_pill(mut v, "library-import-html", "Import HTML", false, pal, .LibraryImportBookmarks)
+                        }
+                    }
+                }
+                .History => {
+                    v.row("library-toolbar", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 6.0f32,
+                        align: .Center,
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.text("library-history-hint", "Sorted by FTS5 frecency", mono_subtle_st)
+                        draw_lib_action_pill(mut v, "library-clear-history", "Clear History", false, pal, .LibraryClearHistory)
+                    }
+                }
+            }
+
+            // Results list
+            v.scroll("library-list", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                max_h: list_max_h,
+                gap: 6.0f32,
+            }) { mut v =>
+                match tab {
+                    .Bookmarks => {
+                        let shown_count: u64 = 0u64
+                        for bi in 0u64..app.library_bookmarks.len() {
+                            let bm = app.library_bookmarks[bi]
+                            let matches_folder = match app.library.selected_folder {
+                                .Some(sf) => bm.folder == sf
+                                .None => true
+                            }
+                            if !matches_folder { continue }
+                            shown_count = shown_count + 1u64
+                            let display_title = if bm.title.is_empty() { bm.url.clone() } else { bm.title.clone() }
+                            v.row_at("library-bm-row", bi, ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 10.0f32,
+                                align: .Center,
+                                style: row_st,
+                            }) { mut v =>
+                                v.col("info", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 3.0f32,
+                                    style: v.style(ui.Style { clip_children: true }),
+                                }) { mut v =>
+                                    v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                        v.text_box("t", elide_text(display_title, 34u64), .Fill, .Hug, item_title_st)
+                                        if !bm.folder.is_empty() {
+                                            v.row("fld", ui.Box { w: .Hug, h: .Hug, align: .Center, style: folder_pill_st }) { mut v =>
+                                                v.text("f", elide_text(bm.folder, 12u64), mono_muted_st)
+                                            }
+                                        }
+                                    }
+                                    v.text_box("u", elide_text(bm.url, 44u64), .Fill, .Hug, mono_subtle_st)
+                                }
+                                v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 5.0f32, align: .Center }) { mut v =>
+                                    draw_lib_action_pill(mut v, "open", "Open", true, pal, .LibraryOpenUrlCurrent(bm.url.clone()))
+                                    draw_lib_action_pill(mut v, "new", "New Slat", false, pal, .LibraryOpenUrlNewSlat(bm.url.clone()))
+                                    draw_lib_action_pill(mut v, "del", "Delete", false, pal, .LibraryDeleteBookmark(bm.id))
+                                }
+                            }
+                        }
+                        if shown_count == 0u64 {
+                            v.row("bm-empty", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0f32, 24.0f32) }) { mut v =>
+                                v.text("e", "No matching bookmarks. Press Cmd+D to bookmark the focused page.", empty_st)
+                            }
+                        }
+                    }
+                    .History => {
+                        if app.library_history.is_empty() {
+                            v.row("hist-empty", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0f32, 24.0f32) }) { mut v =>
+                                v.text("e", "No browsing history matches your filter.", empty_st)
+                            }
+                        } else {
+                            for hi in 0u64..app.library_history.len() {
+                                let hit = app.library_history[hi]
+                                let display_title = if hit.title.is_empty() { hit.url.clone() } else { hit.title.clone() }
+                                v.row_at("library-hist-row", hi, ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 10.0f32,
+                                    align: .Center,
+                                    style: row_st,
+                                }) { mut v =>
+                                    v.col("info", ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        gap: 3.0f32,
+                                        style: v.style(ui.Style { clip_children: true }),
+                                    }) { mut v =>
+                                        v.row("trow", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                            v.text_box("t", elide_text(display_title, 32u64), .Fill, .Hug, item_title_st)
+                                            v.text("vis", "${hit.visit_count} visits", mono_subtle_st)
+                                        }
+                                        v.text_box("u", elide_text(hit.url, 44u64), .Fill, .Hug, mono_subtle_st)
+                                    }
+                                    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 5.0f32, align: .Center }) { mut v =>
+                                        draw_lib_action_pill(mut v, "open", "Open", true, pal, .LibraryOpenUrlCurrent(hit.url.clone()))
+                                        draw_lib_action_pill(mut v, "new", "New Slat", false, pal, .LibraryOpenUrlNewSlat(hit.url.clone()))
+                                        draw_lib_action_pill(mut v, "del", "Remove", false, pal, .LibraryDeleteHistory(hit.url.clone()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if app.library.feedback is .Some(msg) {
+                v.text_box("library-feedback", elide_text(msg, 68u64), .Fill, .Hug, hint_accent_st)
+            }
+        }
+    }
+}

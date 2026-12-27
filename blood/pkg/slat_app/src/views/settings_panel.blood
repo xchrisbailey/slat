@@ -1,0 +1,819 @@
+namespace slat_app
+
+priv fn draw_set_seg_chip(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let chip_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(9.0f32, 4.5f32),
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(9.0f32, 4.5f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { pal.fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.5f32, if active { 600.0f32 } else { 500.0f32 }),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_set_choice_chip(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let chip_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.surface_active),
+            border_w: 1.0f32,
+            border: .Some(pal.border_focus),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(9.0f32, 5.0f32),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(9.0f32, 5.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { pal.fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.5f32, if active { 600.0f32 } else { 500.0f32 }),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_set_swatch_chip(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    swatch: ui.Color,
+    active: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let chip_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.surface_active),
+            border_w: 1.0f32,
+            border: .Some(pal.border_focus),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(9.0f32, 5.0f32),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(9.0f32, 5.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { pal.fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.5f32, if active { 600.0f32 } else { 500.0f32 }),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0f32, align: .Center, style: chip_st }) { mut v =>
+        draw_status_dot(mut v, "dot", swatch, 10.0f32)
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_set_button(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let btn_st = if primary {
+        v.style(ui.Style { bg: .Some(pal.accent), radius: 7.0f32, pad: ui.Insets.xy(11.0f32, 6.0f32) })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border),
+            radius: 7.0f32,
+            pad: ui.Insets.xy(11.0f32, 6.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if primary { pal.accent_fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.5f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_preset_chip(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    preset: slat_core.ThemePreset,
+    active: bool,
+    pal: ThemePalette,
+) {
+    let (bg_sw, acc_sw) = ThemePalette.preset_swatch(preset)
+    let chip_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.surface_active),
+            border_w: 1.5f32,
+            border: .Some(pal.border_focus),
+            radius: 9.0f32,
+            pad: ui.Insets.xy(8.0f32, 6.0f32),
+            clip_children: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 9.0f32,
+            pad: ui.Insets.xy(8.0f32, 6.0f32),
+            clip_children: true,
+        })
+    }
+    let sw_st = v.style(ui.Style { border_w: 1.0f32, border: .Some(pal.border), radius: 5.0f32, clip_children: true })
+    let title_st = v.style(ui.Style {
+        color: .Some(if active { pal.fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.0f32, if active { 600.0f32 } else { 520.0f32 }),
+        text_trim: .Cap,
+    })
+    let sub_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(9.5f32, 450.0f32), text_trim: .Cap })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0f32, align: .Center, style: chip_st }) { mut v =>
+        v.row("swatch", ui.Box { w: .Fixed { pt: 18.0f32 }, h: .Fixed { pt: 18.0f32 }, style: sw_st }) { mut v =>
+            v.rect("l", ui.Box { w: .Fixed { pt: 8.0f32 }, h: .Fill, style: v.style(ui.Style { bg: .Some(bg_sw) }) })
+            v.rect("r", ui.Box { w: .Fixed { pt: 8.0f32 }, h: .Fill, style: v.style(ui.Style { bg: .Some(acc_sw) }) })
+        }
+        v.col("txt", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 1.0f32,
+            style: v.style(ui.Style { clip_children: true }),
+        }) { mut v =>
+            v.text_box("t", elide_text(preset.label(), 14u64), .Fill, .Hug, title_st)
+            v.text_box("s", elide_text(preset.subtitle(), 14u64), .Fill, .Hug, sub_st)
+        }
+    }
+    v.on_click(.SettingsSetThemePreset(preset))
+}
+
+priv fn draw_settings_general_tab(
+    app: SlatApp,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    track_st: ui.StyleId,
+    input_st: ui.StyleId,
+    input_font: ui.Font,
+    heading_st: ui.StyleId,
+    body_fg_st: ui.StyleId,
+    body_muted_st: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    let presets: [(str, str, str); 4] = [
+        ("settings-search-ddg", "DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+        ("settings-search-kagi", "Kagi", "https://kagi.com/search?q={query}"),
+        ("settings-search-google", "Google", "https://www.google.com/search?q={query}"),
+        ("settings-search-brave", "Brave", "https://search.brave.com/search?q={query}"),
+    ]
+    v.col("settings-pane-general", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+        // Search Engine card
+        v.col("card-search", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Search Engine", .Fill, .Hug, heading_st)
+            v.text_box("d", "Use {query} where search terms should be inserted.", .Fill, .Hug, body_muted_st)
+            v.row("sp-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 0u64..2u64 {
+                    let (k, lbl, tmpl) = presets[i]
+                    draw_set_choice_chip(mut v, k, lbl, app.config.search_engine_url == tmpl, pal, .SettingsSetSearchEngine(tmpl.clone()))
+                }
+            }
+            v.row("sp-bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 2u64..4u64 {
+                    let (k, lbl, tmpl) = presets[i]
+                    draw_set_choice_chip(mut v, k, lbl, app.config.search_engine_url == tmpl, pal, .SettingsSetSearchEngine(tmpl.clone()))
+                }
+            }
+            v.row("search-in-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                v.field(
+                    "settings-search-input",
+                    "https://duckduckgo.com/?q={query}",
+                    app.settings.search_engine_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                    { move next => SlatMsg.SettingsSearchInputChanged(move next) },
+                )
+                v.on_key(.Enter, ui.Mods {}, .SettingsSaveSearchEngine)
+                v.on_key(.Escape, ui.Mods {}, .CloseSettings)
+                draw_set_button(mut v, "settings-search-save", "Save", true, pal, .SettingsSaveSearchEngine)
+            }
+        }
+
+        // New Slat Page card
+        v.col("card-newslat", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "New Slat Page", .Fill, .Hug, heading_st)
+            v.text_box("d", "Initial URL loaded when opening a new Slat (Cmd+T).", .Fill, .Hug, body_muted_st)
+            v.row("ns-track-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("ns-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    draw_set_seg_chip(mut v, "settings-newslat-ddg", "DuckDuckGo", app.config.default_new_slat_url == "https://duckduckgo.com", pal, .SettingsSetNewSlatUrl("https://duckduckgo.com"))
+                    draw_set_seg_chip(mut v, "settings-newslat-blank", "Blank", app.config.default_new_slat_url == "about:blank", pal, .SettingsSetNewSlatUrl("about:blank"))
+                }
+            }
+            v.row("ns-in-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                v.field(
+                    "settings-newslat-input",
+                    "https://duckduckgo.com",
+                    app.settings.new_slat_url_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                    { move next => SlatMsg.SettingsNewSlatInputChanged(move next) },
+                )
+                v.on_key(.Enter, ui.Mods {}, .SettingsSaveNewSlatUrl)
+                v.on_key(.Escape, ui.Mods {}, .CloseSettings)
+                draw_set_button(mut v, "settings-newslat-save", "Save", true, pal, .SettingsSaveNewSlatUrl)
+            }
+        }
+
+        // Updates card
+        let (upd_text, upd_color): (str, ui.Color) = match app.update_state {
+            .Idle => ("Checks GitHub Releases (signed & notarized DMGs).", pal.fg_muted)
+            .Checking => ("Checking for updates…", pal.fg_muted)
+            .UpToDate { .. } => ("Slat is up to date.", pal.success)
+            .Available(r) => ("Update v${r.version} is available.", pal.accent)
+            .Downloading { release, progress_pct } => match progress_pct {
+                .Some(pct) => ("Downloading v${release.version} (${pct}%)…", pal.fg_muted)
+                .None => ("Downloading v${release.version}…", pal.fg_muted)
+            }
+            .Verifying { .. } => ("Verifying checksum, signature & Gatekeeper…", pal.fg_muted)
+            .Installing { .. } => ("Installing update & restarting…", pal.accent)
+            .Error(err) => (err.clone(), pal.danger)
+        }
+        let upd_st = v.style(ui.Style { color: .Some(upd_color), font: pal.font_sans(11.5f32, 450.0f32) })
+        let auto_lbl = if app.config.auto_check_updates { "Auto-check updates: On" } else { "Auto-check updates: Off" }
+
+        v.col("card-updates", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Updates", .Fill, .Hug, heading_st)
+            v.text_box("cur", "Current version: v${CURRENT_VERSION}", .Fill, .Hug, body_fg_st)
+            v.text_box("st", upd_text, .Fill, .Hug, upd_st)
+            v.row("auto-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_set_choice_chip(mut v, "settings-auto-check-updates", auto_lbl, app.config.auto_check_updates, pal, .SettingsToggleAutoCheckUpdates)
+            }
+            v.row("upd-acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                if app.update_state is .Available(rel) {
+                    draw_set_button(mut v, "settings-update-install", "Install v${rel.version} & Relaunch", true, pal, .SettingsInstallUpdate)
+                    draw_set_button(mut v, "settings-update-notes", "Release Notes", false, pal, .SettingsOpenReleaseNotes)
+                }
+                if !app.update_state.is_busy() {
+                    draw_set_button(mut v, "settings-update-check", "Check for Updates", false, pal, .SettingsCheckForUpdates)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_appearance_tab(
+    app: SlatApp,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    track_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    body_muted_st: ui.StyleId,
+    sub_muted_st: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    v.col("settings-pane-appearance", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+        // Theme Preset & Light/Dark card
+        v.col("card-theme", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Theme Preset & Appearance", .Fill, .Hug, heading_st)
+            v.text_box("d", "Switch between curated visual styles or fine-tune individual controls below.", .Fill, .Hug, body_muted_st)
+            v.row("presets-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 0u64..3u64 {
+                    let p = slat_core.THEME_PRESET_ALL[i]
+                    draw_preset_chip(mut v, "p-${i}", p, app.config.theme_preset == p, pal)
+                }
+            }
+            v.row("presets-bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 3u64..5u64 {
+                    let p = slat_core.THEME_PRESET_ALL[i]
+                    draw_preset_chip(mut v, "p-${i}", p, app.config.theme_preset == p, pal)
+                }
+            }
+            v.text_box("sub", "Light / Dark override", .Fill, .Hug, sub_muted_st)
+            v.row("mode-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("mode-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    draw_set_seg_chip(mut v, "settings-theme-system", "System", app.config.theme == .System, pal, .SettingsSetThemeMode(.System))
+                    draw_set_seg_chip(mut v, "settings-theme-light", "Light", app.config.theme == .Light, pal, .SettingsSetThemeMode(.Light))
+                    draw_set_seg_chip(mut v, "settings-theme-dark", "Dark", app.config.theme == .Dark, pal, .SettingsSetThemeMode(.Dark))
+                }
+            }
+        }
+
+        // Accent Color card
+        v.col("card-accent", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Accent Color", .Fill, .Hug, heading_st)
+            v.text_box("d", "Highlight color for focused Slats, active pills, and primary actions.", .Fill, .Hug, body_muted_st)
+            v.row("acc-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 0u64..3u64 {
+                    let a = slat_core.ACCENT_COLOR_ALL[i]
+                    draw_set_swatch_chip(mut v, "a-${i}", a.label(), ThemePalette.accent_swatch(a, pal.is_dark), app.config.accent_color == a, pal, .SettingsSetAccentColor(a))
+                }
+            }
+            v.row("acc-bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 3u64..6u64 {
+                    let a = slat_core.ACCENT_COLOR_ALL[i]
+                    draw_set_swatch_chip(mut v, "a-${i}", a.label(), ThemePalette.accent_swatch(a, pal.is_dark), app.config.accent_color == a, pal, .SettingsSetAccentColor(a))
+                }
+            }
+        }
+
+        // Typography card
+        v.col("card-typo", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Typography", .Fill, .Hug, heading_st)
+            v.text_box("s1", "UI typeface", .Fill, .Hug, sub_muted_st)
+            v.row("f-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 0u64..3u64 {
+                    let f = slat_core.UI_FONT_ALL[i]
+                    draw_set_choice_chip(mut v, "f-${i}", f.label(), app.config.ui_font == f, pal, .SettingsSetUiFont(f))
+                }
+            }
+            v.row("f-bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                for i in 3u64..5u64 {
+                    let f = slat_core.UI_FONT_ALL[i]
+                    draw_set_choice_chip(mut v, "f-${i}", f.label(), app.config.ui_font == f, pal, .SettingsSetUiFont(f))
+                }
+            }
+            v.text_box("s2", "Text size", .Fill, .Hug, sub_muted_st)
+            v.row("sz-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("sz-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    for i in 0u64..3u64 {
+                        let sz = slat_core.UI_FONT_SIZE_ALL[i]
+                        draw_set_seg_chip(mut v, "sz-${i}", sz.label(), app.config.font_size == sz, pal, .SettingsSetFontSize(sz))
+                    }
+                }
+            }
+        }
+
+        // Workspace Layout & Corners card
+        v.col("card-layout", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Workspace Layout & Corners", .Fill, .Hug, heading_st)
+            v.text_box("s1", "Navigation rail placement", .Fill, .Hug, sub_muted_st)
+            v.row("rail-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                v.row("rail-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    for i in 0u64..2u64 {
+                        let pos = slat_core.RAIL_POSITION_ALL[i]
+                        draw_set_seg_chip(mut v, "r-${i}", pos.label(), app.config.rail_position == pos, pal, .SettingsSetRailPosition(pos))
+                    }
+                }
+                if app.config.rail_position == .Left {
+                    draw_set_choice_chip(
+                        mut v,
+                        "settings-sidebar-toggle",
+                        if app.config.sidebar_collapsed { "Expand Sidebar" } else { "Collapse Sidebar" },
+                        app.config.sidebar_collapsed,
+                        pal,
+                        .ToggleSidebarCollapsed,
+                    )
+                }
+            }
+            v.text_box("s2", "Window padding (breathing room around Slats)", .Fill, .Hug, sub_muted_st)
+            v.row("pad-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("pad-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    for i in 0u64..3u64 {
+                        let pad = slat_core.WINDOW_PADDING_ALL[i]
+                        draw_set_seg_chip(mut v, "pad-${i}", pad.label(), app.config.window_padding == pad, pal, .SettingsSetWindowPadding(pad))
+                    }
+                }
+            }
+            v.text_box("s3", "Gap between Slats", .Fill, .Hug, sub_muted_st)
+            v.row("gap-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("gap-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    for i in 0u64..3u64 {
+                        let g = slat_core.SLAT_GAP_ALL[i]
+                        draw_set_seg_chip(mut v, "gap-${i}", g.label(), app.config.slat_gap == g, pal, .SettingsSetSlatGap(g))
+                    }
+                }
+            }
+            v.text_box("s4", "Slat corner radius", .Fill, .Hug, sub_muted_st)
+            v.row("rad-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.row("rad-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    for i in 0u64..3u64 {
+                        let r = slat_core.CORNER_RADIUS_ALL[i]
+                        draw_set_seg_chip(mut v, "rad-${i}", r.label(), app.config.corner_radius == r, pal, .SettingsSetCornerRadius(r))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_keybindings_tab(
+    app: SlatApp,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    body_muted_st: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    let label_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let reset_txt_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.0f32, 450.0f32), text_trim: .Cap })
+    let rec_btn_st = v.style(ui.Style { bg: .Some(pal.accent), border_w: 1.0f32, border: .Some(pal.accent), radius: 6.0f32, pad: ui.Insets.xy(9.0f32, 4.0f32) })
+    let cust_btn_st = v.style(ui.Style { bg: .Some(pal.surface_active), hover_bg: .Some(pal.surface_hover), border_w: 1.0f32, border: .Some(pal.border_focus), radius: 6.0f32, pad: ui.Insets.xy(9.0f32, 4.0f32) })
+    let idle_btn_st = v.style(ui.Style { bg: .Some(pal.surface), hover_bg: .Some(pal.surface_hover), border_w: 1.0f32, border: .Some(pal.border_subtle), radius: 6.0f32, pad: ui.Insets.xy(9.0f32, 4.0f32) })
+    let reset_btn_st = v.style(ui.Style { hover_bg: .Some(pal.surface_hover), radius: 6.0f32, pad: ui.Insets.xy(6.0f32, 4.0f32) })
+    let kc_rec_st = v.style(ui.Style { color: .Some(pal.accent_fg), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let kc_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let kc_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let kc_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(11.0f32), text_trim: .Cap })
+
+    let specs = slat_core.keybinding_specs()
+
+    v.col("settings-pane-keybindings", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+        v.col("settings-card-kb-intro", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Keyboard Shortcuts & Guardrails", .Fill, .Hug, heading_st)
+            v.text_box(
+                "d",
+                "Click a shortcut button to record a new key or Cmd chord. Press Esc to cancel. Option / Option+Shift chords are reserved for Spaceman WM.",
+                .Fill,
+                .Hug,
+                body_muted_st,
+            )
+            v.row("reset-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_set_button(mut v, "settings-kb-reset-all", "Reset All Shortcuts", false, pal, .SettingsResetAllKeybindings)
+            }
+        }
+
+        for ci in 0u64..3u64 {
+            let cat = slat_core.KEYBINDING_CATEGORY_ALL[ci]
+            v.col_at("kb-cat", ci, ui.Box { w: .Fill, h: .Hug, gap: 7.0f32, style: card_st }) { mut v =>
+                v.text_box("h", cat.label(), .Fill, .Hug, heading_st)
+                for si in 0u64..specs.len() {
+                    let spec = specs[si]
+                    if spec.category != cat { continue }
+                    let is_rec = match app.settings.recording_action {
+                        .Some(r) => r == spec.id
+                        .None => false
+                    }
+                    let effective = app.config.keybindings.effective_key_for(spec.id)
+                    let customized = app.config.keybindings.is_action_rebound(spec.id)
+                    let key_label = if is_rec { "Press key..." } else { slat_core.KeymapOverrides.format_chord(effective) }
+                    v.row_at("kb-row", si, ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                        v.text_box("lbl", elide_text(spec.label, 34u64), .Fill, .Hug, label_st)
+                        v.row("rec", ui.Box {
+                            w: .Hug,
+                            h: .Hug,
+                            align: .Center,
+                            style: if is_rec { rec_btn_st } else if customized { cust_btn_st } else { idle_btn_st },
+                        }) { mut v =>
+                            let txt_st = if is_rec {
+                                kc_rec_st
+                            } else if customized {
+                                kc_fg_st
+                            } else if effective.is_empty() {
+                                kc_subtle_st
+                            } else {
+                                kc_muted_st
+                            }
+                            v.text("k", key_label, txt_st)
+                        }
+                        v.on_click(.SettingsStartRecordKeybinding(spec.id.clone()))
+                        if customized {
+                            v.row("rst", ui.Box { w: .Hug, h: .Hug, align: .Center, style: reset_btn_st }) { mut v =>
+                                v.text("r", "Reset", reset_txt_st)
+                            }
+                            v.on_click(.SettingsResetKeybinding(spec.id.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_privacy_tab(
+    app: SlatApp,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    input_st: ui.StyleId,
+    input_font: ui.Font,
+    heading_st: ui.StyleId,
+    body_muted_st: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    let mono_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let auto_lbl = if app.config.auto_update_filters { "Auto-update filters: On" } else { "Auto-update filters: Off" }
+
+    let focused_host: Option<str> = match app.workspace.active_space_view().focused() {
+        .Some(s) => {
+            let h = url_host(s.url)
+            if h.is_empty() { .None } else { .Some(h) }
+        }
+        .None => .None
+    }
+    let shield_on = true
+    let shield_state = if shield_on { "ON" } else { "OFF" }
+    let site_status = match focused_host {
+        .Some(h) => "Site ${h}: Shield ${shield_state}"
+        .None => "No active web site focused."
+    }
+
+    v.col("settings-pane-privacy", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+        v.col("card-filters", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Filter Lists & Shield", .Fill, .Hug, heading_st)
+            v.text_box("d", "Manage request-layer EasyList / EasyPrivacy rules and tracking parameter stripping.", .Fill, .Hug, body_muted_st)
+            v.row("f-acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                draw_set_choice_chip(mut v, "settings-auto-filters-toggle", auto_lbl, app.config.auto_update_filters, pal, .SettingsToggleAutoUpdateFilters)
+                draw_set_button(mut v, "settings-reload-filters", "Reload", false, pal, .SettingsReloadFilters)
+            }
+        }
+
+        v.col("settings-card-site-shield", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Focused Site Shield", .Fill, .Hug, heading_st)
+            v.row("settings-site-shield-status", ui.Box { w: .Fill, h: .Hug, gap: 7.0f32, align: .Center }) { mut v =>
+                let dot_c = if focused_host.is_some() {
+                    if shield_on { pal.success } else { pal.warning }
+                } else {
+                    pal.fg_subtle
+                }
+                draw_status_dot(mut v, "dot", dot_c, 6.5f32)
+                v.text_box("s", elide_text(site_status, 48u64), .Fill, .Hug, if focused_host.is_some() { mono_fg_st } else { mono_subtle_st })
+            }
+            if focused_host.is_some() {
+                v.row("settings-site-shield-actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    draw_set_button(mut v, "settings-toggle-site-shield", "Toggle Site Shield", false, pal, .SettingsToggleSiteShield)
+                }
+            }
+        }
+
+        v.col("card-widevine", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Widevine CDM (Optional)", .Fill, .Hug, heading_st)
+            v.text_box("d", "Path to a local Widevine CDM bundle for DRM media. Restart Slat Engine to apply.", .Fill, .Hug, body_muted_st)
+            v.row("wv-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                v.field(
+                    "settings-widevine-input",
+                    "/path/to/WidevineCdm (optional)",
+                    app.settings.widevine_path_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                    { move next => SlatMsg.SettingsWidevineInputChanged(move next) },
+                )
+                v.on_key(.Enter, ui.Mods {}, .SettingsSaveWidevinePath)
+                v.on_key(.Escape, ui.Mods {}, .CloseSettings)
+                draw_set_button(mut v, "settings-widevine-save", "Save", true, pal, .SettingsSaveWidevinePath)
+                draw_set_button(mut v, "settings-widevine-clear", "Clear", false, pal, .SettingsClearWidevinePath)
+            }
+        }
+    }
+}
+
+priv fn draw_settings_deadbolt_tab(
+    app: SlatApp,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    body_muted_st: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    let mono_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let (status_label, status_color): (str, ui.Color) = match app.vault_status {
+        .Ready => ("Vault status: Ready", pal.success)
+        .Locked { touch_id_ready } => if touch_id_ready {
+            ("Vault status: Locked (Touch ID ready)", pal.warning)
+        } else {
+            ("Vault status: Locked", pal.warning)
+        }
+        .NotRunning => ("Vault status: Daemon not running", pal.fg_subtle)
+        .ProtocolMismatch { .. } => ("Vault status: Protocol mismatch", pal.danger)
+    }
+
+    v.col("settings-pane-deadbolt", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+        v.col("settings-card-deadbolt-daemon", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Deadbolt Daemon", .Fill, .Hug, heading_st)
+            v.row("settings-deadbolt-status", ui.Box { w: .Fill, h: .Hug, gap: 7.0f32, align: .Center }) { mut v =>
+                draw_status_dot(mut v, "dot", status_color, 6.5f32)
+                v.text_box("s", status_label, .Fill, .Hug, mono_fg_st)
+            }
+            match app.vault_status {
+                .Locked { .. } => {
+                    v.row("settings-deadbolt-actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_set_button(mut v, "settings-deadbolt-unlock", "Unlock Vault", true, pal, .DeadboltUnlock)
+                    }
+                }
+                .Ready => {
+                    v.row("settings-deadbolt-actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_set_button(mut v, "settings-deadbolt-picker", "Open Autofill Picker", false, pal, .SettingsOpenDeadboltPicker)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        v.col("card-passkeys", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+            v.text_box("h", "Autofill & WebAuthn Passkeys", .Fill, .Hug, heading_st)
+            v.text_box(
+                "d",
+                "Slat connects directly to your local Deadbolt daemon over daemon.sock for Cmd+Shift+P autofill, login capture prompts, and WebAuthn passkeys. Run `deadbolt touchid on` in Terminal to enable Touch ID prompts.",
+                .Fill,
+                .Hug,
+                body_muted_st,
+            )
+        }
+    }
+}
+
+/// Renders the extensible Settings modal overlay (`Cmd+,`, `:settings`, or rail `Settings` pill).
+pub fn draw_settings_panel(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 700.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 88.0f32, 260.0f32, 580.0f32)
+    let scroll_max_h = slat_core.f32_max(dialog_max_h - 116.0f32, 120.0f32)
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 10.0f32,
+        pad: ui.Insets.all(13.0f32),
+        clip_children: true,
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 8.0f32,
+        pad: ui.Insets.all(3.0f32),
+    })
+    let input_font = pal.font_mono(11.5f32)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        color: .Some(pal.fg),
+        font: input_font,
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(15.0f32), text_trim: .Cap })
+    let heading_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let body_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(11.5f32, 450.0f32) })
+    let body_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 450.0f32) })
+    let sub_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.0f32, 500.0f32) })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(11.0f32) })
+    let mono_accent_st = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(11.0f32) })
+    let nav_act_st = v.style(ui.Style { bg: .Some(pal.surface_active), radius: 7.0f32, pad: ui.Insets.xy(10.0f32, 7.0f32) })
+    let nav_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(10.0f32, 7.0f32),
+    })
+    let nav_act_txt = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let nav_idle_txt = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.5f32, 500.0f32), text_trim: .Cap })
+    let accent_bar_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5f32 })
+
+    v.col("settings-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSettings)
+
+        v.col("settings-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("settings-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 13.0f32),
+            }) { mut v =>
+                v.text_box("title", "Settings", .Fill, .Hug, title_st)
+                draw_kbd_pill(mut v, "kbd", "Cmd+,", pal)
+                draw_close_button(mut v, "settings-close-btn", pal, .CloseSettings)
+            }
+
+            draw_hairline_h(mut v, "set-div-top", pal)
+
+            // Body: left tab rail + right scrollable content
+            v.row("settings-body", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                if dialog_w >= 560.0f32 {
+                    v.col("settings-sidebar", ui.Box {
+                        w: .Fixed { pt: 152.0f32 },
+                        h: .Hug,
+                        gap: 3.0f32,
+                        pad: ui.Insets.xy(10.0f32, 12.0f32),
+                    }) { mut v =>
+                        for ti in 0u64..5u64 {
+                            let tab = SETTINGS_TAB_ALL[ti]
+                            let active = app.settings.tab == tab
+                            v.row_at("settings-tab", ti, ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 8.0f32,
+                                align: .Center,
+                                style: if active { nav_act_st } else { nav_idle_st },
+                            }) { mut v =>
+                                if active {
+                                    v.rect("bar", ui.Box { w: .Fixed { pt: 3.0f32 }, h: .Fixed { pt: 14.0f32 }, style: accent_bar_st })
+                                } else {
+                                    v.spacer("bar", .Fixed { pt: 3.0f32 }, .Fixed { pt: 14.0f32 })
+                                }
+                                v.text("lbl", tab.label(), if active { nav_act_txt } else { nav_idle_txt })
+                            }
+                            v.on_click(.SetSettingsTab(tab))
+                        }
+                    }
+                    draw_hairline_v(mut v, "set-vert-div", slat_core.f32_min(scroll_max_h, 300.0f32), pal)
+                }
+
+                v.scroll("settings-content-scroll", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    max_h: scroll_max_h,
+                    gap: 12.0f32,
+                    pad: ui.Insets.xy(16.0f32, 14.0f32),
+                }) { mut v =>
+                    match app.settings.tab {
+                        .General => draw_settings_general_tab(app, pal, card_st, track_st, input_st, input_font, heading_st, body_fg_st, body_muted_st, mut v)
+                        .Appearance => draw_settings_appearance_tab(app, pal, card_st, track_st, heading_st, body_muted_st, sub_muted_st, mut v)
+                        .Keybindings => draw_settings_keybindings_tab(app, pal, card_st, heading_st, body_muted_st, mut v)
+                        .Privacy => draw_settings_privacy_tab(app, pal, card_st, input_st, input_font, heading_st, body_muted_st, mut v)
+                        .Deadbolt => draw_settings_deadbolt_tab(app, pal, card_st, heading_st, body_muted_st, mut v)
+                    }
+                }
+            }
+
+            draw_hairline_h(mut v, "set-div-bot", pal)
+
+            // Footer
+            let footer_text = match app.settings.feedback {
+                .Some(fb) => fb.clone()
+                .None => "Config: ~/.config/slat/config.toml"
+            }
+            v.row("settings-footer", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 10.0f32),
+            }) { mut v =>
+                v.text_box(
+                    "fb",
+                    elide_text(footer_text, 56u64),
+                    .Fill,
+                    .Hug,
+                    if app.settings.feedback.is_some() { mono_accent_st } else { mono_subtle_st },
+                )
+                draw_set_button(mut v, "settings-reset-defaults", "Reset Defaults", false, pal, .SettingsResetDefaults)
+            }
+        }
+    }
+}

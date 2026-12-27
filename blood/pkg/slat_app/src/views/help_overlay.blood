@@ -1,0 +1,238 @@
+namespace slat_app
+
+priv struct HelpBindingSection {
+    pub title: str
+    pub entries: Vec<(str, str)>
+}
+
+priv fn fmt_help_one(overrides: slat_core.KeymapOverrides, id: str) -> str {
+    slat_core.KeymapOverrides.format_chord(overrides.effective_key_for(id))
+}
+
+priv fn fmt_help_pair(overrides: slat_core.KeymapOverrides, a: str, b: str) -> str {
+    "${fmt_help_one(overrides, a)} / ${fmt_help_one(overrides, b)}"
+}
+
+priv fn build_help_spaces_section(overrides: slat_core.KeymapOverrides) -> HelpBindingSection {
+    HelpBindingSection {
+        title: "Spaces & Slats",
+        entries: [
+            (fmt_help_pair(overrides, "focus_prev_slat", "focus_next_slat"), "Focus previous / next Slat"),
+            (fmt_help_pair(overrides, "move_slat_left", "move_slat_right"), "Move Slat left / right"),
+            (fmt_help_one(overrides, "toggle_layout_mode"), "Toggle Strip / Tile mode"),
+            (fmt_help_pair(overrides, "toggle_overview", "toggle_overview_cmd"), "Toggle Space Overview"),
+            (fmt_help_one(overrides, "cycle_width_preset"), "Cycle Strip width preset"),
+            (fmt_help_one(overrides, "new_slat"), "Open new Slat"),
+            (fmt_help_pair(overrides, "close_slat", "close_slat_cmd"), "Close focused Slat"),
+            (fmt_help_pair(overrides, "reopen_closed_slat", "reopen_closed_slat_cmd"), "Reopen closed Slat"),
+            ("Cmd+1..9", "Switch Space by number"),
+            (fmt_help_one(overrides, "open_space_switcher"), "Space & Slat switcher"),
+        ],
+    }
+}
+
+priv fn build_help_modes_section(overrides: slat_core.KeymapOverrides) -> HelpBindingSection {
+    HelpBindingSection {
+        title: "Modes, Hints & Deadbolt",
+        entries: [
+            (fmt_help_pair(overrides, "enter_hint_mode", "enter_hint_mode_new_slat"), "Hint mode (current / new Slat)"),
+            (fmt_help_one(overrides, "enter_pass_through"), "Pass-through mode (Esc exits)"),
+            ("Esc", "Exit mode / blur web input"),
+            (fmt_help_one(overrides, "open_deadbolt_picker"), "Deadbolt autofill picker"),
+            (fmt_help_one(overrides, "toggle_devtools"), "Toggle DevTools"),
+            (fmt_help_one(overrides, "toggle_settings"), "Toggle Settings panel"),
+            ("${fmt_help_one(overrides, "toggle_help")} / Cmd+?", "Toggle keybinding cheatsheet"),
+            ("Cmd+Q", "Quit Slat"),
+        ],
+    }
+}
+
+priv fn build_help_nav_section(overrides: slat_core.KeymapOverrides) -> HelpBindingSection {
+    let hjkl = "${fmt_help_one(overrides, "scroll_down")} ${fmt_help_one(overrides, "scroll_up")} ${fmt_help_one(overrides, "scroll_left")} ${fmt_help_one(overrides, "scroll_right")}"
+    let half = "${fmt_help_pair(overrides, "scroll_half_down", "scroll_half_up")} (Ctrl+D/U)"
+    let top_bot = "gg / ${fmt_help_one(overrides, "scroll_bottom")}"
+    let zoom = "${fmt_help_one(overrides, "zoom_in")} / ${fmt_help_one(overrides, "zoom_out")} / ${fmt_help_one(overrides, "zoom_reset")}"
+    HelpBindingSection {
+        title: "Navigation & Scrolling",
+        entries: [
+            (fmt_help_pair(overrides, "open_omnibar", "open_omnibar_cmd"), "Omnibar (current Slat)"),
+            (fmt_help_one(overrides, "open_omnibar_new_slat"), "Omnibar (new Slat)"),
+            (hjkl, "Scroll down / up / left / right"),
+            (half, "Half-page down / up"),
+            (top_bot, "Scroll to top / bottom"),
+            (fmt_help_pair(overrides, "go_back", "go_forward"), "Back / Forward"),
+            (fmt_help_one(overrides, "reload"), "Reload page"),
+            ("yy", "Copy current URL"),
+            (fmt_help_one(overrides, "open_find"), "Find in page"),
+            (fmt_help_one(overrides, "toggle_downloads"), "Open Downloads manager"),
+            (fmt_help_one(overrides, "toggle_bookmark"), "Bookmark current page"),
+            (fmt_help_pair(overrides, "open_bookmarks", "open_history"), "Bookmarks / History manager"),
+            (zoom, "Zoom in / out / reset"),
+        ],
+    }
+}
+
+priv fn build_help_commands_section() -> HelpBindingSection {
+    HelpBindingSection {
+        title: "Omnibar :commands",
+        entries: [
+            (":space new <name>", "Create a new Space"),
+            (":space rename <name>", "Rename active Space"),
+            (":space delete", "Delete active Space"),
+            (":space container <id>", "Set cookie container"),
+            (":spaces", "Open Space management panel"),
+            (":tile / :strip", "Switch layout mode"),
+            (":overview", "Open Space Overview grid"),
+            (":shield", "Toggle adblock shield"),
+            (":update-filters", "Reload local filter lists"),
+            (":theme <preset|mode>", "Set UI theme preset or mode"),
+            (":downloads", "Open Downloads manager"),
+            (":devtools", "Toggle DevTools"),
+            (":bookmark [folder]", "Bookmark current page"),
+            (":bookmarks / :history", "Open Library manager"),
+            (":settings", "Open settings panel"),
+            (":update", "Check for or install updates"),
+            (":help", "Open this cheatsheet"),
+        ],
+    }
+}
+
+priv fn draw_help_section(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    sec: HelpBindingSection,
+    pal: ThemePalette,
+    card_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    desc_st: ui.StyleId,
+) {
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 7.0f32,
+        pad: ui.Insets.all(12.0f32),
+        style: card_st,
+    }) { mut v =>
+        v.text_box("hdr", sec.title, .Fill, .Hug, heading_st)
+        for i in 0u64..sec.entries.len() {
+            let (keys, desc) = sec.entries[i]
+            v.row_ix(i, ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                draw_kbd_pill(mut v, "k", elide_text(keys, 22u64), pal)
+                v.text_box("d", elide_text(desc, 34u64), .Fill, .Hug, desc_st)
+            }
+        }
+    }
+}
+
+/// Renders the keyboard shortcuts cheat sheet modal (`?`, `Cmd+?`, `:help`, or top-rail `?` pill).
+pub fn draw_help_overlay(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 700.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 88.0f32, 240.0f32, 580.0f32)
+    let scroll_max_h = slat_core.f32_max(dialog_max_h - 108.0f32, 120.0f32)
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(pal.scrim),
+        overlay: true,
+        blocks_input: true,
+    })
+    let dialog_st = v.style(modal_card_style(pal))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 10.0f32,
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(15.0f32), text_trim: .Cap })
+    let sec_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 600.0f32), text_trim: .Cap })
+    let desc_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 450.0f32) })
+    let footer_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.0f32, 450.0f32) })
+
+    let spaces_sec = build_help_spaces_section(app.config.keybindings)
+    let modes_sec = build_help_modes_section(app.config.keybindings)
+    let nav_sec = build_help_nav_section(app.config.keybindings)
+    let cmds_sec = build_help_commands_section()
+
+    v.col("help-overlay-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseHelp)
+
+        v.col("help-overlay-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("help-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 13.0f32),
+            }) { mut v =>
+                v.text_box("title", "Keybindings", .Fill, .Hug, title_st)
+                draw_kbd_pill(mut v, "kbd-hint", "? / Esc", pal)
+                draw_close_button(mut v, "help-close-btn", pal, .CloseHelp)
+            }
+            draw_hairline_h(mut v, "help-div-top", pal)
+
+            // Scrollable body
+            v.scroll("help-overlay-scroll", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                max_h: scroll_max_h,
+                gap: 12.0f32,
+                pad: ui.Insets.xy(18.0f32, 14.0f32),
+            }) { mut v =>
+                if dialog_w >= 560.0f32 {
+                    v.row("help-cols", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32, align: .Start }) { mut v =>
+                        v.col("left-col", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+                            draw_help_section(mut v, "sec-spaces", spaces_sec, pal, card_st, sec_st, desc_st)
+                            draw_help_section(mut v, "sec-modes", modes_sec, pal, card_st, sec_st, desc_st)
+                        }
+                        v.col("right-col", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+                            draw_help_section(mut v, "sec-nav", nav_sec, pal, card_st, sec_st, desc_st)
+                            draw_help_section(mut v, "sec-cmds", cmds_sec, pal, card_st, sec_st, desc_st)
+                        }
+                    }
+                } else {
+                    draw_help_section(mut v, "sec-spaces", spaces_sec, pal, card_st, sec_st, desc_st)
+                    draw_help_section(mut v, "sec-nav", nav_sec, pal, card_st, sec_st, desc_st)
+                    draw_help_section(mut v, "sec-modes", modes_sec, pal, card_st, sec_st, desc_st)
+                    draw_help_section(mut v, "sec-cmds", cmds_sec, pal, card_st, sec_st, desc_st)
+                }
+            }
+
+            draw_hairline_h(mut v, "help-div-bot", pal)
+
+            // Footer
+            v.row("help-footer", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                pad: ui.Insets.xy(18.0f32, 10.0f32),
+            }) { mut v =>
+                v.text_box(
+                    "note",
+                    elide_text("Option / Option+Shift chords & 3-finger swipes pass through for Spaceman WM.", 78u64),
+                    .Fill,
+                    .Hug,
+                    footer_st,
+                )
+            }
+        }
+    }
+}

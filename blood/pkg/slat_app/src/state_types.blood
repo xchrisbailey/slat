@@ -529,26 +529,7 @@ pub fn context_menu_nth_actionable(entries: [ContextMenuEntry], index: u64) -> O
     .None
 }
 
-/// Metadata for an available Slat update (populated by Phase 6 `updater.blood`).
-@derive(Eq, Show)
-pub struct UpdateRelease {
-    pub version: str
-    pub html_url: str
-    pub asset_url: str
-}
-
-/// Auto-updater UI status (wired to `updater.blood` in Phase 6).
-@derive(Eq, Show)
-pub enum UpdateState {
-    Idle,
-    Checking,
-    UpToDate { checked_at_epoch: i64 },
-    Available(UpdateRelease),
-    Downloading { version: str, progress_pct: Option<u8> },
-    Verifying { version: str },
-    Installing { version: str },
-    Error(str),
-}
+// `UpdateRelease` and `UpdateState` live in `updater.blood`.
 
 /// Per-Slat binding to one of Blood `pkg/ui`'s external texture slots (`1..=64`).
 @derive(Copy, Eq, Show)
@@ -736,6 +717,100 @@ pub enum SlatMsg {
     // Save banner
     ConfirmSaveLogin,
     DismissSaveLogin,
+    // Overview
+    OverviewJumpToSlat(slat_core.SlatId),
+    OverviewClose,
+    OverviewNewSlat,
+    // Help
+    CloseHelp,
+    // Context menu
+    CloseContextMenu,
+    ExecuteContextMenuIndex(u64),
+    // Downloads panel & toast
+    CloseDownloads,
+    OpenDownloads,
+    CancelDownload(u64),
+    OpenDownloadFile(u64),
+    RevealDownloadInFinder(u64),
+    RetryDownload(u64),
+    CopyDownloadUrl(str),
+    RemoveDownloadRecord(u64),
+    ClearCompletedDownloads,
+    DismissDownloadToast(u64),
+    // Library panel
+    OpenLibraryTab(LibraryTab),
+    CloseLibrary,
+    LibraryQueryChanged(str),
+    LibrarySelectFolder(Option<str>),
+    LibraryOpenUrlCurrent(str),
+    LibraryOpenUrlNewSlat(str),
+    LibraryDeleteBookmark(i64),
+    LibraryDeleteHistory(str),
+    LibraryClearHistory,
+    LibraryExportBookmarks,
+    LibraryImportBookmarks,
+    // Deadbolt picker
+    CloseDeadboltPicker,
+    DeadboltUnlock,
+    DeadboltFillLogin { index: u64, login_ref: str, copy_otp_only: bool },
+    DeadboltFillConditionalPasskey { index: u64, passkey_ref: str },
+    DeadboltCopySelectedOtp,
+    DeadboltGeneratePassword,
+    // Passkey prompt
+    PasskeyConfirm,
+    PasskeyFallback,
+    PasskeyCancel,
+    PasskeySelectAndAssert { index: u64, passkey_ref: str },
+    // Space manager
+    CloseSpaceManager,
+    SetSpaceManagerMode(SpaceManagerMode),
+    SelectSpaceInManager(slat_core.SpaceId),
+    SpaceMgrNameChanged(str),
+    SpaceMgrContainerIsolated(bool),
+    SpaceMgrContainerInputChanged(str),
+    SpaceMgrSaveSelected,
+    SpaceMgrNewNameChanged(str),
+    SpaceMgrNewContainerIsolated(bool),
+    SpaceMgrNewContainerInputChanged(str),
+    SpaceMgrCreateSubmit,
+    SpaceMgrReorder { id: slat_core.SpaceId, delta: i32 },
+    SpaceMgrMoveFocusedSlatTo(slat_core.SpaceId),
+    SpaceMgrRequestDelete,
+    SpaceMgrCancelDelete,
+    SpaceMgrConfirmDelete(slat_core.SpaceId),
+    // Settings panel
+    CloseSettings,
+    SetSettingsTab(SettingsTab),
+    SettingsSetSearchEngine(str),
+    SettingsSearchInputChanged(str),
+    SettingsSaveSearchEngine,
+    SettingsSetNewSlatUrl(str),
+    SettingsNewSlatInputChanged(str),
+    SettingsSaveNewSlatUrl,
+    SettingsToggleAutoCheckUpdates,
+    SettingsCheckForUpdates,
+    SettingsInstallUpdate,
+    SettingsOpenReleaseNotes,
+    SettingsSetThemePreset(slat_core.ThemePreset),
+    SettingsSetThemeMode(slat_core.ThemeMode),
+    SettingsSetAccentColor(slat_core.AccentColor),
+    SettingsSetUiFont(slat_core.UiFont),
+    SettingsSetFontSize(slat_core.UiFontSize),
+    SettingsSetRailPosition(slat_core.RailPosition),
+    SettingsSetWindowPadding(slat_core.WindowPadding),
+    SettingsSetSlatGap(slat_core.SlatGap),
+    SettingsSetCornerRadius(slat_core.CornerRadius),
+    SettingsStartRecordKeybinding(str),
+    SettingsResetKeybinding(str),
+    SettingsResetAllKeybindings,
+    SettingsToggleAutoUpdateFilters,
+    SettingsReloadFilters,
+    SettingsToggleSiteShield,
+    SettingsWidevineInputChanged(str),
+    SettingsSaveWidevinePath,
+    SettingsClearWidevinePath,
+    SettingsOpenDeadboltPicker,
+    SettingsResetDefaults,
     // Global key dispatch
     KeyPressed { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool },
     QuitRequested,

@@ -1,0 +1,170 @@
+namespace slat_app
+
+priv fn make_gh_release(
+    tag: str,
+    draft: bool,
+    prerelease: bool,
+    dmg_name: str,
+    dmg_url: str,
+    sha_url: Option<str>,
+) -> GitHubRelease {
+    let assets: Vec<GitHubAsset> = [
+        GitHubAsset { name: dmg_name.clone(), browser_download_url: dmg_url.clone(), size: 100_000u64 },
+    ]
+    if sha_url is .Some(u) {
+        assets.push(GitHubAsset { name: "${dmg_name}.sha256", browser_download_url: u.clone(), size: 80u64 })
+    }
+    GitHubRelease {
+        tag_name: tag.clone(),
+        draft,
+        prerelease,
+        html_url: "https://github.com/xchrisbailey/slat/releases/tag/${tag}",
+        body: .Some("release notes"),
+        assets: move assets,
+    }
+}
+
+test "updater: SemVer parsing, build metadata, and ordering laws" {
+    assert SemVer.parse("bad") is .None
+    assert SemVer.parse("1.2") is .None
+    assert SemVer.parse("1.2.3-") is .None
+    assert SemVer.parse("1.2.3-alpha..1") is .None
+    assert SemVer.parse("1.2.3.4") is .None
+
+    let .Some(v010) = SemVer.parse("0.1.0") else { assert false; return }
+    let .Some(v010_v) = SemVer.parse("v0.1.0") else { assert false; return }
+    let .Some(v010_b) = SemVer.parse("V0.1.0+build.42") else { assert false; return }
+    assert v010 == v010_v
+    assert v010 == v010_b
+
+    let .Some(v020_a1) = SemVer.parse("v0.2.0-alpha.1") else { assert false; return }
+    let .Some(v020_a2) = SemVer.parse("v0.2.0-alpha.2") else { assert false; return }
+    let .Some(v020_a10) = SemVer.parse("v0.2.0-alpha.10") else { assert false; return }
+    let .Some(v020_b1) = SemVer.parse("v0.2.0-beta.1") else { assert false; return }
+    let .Some(v020) = SemVer.parse("0.2.0") else { assert false; return }
+
+    assert SemVer.lt(v010, v020_a1)
+    assert SemVer.lt(v020_a1, v020_a2)
+    assert SemVer.lt(v020_a2, v020_a10)
+    assert SemVer.lt(v020_a10, v020_b1)
+    assert SemVer.lt(v020_b1, v020)
+    assert SemVer.gt(v020, v020_b1)
+    assert SemVer.cmp_i32(v020, v020) == 0i32
+}
+
+test "updater: parse_github_releases_json handles GitHub API payloads with extra fields" {
+    let payload = "[{\"id\":123,\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/xchrisbailey/slat/releases/tag/v0.3.0\",\"body\":\"Highlights\",\"assets\":[{\"id\":1,\"name\":\"Slat-0.3.0-arm64.dmg\",\"size\":5242880,\"browser_download_url\":\"https://example.com/Slat-0.3.0-arm64.dmg\"},{\"id\":2,\"name\":\"Slat-0.3.0-arm64.dmg.sha256\",\"size\":88,\"browser_download_url\":\"https://example.com/Slat-0.3.0-arm64.dmg.sha256\"}]}]"
+    let parsed = parse_github_releases_json(payload)
+    assert parsed.is_ok()
+    if parsed is .Ok(rs) {
+        assert rs.len() == 1u64
+        assert rs[0u64].tag_name == "v0.3.0"
+        assert rs[0u64].assets.len() == 2u64
+        let picked = select_newer_release("0.1.1", "-arm64.dmg", rs.view_of())
+        assert picked is .Some(_)
+        if picked is .Some(rel) {
+            assert rel.version == "0.3.0"
+            assert rel.dmg_name == "Slat-0.3.0-arm64.dmg"
+            assert rel.dmg_size_bytes == 5242880u64
+        }
+    }
+    assert parse_github_releases_json("{not valid json").is_err()
+    assert parse_github_releases_json("{\"not\":\"array\"}").is_err()
+}
+
+test "updater: select_newer_release filters drafts, arch, missing sha256, non-HTTPS, and picks highest" {
+    let releases: Vec<GitHubRelease> = [
+        make_gh_release("v0.1.0", false, true, "Slat-0.1.0-arm64.dmg", "https://example.com/0.1.0.dmg", .Some("https://example.com/0.1.0.dmg.sha256")),
+        make_gh_release("v9.0.0", true, false, "Slat-9.0.0-arm64.dmg", "https://example.com/9.0.0.dmg", .Some("https://example.com/9.0.0.dmg.sha256")),
+        make_gh_release("v2.0.0", false, true, "Slat-2.0.0-x86_64.dmg", "https://example.com/2.0.0.dmg", .Some("https://example.com/2.0.0.dmg.sha256")),
+        make_gh_release("v1.5.0", false, false, "Slat-1.5.0-arm64.dmg", "https://example.com/1.5.0.dmg", .None),
+        make_gh_release("v1.4.0", false, false, "Slat-1.4.0-arm64.dmg", "http://example.com/1.4.0.dmg", .Some("https://example.com/1.4.0.dmg.sha256")),
+        make_gh_release("v0.3.0", false, true, "Slat-0.3.0-arm64.dmg", "https://example.com/0.3.0.dmg", .Some("https://example.com/0.3.0.dmg.sha256")),
+        make_gh_release("v0.2.0", false, true, "Slat-0.2.0-arm64.dmg", "https://example.com/0.2.0.dmg", .Some("https://example.com/0.2.0.dmg.sha256")),
+    ]
+    let picked = select_newer_release("0.1.0", "-arm64.dmg", releases.view_of())
+    assert picked is .Some(_)
+    if picked is .Some(rel) {
+        assert rel.version == "0.3.0"
+        assert rel.dmg_name == "Slat-0.3.0-arm64.dmg"
+    }
+    assert select_newer_release("0.3.0", "-arm64.dmg", releases.view_of()) is .None
+}
+
+test "updater: parse_sha256_file accepts valid hex and rejects malformed inputs" {
+    let valid = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789  Slat-0.2.0-arm64.dmg\n"
+    let ok = parse_sha256_file(valid)
+    assert ok == .Ok("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    assert parse_sha256_file("").is_err()
+    assert parse_sha256_file("   \n").is_err()
+    assert parse_sha256_file("deadbeef  file.dmg").is_err()
+    assert parse_sha256_file("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err()
+}
+
+test "updater: verify_codesign_dvv_output checks bundle ID, Team ID, Developer ID, and hardened runtime" {
+    let good = "Executable=/Applications/Slat.app/Contents/MacOS/slat-app\nIdentifier=dev.slat.browser\nFormat=app bundle with Mach-O thin (arm64)\nCodeDirectory v=20500 size=534876 flags=0x10000(runtime) hashes=16708+3 location=embedded\nAuthority=Developer ID Application: EXAMPLE (5U2B7W5F39)\nAuthority=Developer ID Certification Authority\nTeamIdentifier=5U2B7W5F39\n"
+    assert verify_codesign_dvv_output(good, EXPECTED_BUNDLE_ID, EXPECTED_TEAM_ID).is_ok()
+    assert verify_codesign_dvv_output(good, EXPECTED_ENGINE_BUNDLE_ID, EXPECTED_TEAM_ID).is_err()
+    assert verify_codesign_dvv_output(good, EXPECTED_BUNDLE_ID, "OTHERTEAM1").is_err()
+
+    let no_runtime = good.replace("(runtime)", "(none)")
+    assert verify_codesign_dvv_output(no_runtime, EXPECTED_BUNDLE_ID, EXPECTED_TEAM_ID).is_err()
+
+    let wrong_auth = good.replace("Developer ID Application:", "Apple Development:")
+    assert verify_codesign_dvv_output(wrong_auth, EXPECTED_BUNDLE_ID, EXPECTED_TEAM_ID).is_err()
+}
+
+test "updater: resolve_install_target accepts packaged .app and rejects bare binary" {
+    provide { SlatMacPlatformFake(FakeMacConfig {}) } {
+        let bundle_ok = resolve_install_target("/Applications/Slat Blood.app/Contents/MacOS/slat-app")
+        assert bundle_ok == .Ok("/Applications/Slat Blood.app")
+
+        let bare_err = resolve_install_target("/Users/example/slat/blood/target/debug/slat-app")
+        assert bare_err.is_err()
+    }
+}
+
+test "updater: SlatApp check_for_updates and install_available_update via MockUpdaterBackend" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let store = slat_core.Store.open_in_memory()?
+        let app = SlatApp.with_backends(
+            slat_core.Config.default(),
+            move store,
+            EngineBackend.from_mock(MockEngineHost.new()),
+            slat_deadbolt.DeadboltBackend.from_mock(slat_deadbolt.MockDeadboltBackend.ready()),
+            true,
+        )
+        defer app.close()
+
+        // Up to date check
+        app.check_for_updates(true)
+        assert app.update_state is .UpToDate { .. }
+
+        // Available update check -> install
+        app.set_updater(UpdaterBackend.from_mock(MockUpdaterBackend.with_release(UpdateRelease {
+            version: "0.9.0",
+            tag_name: "v0.9.0",
+            html_url: "https://github.com/xchrisbailey/slat/releases/tag/v0.9.0",
+            dmg_name: "Slat-0.9.0-arm64.dmg",
+            dmg_url: "https://example.com/Slat-0.9.0-arm64.dmg",
+            sha256_url: "https://example.com/Slat-0.9.0-arm64.dmg.sha256",
+            dmg_size_bytes: 2048u64,
+            notes: "New release",
+        })))
+        app.check_for_updates(true)
+        assert app.update_state is .Available(_)
+
+        app.install_available_update()
+        assert app.update_state is .Installing { .. }
+        assert !app.updater.is_live
+        assert app.updater.mock.swap_launched
+        assert app.updater.mock.check_count == 1u64
+    }
+}
+
+test "smoke: full 7-scenario headless smoke suite passes with 0 layout lint findings" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let res = run_smoke_scenarios()
+        assert res.is_ok()
+    }
+}

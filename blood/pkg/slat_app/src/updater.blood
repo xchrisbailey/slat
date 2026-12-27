@@ -1,0 +1,923 @@
+namespace slat_app
+
+/// Current packaged Slat version matching `package.blood` & `slat_core.VERSION`.
+pub const CURRENT_VERSION: str = slat_core.VERSION
+pub const DEFAULT_RELEASES_API_URL: str = "https://api.github.com/repos/xchrisbailey/slat/releases?per_page=20"
+pub const EXPECTED_TEAM_ID: str = "5U2B7W5F39"
+pub const EXPECTED_BUNDLE_ID: str = "dev.slat.browser"
+pub const EXPECTED_ENGINE_BUNDLE_ID: str = "dev.slat.engine"
+pub const EXPECTED_BLOOD_BUNDLE_ID: str = "dev.slat.browser.blood"
+pub const EXPECTED_BLOOD_ENGINE_BUNDLE_ID: str = "dev.slat.engine.blood"
+
+priv const CURL_BIN: str = "/usr/bin/curl"
+priv const SHASUM_BIN: str = "/usr/bin/shasum"
+priv const HDIUTIL_BIN: str = "/usr/bin/hdiutil"
+priv const DITTO_BIN: str = "/usr/bin/ditto"
+priv const CODESIGN_BIN: str = "/usr/bin/codesign"
+priv const SPCTL_BIN: str = "/usr/sbin/spctl"
+priv const PLIST_BUDDY_BIN: str = "/usr/libexec/PlistBuddy"
+priv const RM_BIN: str = "/bin/rm"
+priv const UNAME_BIN: str = "/usr/bin/uname"
+
+/// Parsed SemVer 2.0.0 version (`major.minor.patch[-prerelease]`).
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: Option<str>
+}
+
+priv fn strip_leading_v(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if !b.is_empty() && (b[0u64] == 118u8 || b[0u64] == 86u8) {
+        return std.text.from_utf8_slice(b[1u64..b.len()]) ?? trimmed
+    }
+    trimmed
+}
+
+priv fn parse_ascii_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() {
+        return .None
+    }
+    for i in 0u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return .None
+        }
+    }
+    try { Option.Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// Parses a version string such as `"0.1.0"`, `"v0.2.0"`, or `"v0.2.0-beta.1+build.9"`.
+/// Strips any optional leading `v`/`V` and ignores `+build` metadata for ordering.
+pub fn SemVer.parse(raw: str) -> Option<SemVer> {
+    let stripped = strip_leading_v(raw)
+    let sb: [u8] = stripped
+    // Strip optional `+build` suffix
+    let plus_pos = sb.len()
+    for i in 0u64..sb.len() {
+        if sb[i] == 43u8 {
+            plus_pos = i
+            break
+        }
+    }
+    let without_build = std.text.from_utf8_slice(sb[0u64..plus_pos]) ?? ""
+    let wb: [u8] = without_build
+
+    // Split optional first `-prerelease`
+    let dash_opt: Option<u64> = .None
+    for i in 0u64..wb.len() {
+        if wb[i] == 45u8 {
+            dash_opt = .Some(i)
+            break
+        }
+    }
+    let (core, pre): (str, Option<str>) = match dash_opt {
+        .Some(di) => {
+            let c = std.text.from_utf8_slice(wb[0u64..di]) ?? ""
+            let p = std.text.from_utf8_slice(wb[(di + 1u64)..wb.len()]) ?? ""
+            if p.is_empty() {
+                return .None
+            }
+            let segs = p.split(".")
+            for seg in segs {
+                if seg.is_empty() {
+                    return .None
+                }
+            }
+            (c, .Some(p))
+        }
+        .None => (without_build, .None)
+    }
+
+    let parts = core.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let major = parse_ascii_u64_strict(parts[0u64])?
+    let minor = parse_ascii_u64_strict(parts[1u64])?
+    let patch = parse_ascii_u64_strict(parts[2u64])?
+    .Some(SemVer { major, minor, patch, pre: move pre })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_ascii_lex(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    cmp_u64(ab.len(), bb.len())
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    let sa = a.split(".")
+    let sb = b.split(".")
+    let min_len = if sa.len() < sb.len() { sa.len() } else { sb.len() }
+    for i in 0u64..min_len {
+        let pa = sa[i]
+        let pb = sb[i]
+        let na = parse_ascii_u64_strict(pa)
+        let nb = parse_ascii_u64_strict(pb)
+        let ord: i32 = match (na, nb) {
+            (.Some(va), .Some(vb)) => cmp_u64(va, vb)
+            (.Some(_), .None) => -1i32
+            (.None, .Some(_)) => 1i32
+            (.None, .None) => cmp_ascii_lex(pa, pb)
+        }
+        if ord != 0i32 {
+            return ord
+        }
+    }
+    cmp_u64(sa.len(), sb.len())
+}
+
+/// SemVer 2.0.0 total ordering (`-1` = Less, `0` = Equal, `1` = Greater).
+pub fn SemVer.cmp_i32(a: SemVer, b: SemVer) -> i32 {
+    let cm = cmp_u64(a.major, b.major)
+    if cm != 0i32 { return cm }
+    let cn = cmp_u64(a.minor, b.minor)
+    if cn != 0i32 { return cn }
+    let cp = cmp_u64(a.patch, b.patch)
+    if cp != 0i32 { return cp }
+    match (a.pre, b.pre) {
+        (.None, .None) => 0i32
+        (.None, .Some(_)) => 1i32
+        (.Some(_), .None) => -1i32
+        (.Some(pa), .Some(pb)) => cmp_prerelease(pa, pb)
+    }
+}
+
+pub fn SemVer.lt(a: SemVer, b: SemVer) -> bool { SemVer.cmp_i32(a, b) < 0i32 }
+pub fn SemVer.le(a: SemVer, b: SemVer) -> bool { SemVer.cmp_i32(a, b) <= 0i32 }
+pub fn SemVer.gt(a: SemVer, b: SemVer) -> bool { SemVer.cmp_i32(a, b) > 0i32 }
+pub fn SemVer.ge(a: SemVer, b: SemVer) -> bool { SemVer.cmp_i32(a, b) >= 0i32 }
+
+/// Subset of a GitHub Release asset entry.
+@derive(Eq, Show)
+pub struct GitHubAsset {
+    pub name: str
+    pub browser_download_url: str
+    pub size: u64 = 0u64
+}
+
+/// Subset of the GitHub Releases REST API response.
+@derive(Eq, Show)
+pub struct GitHubRelease {
+    pub tag_name: str
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub html_url: str = ""
+    pub body: Option<str> = .None
+    pub assets: Vec<GitHubAsset> = []
+}
+
+/// Verified candidate release metadata surfaced in the UI.
+@derive(Eq, Show)
+pub struct UpdateRelease {
+    pub version: str
+    pub tag_name: str
+    pub html_url: str
+    pub dmg_name: str
+    pub dmg_url: str
+    pub sha256_url: str
+    pub dmg_size_bytes: u64
+    pub notes: str
+}
+
+pub fn UpdateRelease.duplicate(r: UpdateRelease) -> UpdateRelease {
+    UpdateRelease {
+        version: r.version.clone(),
+        tag_name: r.tag_name.clone(),
+        html_url: r.html_url.clone(),
+        dmg_name: r.dmg_name.clone(),
+        dmg_url: r.dmg_url.clone(),
+        sha256_url: r.sha256_url.clone(),
+        dmg_size_bytes: r.dmg_size_bytes,
+        notes: r.notes.clone(),
+    }
+}
+
+/// Current lifecycle state of the in-app updater.
+@derive(Eq, Show)
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { checked_at_epoch: i64 },
+    Available(UpdateRelease),
+    Downloading { release: UpdateRelease, progress_pct: Option<u8> },
+    Verifying { release: UpdateRelease },
+    Installing { release: UpdateRelease },
+    Error(str),
+}
+
+pub fn UpdateState.is_busy(s: UpdateState) -> bool {
+    match s {
+        .Checking | .Downloading { .. } | .Verifying { .. } | .Installing { .. } => true
+        _ => false
+    }
+}
+
+pub fn UpdateState.available_release(s: UpdateState) -> Option<UpdateRelease> {
+    match s {
+        .Available(r) => .Some(r.duplicate())
+        _ => .None
+    }
+}
+
+/// Paths prepared on disk for atomic swap and rollback.
+@derive(Eq, Show)
+pub struct StagedUpdate {
+    pub target_app: str
+    pub staged_app: str
+    pub backup_app: str
+}
+
+/// Progress updates reported by `download_and_stage`.
+@derive(Copy, Eq, Show)
+pub enum UpdateProgress {
+    Downloading(Option<u8>),
+    Verifying,
+}
+
+/// Returns the expected DMG filename suffix for the current macOS CPU architecture.
+pub fn current_arch_suffix() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(UNAME_BIN)
+    cmd.args.push("-m")
+    let out_opt: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.trim())
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    match out_opt {
+        .Some(arch) => {
+            if arch == "arm64" || arch == "aarch64" {
+                "-arm64.dmg"
+            } else if arch == "x86_64" {
+                "-x86_64.dmg"
+            } else {
+                "-unknown.dmg"
+            }
+        }
+        .None => "-arm64.dmg"
+    }
+}
+
+priv fn is_allowed_download_url(url: str) -> bool {
+    url.starts_with("https://")
+}
+
+priv fn is_allowed_api_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1")
+}
+
+/// Parses a GitHub Releases REST API JSON array (`[{ tag_name, draft, prerelease, html_url, body, assets }]`).
+/// Extra fields returned by the GitHub API are ignored cleanly.
+pub fn parse_github_releases_json(raw: str) -> Result<Vec<GitHubRelease>, str> {
+    let val = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        b => return .Err("Invalid GitHub Releases JSON: ${b.format()}")
+    }
+    if !val.is_array() {
+        return .Err("Invalid GitHub Releases JSON: expected array")
+    }
+    let out: Vec<GitHubRelease> = []
+    let n = val.len()
+    for i in 0u64..n {
+        let .Some(item) = val.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let tag_opt: Option<str> = match item.get_view("tag_name") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        let .Some(tag_name) = tag_opt else { continue }
+        let draft: bool = match item.get_view("draft") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let prerelease: bool = match item.get_view("prerelease") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let html_url: str = match item.get_view("html_url") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let body: Option<str> = match item.get_view("body") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        let assets: Vec<GitHubAsset> = []
+        if item.get_view("assets") is .Some(arr) {
+            if arr.is_array() {
+                for ai in 0u64..arr.len() {
+                    let .Some(aobj) = arr.at_view(ai) else { continue }
+                    let aname_opt: Option<str> = match aobj.get_view("name") {
+                        .Some(v) => v.as_str()
+                        .None => .None
+                    }
+                    let aurl_opt: Option<str> = match aobj.get_view("browser_download_url") {
+                        .Some(v) => v.as_str()
+                        .None => .None
+                    }
+                    let asize = match aobj.get_view("size") {
+                        .Some(v) => v.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    if aname_opt is .Some(aname) {
+                        if aurl_opt is .Some(aurl) {
+                            assets.push(GitHubAsset {
+                                name: move aname,
+                                browser_download_url: move aurl,
+                                size: asize,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        out.push(GitHubRelease {
+            tag_name: move tag_name,
+            draft,
+            prerelease,
+            html_url: move html_url,
+            body: move body,
+            assets: move assets,
+        })
+    }
+    .Ok(move out)
+}
+
+/// Selects the highest SemVer non-draft release newer than `current_version` that carries both
+/// a matching architecture `.dmg` and companion `.sha256` asset over HTTPS.
+pub fn select_newer_release(
+    current_version: str,
+    arch_suffix: str,
+    releases: [GitHubRelease],
+) -> Option<UpdateRelease> {
+    let current = SemVer.parse(current_version)?
+    let best_ver: Option<SemVer> = .None
+    let best_rel: Option<UpdateRelease> = .None
+
+    for rel in releases {
+        if rel.draft {
+            continue
+        }
+        let .Some(ver) = SemVer.parse(rel.tag_name) else { continue }
+        if SemVer.le(ver, current) {
+            continue
+        }
+        let dmg_idx: Option<u64> = .None
+        for ai in 0u64..rel.assets.len() {
+            let a = rel.assets[ai]
+            if a.name.starts_with("Slat-")
+                && a.name.ends_with(arch_suffix)
+                && is_allowed_download_url(a.browser_download_url)
+            {
+                dmg_idx = .Some(ai)
+                break
+            }
+        }
+        let .Some(di) = dmg_idx else { continue }
+        let dmg = rel.assets[di]
+        let sha_name = "${dmg.name}.sha256"
+        let sha_idx: Option<u64> = .None
+        for ai in 0u64..rel.assets.len() {
+            let a = rel.assets[ai]
+            if a.name == sha_name && is_allowed_download_url(a.browser_download_url) {
+                sha_idx = .Some(ai)
+                break
+            }
+        }
+        let .Some(si) = sha_idx else { continue }
+        let sha = rel.assets[si]
+
+        let is_better = match best_ver {
+            .Some(bv) => SemVer.gt(ver, bv)
+            .None => true
+        }
+        if is_better {
+            let normalized = strip_leading_v(rel.tag_name)
+            let notes = match rel.body {
+                .Some(b) => b.clone()
+                .None => ""
+            }
+            best_ver = .Some(move ver)
+            best_rel = .Some(UpdateRelease {
+                version: normalized,
+                tag_name: rel.tag_name.clone(),
+                html_url: rel.html_url.clone(),
+                dmg_name: dmg.name.clone(),
+                dmg_url: dmg.browser_download_url.clone(),
+                sha256_url: sha.browser_download_url.clone(),
+                dmg_size_bytes: dmg.size,
+                notes: move notes,
+            })
+        }
+    }
+    move best_rel
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Parses a `shasum -a 256` file and returns the lowercased 64-character hex digest.
+pub fn parse_sha256_file(contents: str) -> Result<str, str> {
+    let trimmed = contents.trim()
+    let b: [u8] = trimmed
+    if b.is_empty() {
+        return .Err("Empty .sha256 checksum file")
+    }
+    let end = b.len()
+    for i in 0u64..b.len() {
+        if slat_core.is_ascii_ws(b[i]) {
+            end = i
+            break
+        }
+    }
+    let token = std.text.from_utf8_slice(b[0u64..end]) ?? ""
+    let tb: [u8] = token
+    if tb.len() != 64u64 {
+        return .Err("Invalid SHA-256 digest: ${token}")
+    }
+    for i in 0u64..tb.len() {
+        if !is_ascii_hexdigit(tb[i]) {
+            return .Err("Invalid SHA-256 digest: ${token}")
+        }
+    }
+    .Ok(slat_core.to_ascii_lower(token))
+}
+
+/// Verifies `codesign -dvv` stderr output matches expected bundle ID, Team ID, Developer ID
+/// Authority, and hardened runtime flag.
+pub fn verify_codesign_dvv_output(
+    output: str,
+    expected_bundle_id: str,
+    expected_team_id: str,
+) -> Result<(), str> {
+    let expected_id_line = "Identifier=${expected_bundle_id}"
+    let expected_team_line = "TeamIdentifier=${expected_team_id}"
+
+    let has_id = false
+    let has_team = false
+    let has_authority = false
+    let has_runtime = false
+
+    let lines = output.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line == expected_id_line {
+            has_id = true
+        } else if line == expected_team_line {
+            has_team = true
+        } else if line.starts_with("Authority=Developer ID Application:") {
+            has_authority = true
+        } else if (line.starts_with("CodeDirectory ") || line.starts_with("flags="))
+            && line.contains("flags=")
+            && line.contains("(runtime)")
+        {
+            has_runtime = true
+        }
+    }
+
+    if !has_id {
+        return .Err("Code signature identifier mismatch (expected ${expected_bundle_id})")
+    }
+    if !has_team {
+        return .Err("Code signature TeamIdentifier mismatch (expected ${expected_team_id})")
+    }
+    if !has_authority {
+        return .Err("Missing Developer ID Application signing authority")
+    }
+    if !has_runtime {
+        return .Err("Hardened runtime flag is missing from code signature")
+    }
+    .Ok(())
+}
+
+priv fn path_basename(p: str) -> str {
+    let b: [u8] = p
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != 47u8 {
+        start = start - 1u64
+    }
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+/// Resolves the enclosing `*.app` bundle path when running from `<App>.app/Contents/MacOS/<bin>`.
+pub fn resolve_install_target(current_exe: str) -> Result<str, str> needs { SlatMacPlatform } {
+    let .Some(macos_dir) = path_parent(current_exe) else {
+        return .Err("Cannot determine executable directory")
+    }
+    let .Some(contents_dir) = path_parent(macos_dir) else {
+        return .Err("Slat is not running from an app bundle")
+    }
+    let .Some(app_dir) = path_parent(contents_dir) else {
+        return .Err("Slat is not running from an app bundle")
+    }
+
+    let is_macos = path_basename(macos_dir) == "MacOS"
+    let is_contents = path_basename(contents_dir) == "Contents"
+    let app_name = path_basename(app_dir)
+    let is_app = slat_core.to_ascii_lower(app_name).ends_with(".app")
+
+    if !is_macos || !is_contents || !is_app {
+        return .Err("In-app updates are only available when running the packaged Slat.app")
+    }
+
+    let resolved = SlatMacPlatform.realpath(app_dir) ?? app_dir.clone()
+    .Ok(resolved)
+}
+
+priv fn check_parent_writable(target_app: str) -> Result<str, str> needs { std.sys.Fs, SlatMacPlatform } {
+    let .Some(parent) = path_parent(target_app) else {
+        return .Err("Cannot determine installation directory")
+    }
+    let pid = SlatMacPlatform.getpid()
+    let probe = "${parent}/.slat-update-write-test-${pid}"
+    let ok: bool = try {
+        std.sys.write_text(probe, "")?
+        let _: bool = try { std.sys.Fs.remove(probe)?; true } catch { std.sys.IoError { .. } => false }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        .Ok(parent)
+    } else {
+        .Err("Move Slat.app to a writable Applications folder to auto-update")
+    }
+}
+
+priv fn updates_cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let dir = "${home}/Library/Caches/slat/updates"
+            let ok: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return dir
+            }
+        }
+    }
+    "/tmp"
+}
+
+priv fn rm_rf_quiet(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(RM_BIN)
+    cmd.args.push("-rf")
+    cmd.args.push(path.clone())
+    let _: bool = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn run_sys_cmd(bin: str, args: [str]) -> Result<(str, str), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok((out.stdout, out.stderr))
+    } catch {
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            if !msg.is_empty() {
+                .Err(msg)
+            } else {
+                let sout = output.stdout.trim()
+                if !sout.is_empty() { .Err(sout) } else { .Err("${bin} exited with non-zero status") }
+            }
+        }
+        std.sys.IoError { kind, .. } => .Err("Failed to invoke ${bin}: ${kind}")
+    }
+}
+
+priv fn verify_staged_app(staged_app: str, expected_version: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    // 1. Deep strict codesign verification
+    if run_sys_cmd(CODESIGN_BIN, ["--verify", "--deep", "--strict", staged_app.clone()]) is .Err(e) {
+        return .Err("Code signature verification failed: ${e}")
+    }
+
+    // 2. codesign -dvv on staged app (stderr carries signature metadata)
+    let app_dvv = match run_sys_cmd(CODESIGN_BIN, ["-dvv", staged_app.clone()]) {
+        .Ok((_, stderr)) => stderr
+        .Err(e) => return .Err("codesign -dvv failed: ${e}")
+    }
+    let app_bundle_ok = verify_codesign_dvv_output(app_dvv, EXPECTED_BUNDLE_ID, EXPECTED_TEAM_ID)
+    let blood_bundle_ok = verify_codesign_dvv_output(app_dvv, EXPECTED_BLOOD_BUNDLE_ID, EXPECTED_TEAM_ID)
+    if app_bundle_ok is .Err(err_a) && blood_bundle_ok is .Err(_) {
+        return .Err(err_a)
+    }
+
+    // 3. codesign -dvv on nested engine bundle
+    let blood_eng = "${staged_app}/Contents/Resources/Slat Engine Blood.app"
+    let rust_eng = "${staged_app}/Contents/Resources/Slat Engine.app"
+    let is_blood_eng: bool = try { std.sys.Fs.exists(blood_eng)? } catch { std.sys.IoError { .. } => false }
+    let (engine_app, expected_eng_id): (str, str) = if is_blood_eng {
+        (blood_eng, EXPECTED_BLOOD_ENGINE_BUNDLE_ID)
+    } else {
+        (rust_eng, EXPECTED_ENGINE_BUNDLE_ID)
+    }
+    let eng_dvv = match run_sys_cmd(CODESIGN_BIN, ["-dvv", engine_app]) {
+        .Ok((_, stderr)) => stderr
+        .Err(e) => return .Err("codesign -dvv (engine) failed: ${e}")
+    }
+    if verify_codesign_dvv_output(eng_dvv, expected_eng_id, EXPECTED_TEAM_ID) is .Err(e) {
+        return .Err(e)
+    }
+
+    // 4. Gatekeeper assessment
+    if run_sys_cmd(SPCTL_BIN, ["--assess", "--type", "execute", staged_app.clone()]) is .Err(e) {
+        return .Err("Gatekeeper rejected staged app: ${e}")
+    }
+
+    // 5. Info.plist version verification
+    let plist_path = "${staged_app}/Contents/Info.plist"
+    let actual_ver = match run_sys_cmd(PLIST_BUDDY_BIN, ["-c", "Print :CFBundleShortVersionString", plist_path]) {
+        .Ok((stdout, _)) => stdout.trim()
+        .Err(_) => return .Err("Failed to read CFBundleShortVersionString from staged app")
+    }
+    let expected_norm = strip_leading_v(expected_version)
+    if actual_ver != expected_norm {
+        return .Err("Staged app version mismatch (expected ${expected_norm}, got ${actual_ver})")
+    }
+
+    .Ok(())
+}
+
+/// Production macOS updater using GitHub Releases and macOS system binaries (NEVER Blood TLS).
+pub struct LiveUpdaterBackend {
+    pub api_url: str
+}
+
+pub fn LiveUpdaterBackend.new() -> LiveUpdaterBackend needs { std.sys.Env } {
+    let api_url = match std.sys.Env.var("SLAT_UPDATE_API_URL") {
+        .Some(u) => if is_allowed_api_url(u) { u } else { DEFAULT_RELEASES_API_URL }
+        .None => DEFAULT_RELEASES_API_URL
+    }
+    LiveUpdaterBackend { api_url }
+}
+
+pub fn LiveUpdaterBackend.check_latest(
+    u: LiveUpdaterBackend,
+) -> Result<Option<UpdateRelease>, str> needs { std.sys.Process } {
+    if !is_allowed_api_url(u.api_url) {
+        return .Err("Invalid update feed URL")
+    }
+    let args: Vec<str> = []
+    if u.api_url.starts_with("https://") {
+        args.push("--proto")
+        args.push("=https")
+        args.push("--proto-redir")
+        args.push("=https")
+    }
+    args.push("-fsSL")
+    args.push("--connect-timeout")
+    args.push("15")
+    args.push("--max-time")
+    args.push("30")
+    args.push("-H")
+    args.push("Accept: application/vnd.github+json")
+    args.push("-H")
+    args.push("User-Agent: Slat/${CURRENT_VERSION}")
+    args.push(u.api_url.clone())
+
+    let stdout = match run_sys_cmd(CURL_BIN, args.view_of()) {
+        .Ok((s, _)) => s
+        .Err(e) => return .Err("Update check failed: ${e}")
+    }
+    let releases = match parse_github_releases_json(stdout) {
+        .Ok(rs) => move rs
+        .Err(e) => return .Err(e)
+    }
+    let arch = current_arch_suffix()
+    .Ok(select_newer_release(CURRENT_VERSION, arch, releases.view_of()))
+}
+
+pub fn LiveUpdaterBackend.download_and_stage(
+    _u: LiveUpdaterBackend,
+    release: UpdateRelease,
+) -> Result<StagedUpdate, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, SlatMacPlatform } {
+    let .Some(exe) = SlatMacPlatform.current_exe_path() else {
+        return .Err("Cannot resolve current executable")
+    }
+    let target_app = match resolve_install_target(exe) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let target_parent = match check_parent_writable(target_app) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !is_allowed_download_url(release.dmg_url) || !is_allowed_download_url(release.sha256_url) {
+        return .Err("Refusing non-HTTPS update URL")
+    }
+
+    let pid = SlatMacPlatform.getpid()
+    let ts = now_epoch_secs()
+    let work_dir = "${updates_cache_dir()}/stage-${pid}-${ts}"
+    let mk_ok: bool = try { std.sys.Fs.make_dir_all(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok {
+        return .Err("Failed to create update temp directory")
+    }
+    defer rm_rf_quiet(work_dir)
+
+    // Download .sha256 checksum via /usr/bin/curl
+    let sha_stdout = match run_sys_cmd(CURL_BIN, [
+        "--proto", "=https", "--proto-redir", "=https",
+        "-fsSL", "--connect-timeout", "15", "--max-time", "30",
+        release.sha256_url.clone(),
+    ]) {
+        .Ok((s, _)) => s
+        .Err(_) => return .Err("Failed to download release checksum")
+    }
+    let expected_sha = match parse_sha256_file(sha_stdout) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+
+    // Download .dmg via /usr/bin/curl
+    let dmg_path = "${work_dir}/${release.dmg_name}"
+    if run_sys_cmd(CURL_BIN, [
+        "--proto", "=https", "--proto-redir", "=https",
+        "-fsSL", "--connect-timeout", "15", "--max-time", "600",
+        "-o", dmg_path.clone(), release.dmg_url.clone(),
+    ]) is .Err(e) {
+        return .Err("Download failed: ${e}")
+    }
+
+    // Verify SHA-256 via /usr/bin/shasum
+    let sum_stdout = match run_sys_cmd(SHASUM_BIN, ["-a", "256", dmg_path.clone()]) {
+        .Ok((s, _)) => s
+        .Err(_) => return .Err("Failed to compute DMG SHA-256")
+    }
+    let actual_sha = match parse_sha256_file(sum_stdout) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if actual_sha != expected_sha {
+        return .Err("SHA-256 mismatch (expected ${expected_sha}, got ${actual_sha})")
+    }
+
+    // Mount DMG via /usr/bin/hdiutil
+    let mount_point = "${work_dir}/mnt"
+    let mnt_ok: bool = try { std.sys.Fs.make_dir_all(mount_point)?; true } catch { std.sys.IoError { .. } => false }
+    if !mnt_ok {
+        return .Err("Failed to create DMG mount point")
+    }
+    if run_sys_cmd(HDIUTIL_BIN, [
+        "attach", "-nobrowse", "-readonly", "-noautoopen",
+        "-mountpoint", mount_point.clone(), dmg_path.clone(),
+    ]) is .Err(e) {
+        return .Err("Failed to mount DMG: ${e}")
+    }
+    defer {
+        let _ = run_sys_cmd(HDIUTIL_BIN, ["detach", "-force", mount_point.clone()])
+    }
+
+    let mounted_blood = "${mount_point}/Slat Blood.app"
+    let mounted_rust = "${mount_point}/Slat.app"
+    let has_blood: bool = try { std.sys.Fs.exists(mounted_blood)? } catch { std.sys.IoError { .. } => false }
+    let has_rust: bool = try { std.sys.Fs.exists(mounted_rust)? } catch { std.sys.IoError { .. } => false }
+    let mounted_app = if has_blood {
+        mounted_blood
+    } else if has_rust {
+        mounted_rust
+    } else {
+        return .Err("Downloaded DMG does not contain Slat.app")
+    }
+
+    let staged_app = "${target_parent}/.Slat.app.update-${pid}"
+    let backup_app = "${target_parent}/.Slat.app.backup-${pid}"
+    rm_rf_quiet(staged_app)
+
+    if run_sys_cmd(DITTO_BIN, [mounted_app.clone(), staged_app.clone()]) is .Err(e) {
+        rm_rf_quiet(staged_app)
+        return .Err("Failed to stage updated app: ${e}")
+    }
+
+    if verify_staged_app(staged_app, release.version) is .Err(e) {
+        rm_rf_quiet(staged_app)
+        return .Err(e)
+    }
+
+    .Ok(StagedUpdate { target_app, staged_app, backup_app })
+}
+
+pub fn LiveUpdaterBackend.launch_swap_and_relaunch(
+    _u: LiveUpdaterBackend,
+    staged: StagedUpdate,
+) -> Result<(), str> needs { SlatMacPlatform } {
+    let script = "pid=\"$$1\"\ntarget=\"$$2\"\nstaged=\"$$3\"\nbackup=\"$$4\"\ni=0\nwhile kill -0 \"$$pid\" 2>/dev/null && [ \"$$i\" -lt 150 ]; do\n  sleep 0.1\n  i=$$((i + 1))\ndone\nrm -rf \"$$backup\"\nif mv \"$$target\" \"$$backup\"; then\n  if mv \"$$staged\" \"$$target\"; then\n    rm -rf \"$$backup\"\n    /usr/bin/open -n \"$$target\"\n  else\n    mv \"$$backup\" \"$$target\"\n    /usr/bin/open -n \"$$target\"\n    exit 1\n  fi\nelse\n  exit 1\nfi\n"
+    let pid_s = "${SlatMacPlatform.getpid()}"
+    if SlatMacPlatform.spawn_update_swap(script, pid_s, staged.target_app, staged.staged_app, staged.backup_app) {
+        .Ok(())
+    } else {
+        .Err("Failed to launch update swap helper")
+    }
+}
+
+/// Deterministic mock updater backend for unit tests and headless `--smoke` runs.
+pub struct MockUpdaterBackend {
+    pub next_release: Result<Option<UpdateRelease>, str> = .Ok(.None)
+    pub stage_result: Result<(), str> = .Ok(())
+    pub check_count: u64 = 0u64
+    pub swap_launched: bool = false
+}
+
+pub fn MockUpdaterBackend.idle() -> MockUpdaterBackend {
+    MockUpdaterBackend {}
+}
+
+pub fn MockUpdaterBackend.with_release(move release: UpdateRelease) -> MockUpdaterBackend {
+    MockUpdaterBackend {
+        next_release: .Ok(.Some(move release)),
+    }
+}
+
+/// Polymorphic updater backend owned by `SlatApp`.
+pub struct UpdaterBackend {
+    pub is_live: bool
+    pub live: LiveUpdaterBackend
+    pub mock: MockUpdaterBackend
+}
+
+pub fn UpdaterBackend.from_live(move live: LiveUpdaterBackend) -> UpdaterBackend {
+    UpdaterBackend { is_live: true, live: move live, mock: MockUpdaterBackend.idle() }
+}
+
+pub fn UpdaterBackend.from_mock(move mock: MockUpdaterBackend) -> UpdaterBackend {
+    UpdaterBackend {
+        is_live: false,
+        live: LiveUpdaterBackend { api_url: DEFAULT_RELEASES_API_URL },
+        mock: move mock,
+    }
+}
+
+pub fn UpdaterBackend.supports_background_checks(b: UpdaterBackend) -> bool {
+    b.is_live
+}
+
+pub fn UpdaterBackend.should_quit_after_swap(b: UpdaterBackend) -> bool {
+    b.is_live
+}
+
+pub fn UpdaterBackend.check_latest(
+    mut b: UpdaterBackend,
+) -> Result<Option<UpdateRelease>, str> needs { std.sys.Process } {
+    if b.is_live {
+        return b.live.check_latest()
+    }
+    b.mock.check_count = b.mock.check_count + 1u64
+    match b.mock.next_release {
+        .Ok(.Some(r)) => .Ok(.Some(r.duplicate()))
+        .Ok(.None) => .Ok(.None)
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+pub fn UpdaterBackend.download_and_stage(
+    b: UpdaterBackend,
+    release: UpdateRelease,
+) -> Result<StagedUpdate, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, SlatMacPlatform } {
+    if b.is_live {
+        return b.live.download_and_stage(release)
+    }
+    if b.mock.stage_result is .Err(e) {
+        return .Err(e.clone())
+    }
+    let base = "/tmp/slat-mock-update-${release.version}"
+    .Ok(StagedUpdate {
+        target_app: "${base}/Slat Blood.app",
+        staged_app: "${base}/.Slat.app.update",
+        backup_app: "${base}/.Slat.app.backup",
+    })
+}
+
+pub fn UpdaterBackend.launch_swap_and_relaunch(
+    mut b: UpdaterBackend,
+    staged: StagedUpdate,
+) -> Result<(), str> needs { SlatMacPlatform } {
+    if b.is_live {
+        return b.live.launch_swap_and_relaunch(staged)
+    }
+    b.mock.swap_launched = true
+    .Ok(())
+}

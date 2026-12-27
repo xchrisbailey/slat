@@ -1,0 +1,126 @@
+namespace slat_app
+
+/// Renders transient bottom-right download toasts saving to `~/Downloads`.
+pub fn draw_downloads_toast(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    if app.downloads.is_empty() {
+        return
+    }
+
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let toast_st = v.style(floating_card_style(pal, 12.0f32))
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 550.0f32), text_trim: .Cap })
+    let sub_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let sub_danger = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let reveal_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 5.0f32,
+        pad: ui.Insets.xy(6.0f32, 2.5f32),
+    })
+    let reveal_txt_st = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_sans(10.5f32, 600.0f32), text_trim: .Cap })
+    let track_st = v.style(ui.Style { bg: .Some(pal.well), corners: .Capsule, clip_children: true })
+    let fill_st = v.style(ui.Style { bg: .Some(pal.accent), corners: .Capsule })
+
+    let total = app.downloads.len()
+    let shown = if total > 3u64 { 3u64 } else { total }
+
+    v.col("downloads-toast-overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .End,
+        pad: ui.Insets.all(14.0f32),
+        style: overlay_st,
+    }) { mut v =>
+        v.col("downloads-toast-stack", ui.Box {
+            w: .Fixed { pt: 292.0f32 },
+            max_w: 292.0f32,
+            h: .Hug,
+            gap: 8.0f32,
+        }) { mut v =>
+            for k in 0u64..shown {
+                let idx = total - 1u64 - k
+                let item = app.downloads[idx]
+                let id = item.download_id
+
+                let progress_frac: Option<f32> = if !item.done {
+                    match item.total_bytes {
+                        .Some(tot) => if tot > 0u64 {
+                            .Some(slat_core.f32_clamp(item.received_bytes.to_f32() / tot.to_f32(), 0.0f32, 1.0f32))
+                        } else {
+                            .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+
+                let status_label: str = if item.done {
+                    if item.success {
+                        "Saved to ~/Downloads"
+                    } else {
+                        match item.error {
+                            .Some(e) => e.clone()
+                            .None => "Download failed"
+                        }
+                    }
+                } else if progress_frac is .Some(frac) {
+                    let pct = slat_core.f32_clamp(std.f32.round(frac * 100.0f32), 0.0f32, 100.0f32).to_u32()
+                    "${pct}%"
+                } else {
+                    "${item.received_bytes} B"
+                }
+
+                v.row_at("download-toast", idx, ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 8.0f32,
+                    align: .Center,
+                    pad: ui.Insets.xy(12.0f32, 10.0f32),
+                    style: toast_st,
+                }) { mut v =>
+                    v.col("info", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 3.0f32,
+                        style: v.style(ui.Style { clip_children: true }),
+                    }) { mut v =>
+                        v.text_box("fn", elide_text(item.filename, 24u64), .Fill, .Hug, title_st)
+                        v.text_box(
+                            "st",
+                            elide_text(status_label, 28u64),
+                            .Fill,
+                            .Hug,
+                            if item.done && !item.success { sub_danger } else { sub_muted },
+                        )
+                        if progress_frac is .Some(frac) {
+                            let bar_w = slat_core.f32_max(180.0f32 * frac, 6.0f32)
+                            v.row("prog-track", ui.Box {
+                                w: .Fill,
+                                h: .Fixed { pt: 3.0f32 },
+                                style: track_st,
+                            }) { mut v =>
+                                v.rect("prog-fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 3.0f32 }, style: fill_st })
+                            }
+                        }
+                    }
+                    v.on_click(.OpenDownloads)
+
+                    v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0f32, align: .Center }) { mut v =>
+                        if item.done && item.success {
+                            v.row("reveal", ui.Box { w: .Hug, h: .Hug, align: .Center, style: reveal_btn_st }) { mut v =>
+                                v.text("r", "Reveal", reveal_txt_st)
+                            }
+                            v.on_click(.RevealDownloadInFinder(id))
+                        }
+                        draw_close_button(mut v, "dismiss", pal, .DismissDownloadToast(id))
+                    }
+                }
+            }
+        }
+    }
+}

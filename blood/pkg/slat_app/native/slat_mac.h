@@ -77,6 +77,24 @@ void slat_mac_wake_pipe_drain(int32_t read_fd);
 /// Closes `read_fd` and `write_fd` if >= 0.
 void slat_mac_wake_pipe_close(int32_t read_fd, int32_t write_fd);
 
+/// Resolves `path` via POSIX `realpath` into `out_buf`. Returns byte count (0 on failure).
+uint64_t slat_mac_realpath(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap);
+
+/// Spawns detached `/bin/sh -c <script> -- <pid> <target> <staged> <backup>` with stdio redirected
+/// to `/dev/null` for atomic macOS `.app` bundle replacement and relaunch. Returns 1 on success.
+int32_t slat_mac_spawn_update_swap(
+    const uint8_t *script,
+    size_t script_len,
+    const uint8_t *pid_s,
+    size_t pid_len,
+    const uint8_t *target,
+    size_t target_len,
+    const uint8_t *staged,
+    size_t staged_len,
+    const uint8_t *backup,
+    size_t backup_len
+);
+
 #ifdef __cplusplus
 }
 #endif

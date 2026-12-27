@@ -1,0 +1,262 @@
+namespace slat_app
+
+priv fn format_download_bytes(bytes: u64) -> str {
+    let kb = 1024u64
+    let mb = 1024u64 * 1024u64
+    let gb = 1024u64 * 1024u64 * 1024u64
+    if bytes >= gb {
+        let whole = bytes / gb
+        let tenths = ((bytes % gb) * 10u64) / gb
+        "${whole}.${tenths} GB"
+    } else if bytes >= mb {
+        let whole = bytes / mb
+        let tenths = ((bytes % mb) * 10u64) / mb
+        "${whole}.${tenths} MB"
+    } else if bytes >= kb {
+        let whole = bytes / kb
+        "${whole} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn download_folder_name(path_opt: Option<str>) -> str {
+    let .Some(p) = path_opt else { return "Downloads" }
+    let .Some(parent) = path_parent(p) else { return "Downloads" }
+    let b: [u8] = parent
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != 47u8 {
+        start = start - 1u64
+    }
+    let name = std.text.from_utf8_slice(b[start..end]) ?? ""
+    if name.is_empty() { "Downloads" } else { name }
+}
+
+priv fn download_status_summary(rec: slat_core.DownloadRecord) -> (str, Option<f32>) {
+    match rec.status {
+        .InProgress => {
+            if rec.total_bytes is .Some(total) {
+                if total > 0u64 {
+                    let frac = slat_core.f32_clamp(rec.received_bytes.to_f32() / total.to_f32(), 0.0f32, 1.0f32)
+                    let pct = std.f32.round(frac * 100.0f32).to_u32()
+                    return ("${format_download_bytes(rec.received_bytes)} of ${format_download_bytes(total)} (${pct}%)", .Some(frac))
+                }
+            }
+            ("Downloading (${format_download_bytes(rec.received_bytes)})", .None)
+        }
+        .Completed => {
+            let size = match rec.total_bytes {
+                .Some(t) => if t > 0u64 { t } else { rec.received_bytes }
+                .None => rec.received_bytes
+            }
+            let folder = download_folder_name(rec.path)
+            ("${format_download_bytes(size)} · Saved in ${folder}", .None)
+        }
+        .Canceled => ("Canceled", .None)
+        .Failed => (
+            match rec.error {
+                .Some(e) => e.clone()
+                .None => "Download failed"
+            },
+            .None,
+        )
+    }
+}
+
+priv fn draw_dl_action_pill(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let btn_st = if primary {
+        v.style(ui.Style {
+            bg: .Some(pal.accent),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(8.0f32, 4.0f32),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(8.0f32, 4.0f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if primary { pal.accent_fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.0f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+/// Renders the native Downloads manager modal (`Cmd+Shift+J`, `:downloads`, or rail `Downloads` pill).
+pub fn draw_downloads_panel(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 680.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 88.0f32, 260.0f32, 560.0f32)
+    let scroll_max_h = slat_core.f32_max(dialog_max_h - 116.0f32, 120.0f32)
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 10.0f32,
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(15.0f32), text_trim: .Cap })
+    let item_title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let body_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 450.0f32) })
+    let mono_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(10.5f32) })
+    let mono_danger_st = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_mono(10.5f32) })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32) })
+    let track_st = v.style(ui.Style { bg: .Some(pal.well), corners: .Capsule, clip_children: true })
+    let fill_st = v.style(ui.Style { bg: .Some(pal.accent), corners: .Capsule })
+
+    let has_finished = for d in app.download_history {
+        if d.status != .InProgress { break true }
+    } else { false }
+
+    v.col("downloads-panel-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDownloads)
+
+        v.col("downloads-panel-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("downloads-panel-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 13.0f32),
+            }) { mut v =>
+                v.text_box("title", "Downloads", .Fill, .Hug, title_st)
+                draw_kbd_pill(mut v, "kbd", "Cmd+Shift+J", pal)
+                draw_close_button(mut v, "downloads-panel-close", pal, .CloseDownloads)
+            }
+            draw_hairline_h(mut v, "dl-div-top", pal)
+
+            // List
+            v.scroll("downloads-list", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                max_h: scroll_max_h,
+                gap: 8.0f32,
+                pad: ui.Insets.xy(16.0f32, 12.0f32),
+            }) { mut v =>
+                if app.download_history.is_empty() {
+                    v.row("downloads-empty-state", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        align: .Center,
+                        justify: .Center,
+                        pad: ui.Insets.all(20.0f32),
+                        style: card_st,
+                    }) { mut v =>
+                        v.text("empty", "No downloads yet. Files saved from pages appear here.", body_muted_st)
+                    }
+                } else {
+                    for i in 0u64..app.download_history.len() {
+                        let rec = app.download_history[i]
+                        let id = rec.download_id
+                        let (summary, frac_opt) = download_status_summary(rec)
+                        let status_color = match rec.status {
+                            .InProgress => pal.accent
+                            .Completed => pal.success
+                            .Canceled => pal.fg_subtle
+                            .Failed => pal.danger
+                        }
+
+                        v.col_at("download-row", i, ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 8.0f32,
+                            pad: ui.Insets.all(11.0f32),
+                            style: card_st,
+                        }) { mut v =>
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0f32 }) { mut v =>
+                                v.row("title-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                    draw_status_dot(mut v, "dot", status_color, 6.0f32)
+                                    v.text_box("fn", elide_text(rec.filename, 46u64), .Fill, .Hug, item_title_st)
+                                }
+                                v.text_box(
+                                    "sum",
+                                    elide_text(summary, 58u64),
+                                    .Fill,
+                                    .Hug,
+                                    if rec.status == .Failed { mono_danger_st } else { mono_muted_st },
+                                )
+                                v.text_box("url", elide_text(rec.url, 60u64), .Fill, .Hug, mono_subtle_st)
+                                if frac_opt is .Some(frac) {
+                                    let bar_w = slat_core.f32_max(220.0f32 * frac, 6.0f32)
+                                    v.row("prog-track", ui.Box { w: .Fill, h: .Fixed { pt: 3.0f32 }, style: track_st }) { mut v =>
+                                        v.rect("prog-fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 3.0f32 }, style: fill_st })
+                                    }
+                                }
+                            }
+
+                            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 5.0f32, align: .Center }) { mut v =>
+                                match rec.status {
+                                    .InProgress => {
+                                        draw_dl_action_pill(mut v, "cancel", "Cancel", false, pal, .CancelDownload(id))
+                                    }
+                                    .Completed => {
+                                        draw_dl_action_pill(mut v, "open", "Open", true, pal, .OpenDownloadFile(id))
+                                        draw_dl_action_pill(mut v, "reveal", "Reveal", false, pal, .RevealDownloadInFinder(id))
+                                    }
+                                    .Failed | .Canceled => {
+                                        draw_dl_action_pill(mut v, "retry", "Retry", true, pal, .RetryDownload(id))
+                                    }
+                                }
+                                draw_dl_action_pill(mut v, "copy", "Copy URL", false, pal, .CopyDownloadUrl(rec.url.clone()))
+                                draw_close_button(mut v, "remove", pal, .RemoveDownloadRecord(id))
+                            }
+                        }
+                    }
+                }
+            }
+
+            draw_hairline_h(mut v, "dl-div-bot", pal)
+
+            // Footer
+            v.row("downloads-panel-footer", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 10.0f32),
+            }) { mut v =>
+                v.text_box("cnt", "${app.download_history.len()} saved items · ~/Downloads", .Fill, .Hug, mono_subtle_st)
+                if has_finished {
+                    draw_dl_action_pill(mut v, "downloads-clear-completed", "Clear Finished", false, pal, .ClearCompletedDownloads)
+                }
+            }
+        }
+    }
+}

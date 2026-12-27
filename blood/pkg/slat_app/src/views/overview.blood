@@ -1,0 +1,386 @@
+namespace slat_app
+
+/// Height of the compact Overview header bar inside the workspace area.
+pub const OVERVIEW_HEADER_HEIGHT: f32 = 42.0f32
+/// Horizontal outer padding around the Overview grid.
+pub const OVERVIEW_PAD_X: f32 = 24.0f32
+/// Vertical outer padding around the Overview grid.
+pub const OVERVIEW_PAD_Y: f32 = 16.0f32
+/// Gap between Overview cards in logical points.
+pub const OVERVIEW_CARD_GAP: f32 = 16.0f32
+
+priv const OVERVIEW_CARD_HEADER_HEIGHT: f32 = 30.0f32
+
+priv fn draw_overview_hint_badge(
+    mut v: ui.View<SlatMsg>,
+    label: str,
+    matched_len: u64,
+    pal: ThemePalette,
+    active: bool,
+) {
+    let bytes: [u8] = label
+    let split = if matched_len < bytes.len() { matched_len } else { bytes.len() }
+    let matched_txt = std.text.from_utf8_slice(bytes[0u64..split]) ?? ""
+    let rest_txt = std.text.from_utf8_slice(bytes[split..bytes.len()]) ?? ""
+
+    let badge_st = v.style(ui.Style {
+        bg: .Some(if active { pal.hint_bg } else { pal.well }),
+        border_w: 1.0f32,
+        border: .Some(if active { pal.hint_fg } else { pal.border_subtle }),
+        radius: 4.5f32,
+        pad: ui.Insets.xy(5.0f32, 0.0f32),
+        shadow_blur: 3.0f32,
+        shadow_dy: 1.0f32,
+        shadow_alpha: 0.22f32,
+    })
+    let hint_font = pal.font_mono(10.5f32)
+    let matched_st = v.style(ui.Style { color: .Some(pal.hint_matched), font: hint_font, text_trim: .Cap })
+    let rest_st = v.style(ui.Style {
+        color: .Some(if active { pal.hint_fg } else { pal.fg_subtle }),
+        font: hint_font,
+        text_trim: .Cap,
+    })
+
+    v.row("hint-badge", ui.Box {
+        w: .Hug,
+        h: .Fixed { pt: 18.0f32 },
+        align: .Center,
+        justify: .Center,
+        style: badge_st,
+    }) { mut v =>
+        if !matched_txt.is_empty() {
+            v.text("m", matched_txt, matched_st)
+        }
+        if !rest_txt.is_empty() {
+            v.text("r", rest_txt, rest_st)
+        }
+    }
+}
+
+/// Renders the zoomed-out Space Overview floating card grid with live GPU-scaled `IOSurfaceRef`
+/// previews (or styled fallback cards), prefix-free jump hints, and click-to-focus/close.
+pub fn draw_overview(
+    app: SlatApp,
+    pal: ThemePalette,
+    ws_w: f32,
+    ws_h: f32,
+    mut v: ui.View<SlatMsg>,
+) {
+    let space = app.workspace.active_space_view()
+    let grid_vw = slat_core.f32_max(ws_w - OVERVIEW_PAD_X * 2.0f32, 1.0f32)
+    let scroll_h = slat_core.f32_max(ws_h - OVERVIEW_HEADER_HEIGHT, 1.0f32)
+    let grid_vh = slat_core.f32_max(scroll_h - OVERVIEW_PAD_Y * 2.0f32, 1.0f32)
+    let layout = slat_core.compute_overview_layout(space, grid_vw, grid_vh, OVERVIEW_CARD_GAP)
+
+    let heading_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(13.5f32), text_trim: .Cap })
+    let meta_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let hint_fg_st = v.style(ui.Style { color: .Some(pal.hint_fg), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let compact_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.0f32, 500.0f32), text_trim: .Cap })
+    let card_title_fg = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(11.5f32, 550.0f32), text_trim: .Cap })
+    let card_title_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 550.0f32), text_trim: .Cap })
+    let card_title_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.5f32, 550.0f32), text_trim: .Cap })
+    let card_host_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let fb_title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let fb_host_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let fb_url_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let err_st = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+
+    let open_pill_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        corners: .Capsule,
+        pad: ui.Insets.xy(7.0f32, 2.0f32),
+    })
+    let typed_pill_st = v.style(ui.Style {
+        bg: .Some(pal.hint_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.hint_fg),
+        radius: 5.0f32,
+        pad: ui.Insets.xy(7.0f32, 2.0f32),
+    })
+    let card_close_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 5.0f32,
+    })
+    let fb_host_pill_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        corners: .Capsule,
+        pad: ui.Insets.xy(7.0f32, 2.0f32),
+    })
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        clip_children: true,
+    })
+
+    let typed_prefix = match app.overview.session {
+        .Some(s) => s.typed.clone()
+        .None => ""
+    }
+
+    v.col("overview-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: root_st,
+    }) { mut v =>
+        // Compact Overview header bar
+        v.col("overview-header-wrap", ui.Box { w: .Fill, h: .Fixed { pt: OVERVIEW_HEADER_HEIGHT } }) { mut v =>
+            v.row("overview-header", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: OVERVIEW_HEADER_HEIGHT - 1.0f32 },
+                gap: 12.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(OVERVIEW_PAD_X, 0.0f32),
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                v.row("header-left", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 8.0f32,
+                    align: .Center,
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    v.text("title", elide_text("${space.name} — Overview", 34u64), heading_st)
+                    v.row("count-pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: open_pill_st }) { mut v =>
+                        v.text("c", "${space.slats.len()} open", meta_st)
+                    }
+                    if !typed_prefix.is_empty() {
+                        v.row("overview-typed-hint", ui.Box { w: .Hug, h: .Hug, align: .Center, style: typed_pill_st }) { mut v =>
+                            v.text("h", "Hint: ${typed_prefix}", hint_fg_st)
+                        }
+                    }
+                }
+
+                v.row("header-right", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                    if ws_w >= 560.0f32 {
+                        v.text("help", "Type hint · Arrows + Enter · Esc", compact_subtle)
+                    }
+                    draw_close_button(mut v, "overview-close-btn", pal, .OverviewClose)
+                }
+            }
+            draw_hairline_h(mut v, "overview-hdr-div", pal)
+        }
+
+        if space.slats.is_empty() {
+            let empty_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(13.0f32, 500.0f32), text_trim: .Cap })
+            let new_btn_st = v.style(ui.Style {
+                bg: .Some(pal.accent),
+                radius: 7.0f32,
+                pad: ui.Insets.xy(12.0f32, 6.0f32),
+            })
+            let new_btn_txt = v.style(ui.Style { color: .Some(pal.accent_fg), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+            v.col("overview-empty", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 10.0f32,
+                align: .Center,
+                justify: .Center,
+            }) { mut v =>
+                v.text("msg", "No open Slats in this Space", empty_st)
+                v.row("overview-new-slat-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: new_btn_st }) { mut v =>
+                    v.text("t", "+ New Slat", new_btn_txt)
+                }
+                v.on_click(.OverviewNewSlat)
+            }
+        } else {
+            let canvas_h = slat_core.f32_max(layout.content_height, grid_vh)
+            let focused_sh = pal.slat_shadow(true)
+            let unfocused_sh = pal.slat_shadow(false)
+            let radius = slat_core.f32_max(pal.slat_radius, 8.0f32)
+
+            v.scroll("overview-scroll", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                pad: ui.Insets.xy(OVERVIEW_PAD_X, OVERVIEW_PAD_Y),
+            }) { mut v =>
+                v.stack("overview-canvas", ui.Box {
+                    w: .Fixed { pt: grid_vw },
+                    h: .Fixed { pt: canvas_h },
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    // Clicking background outside cards closes overview
+                    v.rect("overview-backdrop", ui.Box { w: .Fill, h: .Fill })
+                    v.on_click(.OverviewClose)
+
+                    for idx in 0u64..layout.cards.len() {
+                        let card = layout.cards[idx]
+                        let slat_idx_opt: Option<u64> = if idx < space.slats.len() && space.slats[idx].id == card.slat_id {
+                            .Some(idx)
+                        } else {
+                            let found: Option<u64> = .None
+                            for si in 0u64..space.slats.len() {
+                                if space.slats[si].id == card.slat_id {
+                                    found = .Some(si)
+                                    break
+                                }
+                            }
+                            found
+                        }
+                        let .Some(slat_idx) = slat_idx_opt else { continue }
+                        let slat = space.slats[slat_idx]
+                        let sid = slat.id
+                        let host = url_host(slat.url)
+                        let is_https = slat.url.starts_with("https://")
+                        let is_devtools = app.devtools_target_for(sid) is .Some(_)
+                        let title_text = if slat.title.is_empty() { slat.url.clone() } else { slat.title.clone() }
+                        let is_selected = idx == app.overview.selected_index
+
+                        let (hint_lbl, matches_prefix, matched_len): (str, bool, u64) = match app.overview.session {
+                            .Some(sess) => match sess.entry_at(idx, sid) {
+                                .Some((lbl, m, ml)) => (lbl, m, ml)
+                                .None => ("", true, 0u64)
+                            }
+                            .None => ("", true, 0u64)
+                        }
+
+                        let cw = slat_core.f32_max(slat_core.f32_min(card.width, grid_vw - card.x), 24.0f32)
+                        let ch = slat_core.f32_max(card.height, OVERVIEW_CARD_HEADER_HEIGHT + 16.0f32)
+                        let border_w: f32 = if is_selected { 2.0f32 } else { 1.0f32 }
+                        let border_c = if is_selected {
+                            pal.accent
+                        } else if card.focused {
+                            pal.border_focus
+                        } else {
+                            pal.border_subtle
+                        }
+                        let sh = if is_selected || card.focused { focused_sh } else { unfocused_sh }
+                        let card_st = v.style(ui.Style {
+                            bg: .Some(pal.surface),
+                            border_w,
+                            border: .Some(border_c),
+                            radius,
+                            corners: .Rounded,
+                            clip_children: true,
+                            opacity: if matches_prefix { 1.0f32 } else { 0.32f32 },
+                            shadow_blur: sh.blur,
+                            shadow_dy: sh.y,
+                            shadow_alpha: sh.color.a,
+                        })
+                        let hdr_st = v.style(ui.Style {
+                            bg: .Some(if is_selected || card.focused { pal.surface } else { pal.rail_bg }),
+                            clip_children: true,
+                        })
+
+                        let surf_w = slat_core.f32_max(cw - border_w * 2.0f32, 1.0f32)
+                        let surf_h = slat_core.f32_max(ch - border_w * 2.0f32 - OVERVIEW_CARD_HEADER_HEIGHT, 1.0f32)
+                        let title_chars = std.num.max(6u64, ((cw - 110.0f32) / 8.0f32).to_u64())
+
+                        v.col_at("overview-card-pos", idx, ui.Box {
+                            w: .Fill,
+                            h: .Fill,
+                            pad: ui.Insets { left: card.x, top: card.y, right: 0.0f32, bottom: 0.0f32 },
+                        }) { mut v =>
+                            v.col("overview-card", ui.Box {
+                                w: .Fixed { pt: cw },
+                                h: .Fixed { pt: ch },
+                                style: card_st,
+                            }) { mut v =>
+                                // Card header
+                                v.col("card-hdr-wrap", ui.Box { w: .Fill, h: .Fixed { pt: OVERVIEW_CARD_HEADER_HEIGHT } }) { mut v =>
+                                    v.row("card-hdr", ui.Box {
+                                        w: .Fill,
+                                        h: .Fixed { pt: OVERVIEW_CARD_HEADER_HEIGHT - 1.0f32 },
+                                        gap: 6.0f32,
+                                        align: .Center,
+                                        pad: ui.Insets.xy(8.0f32, 0.0f32),
+                                        style: hdr_st,
+                                    }) { mut v =>
+                                        v.row("hdr-left", ui.Box {
+                                            w: .Fill,
+                                            h: .Hug,
+                                            gap: 6.0f32,
+                                            align: .Center,
+                                            style: v.style(ui.Style { clip_children: true }),
+                                        }) { mut v =>
+                                            if !hint_lbl.is_empty() {
+                                                draw_overview_hint_badge(mut v, hint_lbl, matched_len, pal, matches_prefix)
+                                            }
+                                            let dot_c = if is_devtools {
+                                                pal.accent
+                                            } else if is_https {
+                                                if is_selected || card.focused { pal.success } else { pal.fg_subtle }
+                                            } else {
+                                                pal.warning
+                                            }
+                                            draw_status_dot(mut v, "dot", dot_c, 5.5f32)
+                                            v.text_box(
+                                                "t",
+                                                elide_text(title_text, title_chars),
+                                                .Fill,
+                                                .Hug,
+                                                if is_selected || card.focused { card_title_fg } else { card_title_muted },
+                                            )
+                                            if !host.is_empty() && cw >= 280.0f32 {
+                                                v.text("h", elide_text(host, 14u64), card_host_st)
+                                            }
+                                        }
+                                        v.on_click(.OverviewJumpToSlat(sid))
+
+                                        v.row("close", ui.Box {
+                                            w: .Fixed { pt: 20.0f32 },
+                                            h: .Fixed { pt: 20.0f32 },
+                                            align: .Center,
+                                            justify: .Center,
+                                            style: card_close_st,
+                                        }) { mut v =>
+                                            v.text("x", "×", card_title_subtle)
+                                        }
+                                        v.on_click(.CloseSlat(sid))
+                                    }
+                                    draw_hairline_h(mut v, "hdr-div", pal)
+                                }
+
+                                // Preview body (live IOSurfaceRef or styled fallback card)
+                                let slot_entry = app.surface_slots.lookup(sid)
+                                let live_slot: Option<ui.ExternalSlot> = if slot_entry is .Some(se) {
+                                    if se.has_frame { ui.ExternalSlot.new(se.slot_raw) } else { .None }
+                                } else {
+                                    .None
+                                }
+                                v.col("card-preview", ui.Box {
+                                    w: .Fill,
+                                    h: .Fill,
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if live_slot.is_some() && !slat.crashed { pal.surface } else { pal.well }),
+                                        clip_children: true,
+                                    }),
+                                }) { mut v =>
+                                    if slat.crashed {
+                                        v.text("crashed", elide_text("Slat renderer crashed — select to reload", 34u64), err_st)
+                                    } else if live_slot is .Some(ext_slot) {
+                                        v.image("surf", ui.Size { w: surf_w, h: surf_h }, ui.ImageId.external(ext_slot))
+                                    } else {
+                                        let fb_host = if host.is_empty() { "local" } else { host }
+                                        let fb_chars = std.num.max(10u64, ((cw - 32.0f32) / 8.0f32).to_u64())
+                                        v.col("fallback", ui.Box {
+                                            w: .Fill,
+                                            h: .Hug,
+                                            gap: 6.0f32,
+                                            align: .Center,
+                                            pad: ui.Insets.all(12.0f32),
+                                            style: v.style(ui.Style { clip_children: true }),
+                                        }) { mut v =>
+                                            v.row("host-pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: fb_host_pill_st }) { mut v =>
+                                                v.text("h", elide_text(fb_host, 20u64), fb_host_st)
+                                            }
+                                            v.text("tt", elide_text(title_text, fb_chars), fb_title_st)
+                                            if ch >= 140.0f32 {
+                                                v.text("uu", elide_text(slat.url, fb_chars), fb_url_st)
+                                            }
+                                        }
+                                    }
+                                }
+                                v.on_click(.OverviewJumpToSlat(sid))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
