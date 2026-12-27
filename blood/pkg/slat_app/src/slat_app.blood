@@ -1,0 +1,13 @@
+namespace slat_app
+
+pub fn main() -> u8 {
+    let _ = slat_core.VERSION
+    let _ = slat_deadbolt.PROTOCOL_VERSION
+    0u8
+}
+
+test "slat_app bootstrap" {
+    assert slat_core.VERSION == "0.1.1"
+    assert slat_ipc.PROTOCOL_VERSION == 2u32
+    assert slat_deadbolt.PROTOCOL_VERSION == 48u32
+}

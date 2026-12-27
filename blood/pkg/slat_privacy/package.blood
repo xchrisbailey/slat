@@ -1,0 +1,11 @@
+Package {
+    name: "slat_privacy"
+    version: "0.1.1"
+    deps: [
+        Dep { name: "slat_core" }
+        Dep { name: "regex", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

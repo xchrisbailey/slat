@@ -1,0 +1,10 @@
+Package {
+    name: "slat_engine"
+    version: "0.1.1"
+    entry: "slat_engine.main"
+    deps: [
+        Dep { name: "slat_core" }
+        Dep { name: "slat_ipc" }
+        Dep { name: "slat_privacy" }
+    ]
+}

@@ -1,0 +1,9 @@
+namespace slat_privacy
+
+pub fn version() -> str {
+    slat_core.VERSION
+}
+
+test "slat_privacy bootstrap" {
+    assert version() == "0.1.1"
+}
