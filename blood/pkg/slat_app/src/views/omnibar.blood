@@ -153,7 +153,7 @@ pub fn build_omnibar_entries(app: SlatApp) -> Vec<OmnibarEntry> {
 /// Executes the currently selected entry in the Omnibar (or falls back to submitting raw query).
 pub fn SlatApp.execute_selected_omnibar_entry(
     mut app: SlatApp,
-) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, SlatMacSys } {
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SlatMacPlatform, SlatMacSys } {
     let entries = build_omnibar_entries(app)
     if app.omnibar.selected < entries.len() {
         let entry = entries[app.omnibar.selected].duplicate()

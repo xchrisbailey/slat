@@ -1,0 +1,451 @@
+namespace slat_app
+
+priv fn draw_sm_seg_chip(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let chip_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(10.0f32, 4.5f32),
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(pal.surface_hover),
+            pressed_bg: .Some(pal.surface_press),
+            radius: 6.0f32,
+            pad: ui.Insets.xy(10.0f32, 4.5f32),
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { pal.fg } else { pal.fg_muted }),
+        font: pal.font_sans(11.5f32, if active { 600.0f32 } else { 500.0f32 }),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_sm_button(
+    mut v: ui.View<SlatMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    danger: bool,
+    pal: ThemePalette,
+    move msg: SlatMsg,
+) {
+    let (btn_st, txt_color) = if danger {
+        (v.style(ui.Style { bg: .Some(pal.danger), radius: 7.0f32, pad: ui.Insets.xy(11.0f32, 6.0f32) }), pal.accent_fg)
+    } else if primary {
+        (v.style(ui.Style { bg: .Some(pal.accent), radius: 7.0f32, pad: ui.Insets.xy(11.0f32, 6.0f32) }), pal.accent_fg)
+    } else {
+        (
+            v.style(ui.Style {
+                bg: .Some(pal.surface),
+                hover_bg: .Some(pal.surface_hover),
+                pressed_bg: .Some(pal.surface_press),
+                border_w: 1.0f32,
+                border: .Some(pal.border),
+                radius: 7.0f32,
+                pad: ui.Insets.xy(11.0f32, 6.0f32),
+            }),
+            pal.fg_muted,
+        )
+    }
+    let txt_st = v.style(ui.Style { color: .Some(txt_color), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+/// Renders the native Space management modal (`+` / `···` / right-click Space pill, or `:spaces`).
+pub fn draw_space_manager(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 680.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 88.0f32, 260.0f32, 560.0f32)
+    let scroll_max_h = slat_core.f32_max(dialog_max_h - 116.0f32, 120.0f32)
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 10.0f32,
+        pad: ui.Insets.all(13.0f32),
+        clip_children: true,
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 8.0f32,
+        pad: ui.Insets.all(3.0f32),
+    })
+    let input_font = pal.font_mono(11.5f32)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        color: .Some(pal.fg),
+        font: input_font,
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(15.0f32), text_trim: .Cap })
+    let heading_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 600.0f32), text_trim: .Cap })
+    let body_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 450.0f32) })
+    let body_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.5f32, 450.0f32) })
+    let body_danger_st = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_sans(11.5f32, 500.0f32) })
+    let sub_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.0f32, 500.0f32) })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32) })
+    let mono_accent_st = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(10.5f32) })
+    let item_sel_txt = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 600.0f32), text_trim: .Cap })
+    let item_idle_txt = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let item_sel_st = v.style(ui.Style { bg: .Some(pal.surface_active), radius: 7.0f32, pad: ui.Insets.xy(9.0f32, 7.0f32) })
+    let item_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(9.0f32, 7.0f32),
+    })
+    let pill_st = v.style(ui.Style { bg: .Some(pal.pill_bg), corners: .Capsule, pad: ui.Insets.xy(5.0f32, 1.0f32) })
+    let pill_txt = v.style(ui.Style { color: .Some(pal.pill_fg), font: pal.font_mono(10.0f32), text_trim: .Cap })
+
+    let mgr = app.space_manager
+
+    v.col("space-mgr-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSpaceManager)
+
+        v.col("space-mgr-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("space-mgr-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 12.0f32),
+            }) { mut v =>
+                v.text_box("title", "Spaces", .Fill, .Hug, title_st)
+                v.row("mode-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                    draw_sm_seg_chip(mut v, "space-mgr-mode-manage", "Manage", mgr.mode == .Manage, pal, .SetSpaceManagerMode(.Manage))
+                    draw_sm_seg_chip(mut v, "space-mgr-mode-create", "New Space", mgr.mode == .Create, pal, .SetSpaceManagerMode(.Create))
+                }
+                draw_close_button(mut v, "space-mgr-close-btn", pal, .CloseSpaceManager)
+            }
+
+            draw_hairline_h(mut v, "sm-div-top", pal)
+
+            // Body
+            match mgr.mode {
+                .Create => {
+                    let raw_id = if mgr.new_container_input.trim().is_empty() {
+                        mgr.new_name_input.clone()
+                    } else {
+                        mgr.new_container_input.clone()
+                    }
+                    let preview_id = slat_core.SpaceContainer.normalize_id(raw_id) ?? "shared (provide letters or digits)"
+
+                    v.scroll("space-mgr-pane-create", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        max_h: scroll_max_h,
+                        gap: 12.0f32,
+                        pad: ui.Insets.xy(18.0f32, 14.0f32),
+                    }) { mut v =>
+                        v.col("space-mgr-create-name-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                            v.text_box("h", "New Space", .Fill, .Hug, heading_st)
+                            v.text_box("d", "Give this Space a name and choose whether it shares cookies or runs isolated.", .Fill, .Hug, body_muted_st)
+                            v.field(
+                                "space-mgr-new-name",
+                                "e.g. Work, Research, Personal",
+                                mgr.new_name_input,
+                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                                { move next => SlatMsg.SpaceMgrNewNameChanged(move next) },
+                            )
+                            v.on_key(.Enter, ui.Mods {}, .SpaceMgrCreateSubmit)
+                            v.on_key(.Escape, ui.Mods {}, .CloseSpaceManager)
+                        }
+
+                        v.col("space-mgr-create-container-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                            v.text_box("h", "Cookie Container", .Fill, .Hug, heading_st)
+                            v.text_box("d", "Isolated containers keep cookies, logins, and site storage separate from other Spaces.", .Fill, .Hug, body_muted_st)
+                            v.row("ct-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.row("ct-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                                    draw_sm_seg_chip(mut v, "space-mgr-new-container-shared", "Shared", !mgr.new_container_isolated, pal, .SpaceMgrNewContainerIsolated(false))
+                                    draw_sm_seg_chip(mut v, "space-mgr-new-container-isolated", "Isolated", mgr.new_container_isolated, pal, .SpaceMgrNewContainerIsolated(true))
+                                }
+                            }
+                            if mgr.new_container_isolated {
+                                v.text_box("lbl", "Container ID (optional; defaults from Space name)", .Fill, .Hug, sub_muted_st)
+                                v.field(
+                                    "space-mgr-new-container-id",
+                                    "e.g. work",
+                                    mgr.new_container_input,
+                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                                    { move next => SlatMsg.SpaceMgrNewContainerInputChanged(move next) },
+                                )
+                                v.on_key(.Enter, ui.Mods {}, .SpaceMgrCreateSubmit)
+                                v.on_key(.Escape, ui.Mods {}, .CloseSpaceManager)
+                                v.text_box("space-mgr-new-container-preview", elide_text("Normalized ID: ${preview_id}", 50u64), .Fill, .Hug, mono_subtle_st)
+                            }
+                        }
+
+                        v.row("space-mgr-create-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, align: .Center }) { mut v =>
+                            draw_sm_button(mut v, "space-mgr-create-submit", "Create Space", true, false, pal, .SpaceMgrCreateSubmit)
+                            draw_sm_button(
+                                mut v,
+                                "space-mgr-create-cancel",
+                                "Cancel",
+                                false,
+                                false,
+                                pal,
+                                if app.workspace.spaces.is_empty() { .CloseSpaceManager } else { .SetSpaceManagerMode(.Manage) },
+                            )
+                        }
+                    }
+                }
+                .Manage => {
+                    let selected_id = match mgr.selected_space {
+                        .Some(id) => if app.workspace.space_index(id).is_some() { id } else { app.workspace.active_space }
+                        .None => app.workspace.active_space
+                    }
+                    let space_pos = app.workspace.space_index(selected_id) ?? 0u64
+                    let sp = app.workspace.spaces[space_pos]
+                    let is_active_space = sp.id == app.workspace.active_space
+                    let space_count = app.workspace.spaces.len()
+                    let raw_cid = if mgr.container_input.trim().is_empty() { sp.name.clone() } else { mgr.container_input.clone() }
+                    let preview_cid = slat_core.SpaceContainer.normalize_id(raw_cid) ?? "shared (provide letters or digits)"
+
+                    v.row("space-mgr-pane-manage", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                        // Left Space list sidebar (on normal viewports)
+                        if dialog_w >= 560.0f32 {
+                            v.scroll("space-mgr-list", ui.Box {
+                                w: .Fixed { pt: 180.0f32 },
+                                h: .Hug,
+                                max_h: scroll_max_h,
+                                gap: 4.0f32,
+                                pad: ui.Insets.xy(10.0f32, 12.0f32),
+                            }) { mut v =>
+                                for idx in 0u64..app.workspace.spaces.len() {
+                                    let s = app.workspace.spaces[idx]
+                                    let is_sel = s.id == sp.id
+                                    let is_act = s.id == app.workspace.active_space
+                                    v.row_at("space-mgr-item", idx, ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        gap: 6.0f32,
+                                        align: .Center,
+                                        style: if is_sel { item_sel_st } else { item_idle_st },
+                                    }) { mut v =>
+                                        if is_act {
+                                            draw_status_dot(mut v, "dot", pal.accent, 5.5f32)
+                                        } else {
+                                            v.text("num", "${idx + 1u64}", mono_subtle_st)
+                                        }
+                                        v.text_box("nm", elide_text(s.name, 12u64), .Fill, .Hug, if is_sel { item_sel_txt } else { item_idle_txt })
+                                        if s.container.badge_label() is .Some(cid) {
+                                            v.row("cid", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                                                v.text("c", elide_text(cid, 8u64), pill_txt)
+                                            }
+                                        }
+                                        v.text("cnt", "${s.slats.len()}", mono_subtle_st)
+                                    }
+                                    v.on_click(.SelectSpaceInManager(s.id))
+                                }
+                            }
+                            draw_hairline_v(mut v, "sm-vert-div", slat_core.f32_min(scroll_max_h, 300.0f32), pal)
+                        }
+
+                        // Right Space details scroll pane
+                        v.scroll("space-mgr-content-scroll", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            max_h: scroll_max_h,
+                            gap: 12.0f32,
+                            pad: ui.Insets.xy(16.0f32, 14.0f32),
+                        }) { mut v =>
+                            // Details card (rename + switch + reorder)
+                            v.col("space-mgr-details-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                                v.text_box("h", "Space Details", .Fill, .Hug, heading_st)
+                                v.row("name-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                    v.field(
+                                        "space-mgr-edit-name",
+                                        "Space name",
+                                        mgr.name_input,
+                                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                                        { move next => SlatMsg.SpaceMgrNameChanged(move next) },
+                                    )
+                                    v.on_key(.Enter, ui.Mods {}, .SpaceMgrSaveSelected)
+                                    v.on_key(.Escape, ui.Mods {}, .CloseSpaceManager)
+                                    draw_sm_button(mut v, "space-mgr-save-btn", "Save", true, false, pal, .SpaceMgrSaveSelected)
+                                }
+                                v.row("space-mgr-quick-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                    if !is_active_space {
+                                        draw_sm_button(mut v, "space-mgr-switch-btn", "Switch", false, false, pal, .SwitchSpace(sp.id))
+                                    }
+                                    if space_pos > 0u64 {
+                                        draw_sm_button(mut v, "space-mgr-move-up", "Move Left", false, false, pal, .SpaceMgrReorder { id: sp.id, delta: -1i32 })
+                                    }
+                                    if space_pos + 1u64 < space_count {
+                                        draw_sm_button(mut v, "space-mgr-move-down", "Move Right", false, false, pal, .SpaceMgrReorder { id: sp.id, delta: 1i32 })
+                                    }
+                                }
+                            }
+
+                            // Storage Container card
+                            v.col("space-mgr-container-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                                v.text_box("h", "Storage Container", .Fill, .Hug, heading_st)
+                                v.text_box("d", "Changing a Space's container recreates open Slats inside it with the updated cookie profile.", .Fill, .Hug, body_muted_st)
+                                v.row("ct-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    v.row("ct-track", ui.Box { w: .Hug, h: .Hug, gap: 3.0f32, align: .Center, style: track_st }) { mut v =>
+                                        draw_sm_seg_chip(mut v, "space-mgr-container-shared", "Shared", !mgr.container_isolated, pal, .SpaceMgrContainerIsolated(false))
+                                        draw_sm_seg_chip(mut v, "space-mgr-container-isolated", "Isolated", mgr.container_isolated, pal, .SpaceMgrContainerIsolated(true))
+                                    }
+                                }
+                                if mgr.container_isolated {
+                                    v.row("space-mgr-container-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                        v.field(
+                                            "space-mgr-container-id",
+                                            "e.g. work",
+                                            mgr.container_input,
+                                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0f32 }, font: .Some(input_font), style: input_st },
+                                            { move next => SlatMsg.SpaceMgrContainerInputChanged(move next) },
+                                        )
+                                        v.on_key(.Enter, ui.Mods {}, .SpaceMgrSaveSelected)
+                                        v.on_key(.Escape, ui.Mods {}, .CloseSpaceManager)
+                                        draw_sm_button(mut v, "space-mgr-container-apply", "Apply", false, false, pal, .SpaceMgrSaveSelected)
+                                    }
+                                    v.text_box("space-mgr-container-preview", elide_text("Effective ID: ${preview_cid}", 48u64), .Fill, .Hug, mono_subtle_st)
+                                } else {
+                                    v.row("space-mgr-container-shared-actions", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        draw_sm_button(mut v, "space-mgr-container-apply", "Apply Shared Profile", false, false, pal, .SpaceMgrSaveSelected)
+                                    }
+                                }
+                            }
+
+                            // Move Focused Slat card
+                            if space_count > 1u64 {
+                                if app.workspace.active_space_view().focused() is .Some(focused_slat) {
+                                    let active_id = app.workspace.active_space
+                                    let slat_label = if focused_slat.title.is_empty() { focused_slat.url.clone() } else { focused_slat.title.clone() }
+                                    v.col("space-mgr-move-slat-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                                        v.text_box("h", "Move Focused Slat", .Fill, .Hug, heading_st)
+                                        v.text_box("cur", elide_text("Current: ${slat_label}", 44u64), .Fill, .Hug, sub_muted_st)
+                                        for oi in 0u64..app.workspace.spaces.len() {
+                                            let target = app.workspace.spaces[oi]
+                                            if target.id == active_id { continue }
+                                            v.row_at("move-row", oi, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                                draw_sm_button(
+                                                    mut v,
+                                                    "btn",
+                                                    elide_text("Move to ${target.name}", 28u64),
+                                                    false,
+                                                    false,
+                                                    pal,
+                                                    .SpaceMgrMoveFocusedSlatTo(target.id),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Delete Space card
+                            v.col("space-mgr-delete-card", ui.Box { w: .Fill, h: .Hug, gap: 9.0f32, style: card_st }) { mut v =>
+                                v.text_box("h", "Delete Space", .Fill, .Hug, heading_st)
+                                if space_count <= 1u64 {
+                                    v.text_box(
+                                        "space-mgr-delete-last-note",
+                                        "At least one Space is required; create another Space before deleting this one.",
+                                        .Fill,
+                                        .Hug,
+                                        body_subtle_st,
+                                    )
+                                } else if mgr.confirm_delete {
+                                    v.text_box(
+                                        "space-mgr-delete-warn",
+                                        "Delete \"${sp.name}\"? Its ${sp.slats.len()} Slats will move to recently closed history.",
+                                        .Fill,
+                                        .Hug,
+                                        body_danger_st,
+                                    )
+                                    v.row("space-mgr-delete-confirm-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                        draw_sm_button(mut v, "space-mgr-delete-confirm", "Confirm Delete", false, true, pal, .SpaceMgrConfirmDelete(sp.id))
+                                        draw_sm_button(mut v, "space-mgr-delete-cancel", "Cancel", false, false, pal, .SpaceMgrCancelDelete)
+                                    }
+                                } else {
+                                    v.text_box(
+                                        "space-mgr-delete-hint",
+                                        "Closed Slats remain available via X / Cmd+Shift+T.",
+                                        .Fill,
+                                        .Hug,
+                                        body_muted_st,
+                                    )
+                                    v.row("space-mgr-delete-btn-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        draw_sm_button(
+                                            mut v,
+                                            "space-mgr-delete-btn",
+                                            elide_text("Delete \"${sp.name}\"", 30u64),
+                                            false,
+                                            false,
+                                            pal,
+                                            .SpaceMgrRequestDelete,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            draw_hairline_h(mut v, "sm-div-bot", pal)
+
+            // Footer
+            let footer_text = match mgr.feedback {
+                .Some(fb) => fb.clone()
+                .None => "Tip: Right-click any Space pill to manage or isolate cookies"
+            }
+            v.row("space-mgr-footer", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(18.0f32, 10.0f32),
+            }) { mut v =>
+                v.text_box(
+                    "fb",
+                    elide_text(footer_text, 56u64),
+                    .Fill,
+                    .Hug,
+                    if mgr.feedback.is_some() { mono_accent_st } else { mono_subtle_st },
+                )
+                draw_sm_button(mut v, "space-mgr-footer-new", "+ New Space", false, false, pal, .SetSpaceManagerMode(.Create))
+            }
+        }
+    }
+}

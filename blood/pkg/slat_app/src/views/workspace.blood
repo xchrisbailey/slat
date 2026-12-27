@@ -62,9 +62,14 @@ priv fn draw_inline_save_banner(banner: SaveLoginBanner, pal: ThemePalette, mut 
     }) { mut v =>
         let host_lbl = url_host(banner.url)
         let site_lbl = if !host_lbl.is_empty() { host_lbl } else { banner.origin.clone() }
-        v.text_box("msg", elide_text("Save login for ${banner.username} on ${site_lbl} to Deadbolt?", 48u64), .Fill, .Hug, msg_st)
+        let prompt_lbl = if banner.existing_login_ref.is_some() {
+            "Update password for ${banner.username} on ${site_lbl} in Deadbolt?"
+        } else {
+            "Save login for ${banner.username} on ${site_lbl} to Deadbolt?"
+        }
+        v.text_box("msg", elide_text(prompt_lbl, 48u64), .Fill, .Hug, msg_st)
         v.row("save-btn", ui.Box { w: .Hug, h: .Fixed { pt: 22.0f32 }, align: .Center, justify: .Center, style: save_st }) { mut v =>
-            v.text("t", "Save", save_txt)
+            v.text("t", if banner.existing_login_ref.is_some() { "Update" } else { "Save" }, save_txt)
         }
         v.on_click(.ConfirmSaveLogin)
         v.row("dismiss-btn", ui.Box { w: .Hug, h: .Fixed { pt: 22.0f32 }, align: .Center, justify: .Center, style: dismiss_st }) { mut v =>
@@ -254,27 +259,36 @@ pub fn draw_workspace(
                                 }
                             }
 
-                            // Title + host
+                            // Title + host (adapt budget cleanly for narrow peeking Strip slivers)
+                            let show_actions = card_w >= 190.0f32
+                            let show_close = card_w >= 96.0f32
                             let show_host = !host.is_empty() && card_w >= 340.0f32
                             let host_budget: u64 = if show_host { 20u64 } else { 0u64 }
                             let host_elided = if show_host { elide_text(host, host_budget) } else { "" }
-                            let title_px = slat_core.f32_max(card_w - 230.0f32 - (if show_host { 150.0f32 } else { 0.0f32 }), 64.0f32)
-                            let title_chars = std.num.max(8u64, (title_px / 8.5f32).to_u64())
-                            v.row("title-host", ui.Box {
-                                w: .Fill,
-                                h: .Hug,
-                                gap: 5.0f32,
-                                align: .Center,
-                                style: v.style(ui.Style { clip_children: true }),
-                            }) { mut v =>
-                                v.text_box("title", elide_text(title_text, title_chars), .Fill, .Hug, if rect.focused { title_fg } else { title_muted })
-                                if show_host {
-                                    v.text("sep", "·", title_subtle)
-                                    v.text("host", host_elided, badge_subtle)
+                            let fixed_chrome_px: f32 = 44.0f32
+                                + (if show_actions { 126.0f32 } else if show_close { 36.0f32 } else { 0.0f32 })
+                                + (if show_host { 150.0f32 } else { 0.0f32 })
+                            let title_px = slat_core.f32_max(card_w - fixed_chrome_px, 0.0f32)
+                            let title_chars = (title_px / 9.5f32).to_u64()
+                            if title_chars >= 4u64 {
+                                v.row("title-host", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 5.0f32,
+                                    align: .Center,
+                                    style: v.style(ui.Style { clip_children: true }),
+                                }) { mut v =>
+                                    v.text_box("title", elide_text(title_text, title_chars), .Fill, .Hug, if rect.focused { title_fg } else { title_muted })
+                                    if show_host {
+                                        v.text("sep", "·", title_subtle)
+                                        v.text("host", host_elided, badge_subtle)
+                                    }
                                 }
+                            } else {
+                                v.spacer("title-gap", .Fill, .Fixed { pt: 1.0f32 })
                             }
 
-                            if slat.is_loading {
+                            if slat.is_loading && card_w >= 140.0f32 {
                                 v.text("loading", "…", badge_accent)
                             }
 
@@ -290,41 +304,45 @@ pub fn draw_workspace(
                                 }
                             }
 
-                            // Bookmark toggle
-                            v.row("bookmark", ui.Box {
-                                w: .Fixed { pt: 22.0f32 },
-                                h: .Fixed { pt: 22.0f32 },
-                                align: .Center,
-                                justify: .Center,
-                                style: hdr_btn_st,
-                            }) { mut v =>
-                                v.text("star", if starred { "★" } else { "☆" }, if starred { compact_accent } else { compact_subtle })
-                            }
-                            v.on_click(.ToggleBookmarkForSlat(sid))
+                            if show_actions {
+                                // Bookmark toggle
+                                v.row("bookmark", ui.Box {
+                                    w: .Fixed { pt: 22.0f32 },
+                                    h: .Fixed { pt: 22.0f32 },
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: hdr_btn_st,
+                                }) { mut v =>
+                                    v.text("star", if starred { "★" } else { "☆" }, if starred { compact_accent } else { compact_subtle })
+                                }
+                                v.on_click(.ToggleBookmarkForSlat(sid))
 
-                            // Deadbolt Key button
-                            v.row("key", ui.Box {
-                                w: .Hug,
-                                h: .Fixed { pt: 22.0f32 },
-                                align: .Center,
-                                justify: .Center,
-                                style: hdr_text_btn_st,
-                            }) { mut v =>
-                                v.text("k", "Key", compact_muted)
+                                // Deadbolt Key button
+                                v.row("key", ui.Box {
+                                    w: .Hug,
+                                    h: .Fixed { pt: 22.0f32 },
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: hdr_text_btn_st,
+                                }) { mut v =>
+                                    v.text("k", "Key", compact_muted)
+                                }
+                                v.on_click(.OpenDeadboltForSlat(sid))
                             }
-                            v.on_click(.OpenDeadboltForSlat(sid))
 
-                            // Close Slat button
-                            v.row("close", ui.Box {
-                                w: .Fixed { pt: 22.0f32 },
-                                h: .Fixed { pt: 22.0f32 },
-                                align: .Center,
-                                justify: .Center,
-                                style: hdr_btn_st,
-                            }) { mut v =>
-                                v.text("x", "×", title_subtle)
+                            if show_close {
+                                // Close Slat button
+                                v.row("close", ui.Box {
+                                    w: .Fixed { pt: 22.0f32 },
+                                    h: .Fixed { pt: 22.0f32 },
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: hdr_btn_st,
+                                }) { mut v =>
+                                    v.text("x", "×", title_subtle)
+                                }
+                                v.on_click(.CloseSlat(sid))
                             }
-                            v.on_click(.CloseSlat(sid))
                         }
                         v.on_click(.FocusSlat(sid))
                         draw_hairline_h(mut v, "hdr-div", pal)
@@ -356,21 +374,25 @@ pub fn draw_workspace(
                         }),
                     }) { mut v =>
                         if slat.crashed {
-                            let err_st = v.style(ui.Style {
-                                color: .Some(pal.danger),
-                                font: pal.font_sans(13.0f32, 500.0f32),
-                                text_trim: .Cap,
-                            })
-                            v.text("crashed", "Slat renderer crashed — reloading...", err_st)
+                            if surf_w >= 96.0f32 {
+                                let err_st = v.style(ui.Style {
+                                    color: .Some(pal.danger),
+                                    font: pal.font_sans(13.0f32, 500.0f32),
+                                    text_trim: .Cap,
+                                })
+                                let crash_chars = std.num.max(8u64, ((surf_w - 24.0f32) / 9.5f32).to_u64())
+                                v.text("crashed", elide_text("Slat renderer crashed — reloading...", crash_chars), err_st)
+                            }
                         } else if live_slot is .Some(ext_slot) {
                             v.image("iosurf", ui.Size { w: surf_w, h: surf_h }, ui.ImageId.external(ext_slot))
-                        } else {
+                        } else if surf_w >= 110.0f32 {
                             // Styled waiting-for-first-frame placeholder
                             let ph_title = v.style(ui.Style {
                                 color: .Some(pal.fg_muted),
                                 font: pal.font_sans(13.0f32, 500.0f32),
                                 text_trim: .Cap,
                             })
+                            let ph_chars = std.num.min(32u64, std.num.max(6u64, ((surf_w - 24.0f32) / 9.5f32).to_u64()))
                             v.col("placeholder", ui.Box {
                                 w: .Hug,
                                 h: .Hug,
@@ -378,7 +400,7 @@ pub fn draw_workspace(
                                 align: .Center,
                             }) { mut v =>
                                 let ph_label = if !host.is_empty() { host } else { title_text }
-                                v.text("host", elide_text(ph_label, 32u64), ph_title)
+                                v.text("host", elide_text(ph_label, ph_chars), ph_title)
                                 v.text("sub", if slat.is_loading { "Loading page…" } else { "Ready" }, badge_subtle)
                             }
                         }

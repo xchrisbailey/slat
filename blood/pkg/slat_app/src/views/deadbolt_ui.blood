@@ -1,0 +1,258 @@
+namespace slat_app
+
+/// Renders the Deadbolt credential & conditional-passkey autofill picker modal (`Cmd+Shift+P`).
+pub fn draw_deadbolt_picker(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 440.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 88.0f32, 220.0f32, 390.0f32)
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(14.5f32), text_trim: .Cap })
+    let body_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 500.0f32) })
+    let body_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.5f32, 500.0f32) })
+    let body_danger_st = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_sans(12.5f32, 500.0f32) })
+    let mono_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let pill_st = v.style(ui.Style { bg: .Some(pal.pill_bg), corners: .Capsule, pad: ui.Insets.xy(7.0f32, 2.0f32) })
+    let pill_txt_st = v.style(ui.Style { color: .Some(pal.pill_fg), font: pal.font_sans(10.0f32, 600.0f32), text_trim: .Cap })
+    let err_box_st = v.style(ui.Style { bg: .Some(pal.danger_soft), radius: 8.0f32, pad: ui.Insets.all(9.0f32) })
+    let row_sel_st = v.style(ui.Style { bg: .Some(pal.surface_active), radius: 8.0f32, pad: ui.Insets.xy(10.0f32, 8.0f32) })
+    let row_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(10.0f32, 8.0f32),
+    })
+    let well_btn_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let primary_btn_st = v.style(ui.Style {
+        bg: .Some(pal.accent),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(12.0f32, 7.0f32),
+    })
+    let btn_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+    let btn_accent_fg_st = v.style(ui.Style { color: .Some(pal.accent_fg), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+
+    let picker = app.deadbolt_picker
+    let origin_label = if picker.origin.is_empty() { "No eligible origin" } else { picker.origin.clone() }
+
+    v.col("deadbolt-picker-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDeadboltPicker)
+
+        v.col("deadbolt-picker-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("deadbolt-picker-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(16.0f32, 12.0f32),
+            }) { mut v =>
+                v.col("hdr-text", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 2.0f32,
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    v.text_box("t", "Deadbolt Autofill", .Fill, .Hug, title_st)
+                    v.text_box("o", elide_text(origin_label, 42u64), .Fill, .Hug, mono_subtle_st)
+                }
+                draw_close_button(mut v, "deadbolt-picker-close", pal, .CloseDeadboltPicker)
+            }
+
+            draw_hairline_h(mut v, "db-div", pal)
+
+            // Content
+            v.col("deadbolt-picker-content", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 10.0f32,
+                pad: ui.Insets.xy(16.0f32, 12.0f32),
+            }) { mut v =>
+                match app.vault_status {
+                    .Ready => {
+                        if picker.error is .Some(err) {
+                            v.col("deadbolt-picker-err", ui.Box { w: .Fill, h: .Hug, style: err_box_st }) { mut v =>
+                                v.text_box("e", err, .Fill, .Hug, body_danger_st)
+                            }
+                        }
+
+                        // Find conditional passkeys for this Slat (if any)
+                        let cond_idx: Option<u64> = .None
+                        if picker.slat_id is .Some(sid) {
+                            for ci in 0u64..app.conditional_passkeys.len() {
+                                if app.conditional_passkeys[ci].slat_id == sid {
+                                    cond_idx = .Some(ci)
+                                    break
+                                }
+                            }
+                        }
+                        let cond_count: u64 = match cond_idx {
+                            .Some(ci) => app.conditional_passkeys[ci].passkeys.len()
+                            .None => 0u64
+                        }
+                        let total_entries = cond_count + picker.logins.len()
+
+                        if picker.loading {
+                            v.text_box("deadbolt-picker-loading", "Loading logins...", .Fill, .Hug, body_muted_st)
+                        } else if total_entries == 0u64 {
+                            v.text_box("deadbolt-picker-empty", "No saved logins for this origin", .Fill, .Hug, body_muted_st)
+                        } else {
+                            let sel = if picker.selected >= total_entries { total_entries - 1u64 } else { picker.selected }
+                            v.scroll("deadbolt-login-list", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                max_h: 200.0f32,
+                                gap: 3.0f32,
+                            }) { mut v =>
+                                if cond_idx is .Some(ci) {
+                                    let pks = app.conditional_passkeys[ci].passkeys
+                                    for idx in 0u64..pks.len() {
+                                        let pk = pks[idx]
+                                        let is_sel = idx == sel
+                                        let pk_title = match pk.username {
+                                            .Some(u) => if !u.is_empty() { u.clone() } else { "Passkey" }
+                                            .None => "Passkey"
+                                        }
+                                        let sub_lbl = match pk.created {
+                                            .Some(date) => "${pk.vault} · ${date}"
+                                            .None => pk.vault.clone()
+                                        }
+                                        v.row_at("deadbolt-passkey", idx, ui.Box {
+                                            w: .Fill,
+                                            h: .Hug,
+                                            gap: 8.0f32,
+                                            align: .Center,
+                                            style: if is_sel { row_sel_st } else { row_idle_st },
+                                        }) { mut v =>
+                                            v.col("info", ui.Box {
+                                                w: .Fill,
+                                                h: .Hug,
+                                                gap: 1.0f32,
+                                                style: v.style(ui.Style { clip_children: true }),
+                                            }) { mut v =>
+                                                v.text_box("t", elide_text(pk_title, 30u64), .Fill, .Hug, body_fg_st)
+                                                v.text_box("s", elide_text(sub_lbl, 34u64), .Fill, .Hug, mono_muted_st)
+                                            }
+                                            v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                                                v.text("p", "PASSKEY", pill_txt_st)
+                                            }
+                                        }
+                                        v.on_click(.DeadboltFillConditionalPasskey { index: idx, passkey_ref: pk.passkey_ref.clone() })
+                                    }
+                                }
+
+                                for li in 0u64..picker.logins.len() {
+                                    let login = picker.logins[li]
+                                    let row_idx = cond_count + li
+                                    let is_sel = row_idx == sel
+                                    let sub_lbl = match login.username {
+                                        .Some(u) => u.clone()
+                                        .None => login.vault.clone()
+                                    }
+                                    v.row_at("deadbolt-login", li, ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        gap: 8.0f32,
+                                        align: .Center,
+                                        style: if is_sel { row_sel_st } else { row_idle_st },
+                                    }) { mut v =>
+                                        v.col("info", ui.Box {
+                                            w: .Fill,
+                                            h: .Hug,
+                                            gap: 1.0f32,
+                                            style: v.style(ui.Style { clip_children: true }),
+                                        }) { mut v =>
+                                            v.text_box("t", elide_text(login.title, 30u64), .Fill, .Hug, body_fg_st)
+                                            v.text_box("s", elide_text(sub_lbl, 34u64), .Fill, .Hug, mono_muted_st)
+                                        }
+                                        if login.has_otp {
+                                            v.row("otp", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                                                v.text("o", "OTP", pill_txt_st)
+                                            }
+                                        }
+                                    }
+                                    v.on_click(.DeadboltFillLogin {
+                                        index: row_idx,
+                                        login_ref: login.login_ref.clone(),
+                                        copy_otp_only: false,
+                                    })
+                                }
+                            }
+                        }
+
+                        v.row("deadbolt-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                            v.row("deadbolt-generate-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                v.text("g", "Generate password (g)", btn_fg_st)
+                            }
+                            v.on_click(.DeadboltGeneratePassword)
+
+                            if !picker.logins.is_empty() {
+                                v.row("deadbolt-copy-otp-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                    v.text("c", "Copy OTP (c)", btn_fg_st)
+                                }
+                                v.on_click(.DeadboltCopySelectedOtp)
+                            }
+                        }
+                    }
+                    .Locked { touch_id_ready } => {
+                        let btn_label = if touch_id_ready { "Unlock with Touch ID" } else { "Open Deadbolt" }
+                        v.col("deadbolt-locked", ui.Box { w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+                            v.text_box(
+                                "msg",
+                                "Deadbolt vault is locked. Unlock via Deadbolt (passphrases stay in Deadbolt).",
+                                .Fill,
+                                .Hug,
+                                body_muted_st,
+                            )
+                            v.row("unlock-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.row("deadbolt-unlock-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: primary_btn_st }) { mut v =>
+                                    v.text("u", btn_label, btn_accent_fg_st)
+                                }
+                                v.on_click(.DeadboltUnlock)
+                            }
+                        }
+                    }
+                    .NotRunning => {
+                        v.text_box(
+                            "deadbolt-offline",
+                            "Deadbolt daemon is not running. Launch Deadbolt to enable autofill.",
+                            .Fill,
+                            .Hug,
+                            body_muted_st,
+                        )
+                    }
+                    .ProtocolMismatch { expected, found } => {
+                        v.text_box(
+                            "deadbolt-mismatch",
+                            "Deadbolt protocol mismatch (expected v${expected}, found v${found}).",
+                            .Fill,
+                            .Hug,
+                            body_danger_st,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

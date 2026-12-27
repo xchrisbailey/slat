@@ -419,3 +419,75 @@ void slat_mac_wake_pipe_close(int32_t read_fd, int32_t write_fd) {
         (void)close(write_fd);
     }
 }
+
+uint64_t slat_mac_realpath(const uint8_t *path, size_t path_len, uint8_t *out_buf, size_t out_cap) {
+    if (!path || path_len == 0 || !out_buf || out_cap == 0) {
+        return 0u;
+    }
+    char *path_s = c_string_from_bytes(path, path_len);
+    if (!path_s) {
+        return 0u;
+    }
+    char resolved[PATH_MAX];
+    char *r = realpath(path_s, resolved);
+    free(path_s);
+    if (!r) {
+        return 0u;
+    }
+    size_t len = strlen(resolved);
+    if (len > out_cap) {
+        return 0u;
+    }
+    memcpy(out_buf, resolved, len);
+    return (uint64_t)len;
+}
+
+int32_t slat_mac_spawn_update_swap(
+    const uint8_t *script,
+    size_t script_len,
+    const uint8_t *pid_s,
+    size_t pid_len,
+    const uint8_t *target,
+    size_t target_len,
+    const uint8_t *staged,
+    size_t staged_len,
+    const uint8_t *backup,
+    size_t backup_len
+) {
+    char *sc = c_string_from_bytes(script, script_len);
+    char *ps = c_string_from_bytes(pid_s, pid_len);
+    char *tg = c_string_from_bytes(target, target_len);
+    char *st = c_string_from_bytes(staged, staged_len);
+    char *bk = c_string_from_bytes(backup, backup_len);
+    if (!sc || !ps || !tg || !st || !bk) {
+        free(sc);
+        free(ps);
+        free(tg);
+        free(st);
+        free(bk);
+        return 0;
+    }
+
+    char sh_bin[] = "/bin/sh";
+    char arg_c[] = "-c";
+    char arg_dd[] = "--";
+    char *argv[9] = { sh_bin, arg_c, sc, arg_dd, ps, tg, st, bk, NULL };
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, sh_bin, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+
+    free(sc);
+    free(ps);
+    free(tg);
+    free(st);
+    free(bk);
+
+    return (rc == 0 && pid > 0) ? 1 : 0;
+}

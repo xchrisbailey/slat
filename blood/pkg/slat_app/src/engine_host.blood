@@ -266,14 +266,20 @@ pub fn locate_engine_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs, Sl
     let candidates: Vec<str> = []
     if SlatMacPlatform.current_exe_path() is .Some(exe) {
         if path_parent(exe) is .Some(dir) {
+            candidates.push("${dir}/../Resources/Slat Engine Blood.app/Contents/MacOS/slat-engine")
+            candidates.push("${dir}/Slat Engine Blood.app/Contents/MacOS/slat-engine")
             candidates.push("${dir}/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
             candidates.push("${dir}/../Resources/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
-            candidates.push("${dir}/Slat Engine.app/Contents/MacOS/slat-engine")
             candidates.push("${dir}/../Resources/Slat Engine.app/Contents/MacOS/slat-engine")
+            candidates.push("${dir}/Slat Engine.app/Contents/MacOS/slat-engine")
             candidates.push("${dir}/slat-engine-blood")
             candidates.push("${dir}/slat-engine")
         }
     }
+    candidates.push("blood/target/release/Slat Engine Blood.app/Contents/MacOS/slat-engine")
+    candidates.push("blood/target/debug/Slat Engine Blood.app/Contents/MacOS/slat-engine")
+    candidates.push("target/release/Slat Engine Blood.app/Contents/MacOS/slat-engine")
+    candidates.push("target/debug/Slat Engine Blood.app/Contents/MacOS/slat-engine")
     candidates.push("blood/target/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
     candidates.push("target/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
     candidates.push("target/release/Slat Engine.app/Contents/MacOS/slat-engine")

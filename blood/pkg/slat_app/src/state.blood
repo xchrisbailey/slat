@@ -65,6 +65,7 @@ pub linear struct SlatApp {
     pub dirty: bool
     pub dirty_since_ns: Option<i64>
     pub deadbolt_events: Vec<DeadboltUiEvent>
+    pub updater: UpdaterBackend
     pub update_state: UpdateState
     pub quit_requested: bool
     pub pending_window_drag: bool
@@ -161,6 +162,7 @@ pub fn SlatApp.with_backends(
         dirty: false,
         dirty_since_ns: .None,
         deadbolt_events: [],
+        updater: UpdaterBackend.from_mock(MockUpdaterBackend.idle()),
         update_state: .Idle,
         quit_requested: false,
         pending_window_drag: false,
@@ -223,6 +225,7 @@ pub fn SlatApp.close(move app: SlatApp) needs { slat_core.SlatSqliteSys, slat_ip
             dirty: _,
             dirty_since_ns: _,
             deadbolt_events: _,
+            updater: _,
             update_state: _,
             quit_requested: _,
             pending_window_drag: _,
@@ -281,6 +284,10 @@ pub fn SlatApp.set_config_path(mut app: SlatApp, path: Option<str>) {
         .Some(p) => .Some(p.clone())
         .None => .None
     }
+}
+
+pub fn SlatApp.set_updater(mut app: SlatApp, move updater: UpdaterBackend) {
+    app.updater = move updater
 }
 
 priv fn has_created_slat(list: [slat_core.SlatId], id: slat_core.SlatId) -> bool {
@@ -877,7 +884,7 @@ pub fn SlatApp.run_command(
     mut app: SlatApp,
     name: str,
     args: str,
-) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, SlatMacSys } {
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SlatMacPlatform, SlatMacSys } {
     if name == "space" {
         let (sub, rest) = split_first_word(args)
         if sub == "new" {
@@ -1031,7 +1038,11 @@ pub fn SlatApp.run_command(
         return
     }
     if name == "update" {
-        app.status_notice = .Some("Checking for updates…")
+        if app.update_state is .Available(_) {
+            app.install_available_update()
+        } else {
+            app.check_for_updates(true)
+        }
         return
     }
     if name == "quit" || name == "q" {
@@ -1046,7 +1057,7 @@ pub fn SlatApp.run_command(
 pub fn SlatApp.submit_omnibar(
     mut app: SlatApp,
     raw: str,
-) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, SlatMacSys } {
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SlatMacPlatform, SlatMacSys } {
     let mode = app.omnibar.mode
     app.omnibar.open = false
     app.input_mode = .Normal
@@ -2772,6 +2783,217 @@ pub fn SlatApp.set_corner_radius(mut app: SlatApp, radius: slat_core.CornerRadiu
     app.persist_config(msg)
 }
 
+pub fn SlatApp.set_search_engine_url(mut app: SlatApp, url: str) needs { std.sys.Fs } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        app.settings.feedback = .Some("Search URL template cannot be empty")
+        return
+    }
+    app.config.search_engine_url = trimmed.clone()
+    app.settings.search_engine_input = trimmed
+    app.persist_config("Saved search engine")
+}
+
+pub fn SlatApp.save_search_engine_from_settings(mut app: SlatApp) needs { std.sys.Fs } {
+    let val = app.settings.search_engine_input.clone()
+    app.set_search_engine_url(val)
+}
+
+pub fn SlatApp.set_default_new_slat_url(mut app: SlatApp, url: str) needs { std.sys.Fs } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        app.settings.feedback = .Some("Default new Slat URL cannot be empty")
+        return
+    }
+    app.config.default_new_slat_url = trimmed.clone()
+    app.settings.new_slat_url_input = trimmed
+    app.persist_config("Saved new Slat page")
+}
+
+pub fn SlatApp.save_new_slat_url_from_settings(mut app: SlatApp) needs { std.sys.Fs } {
+    let val = app.settings.new_slat_url_input.clone()
+    app.set_default_new_slat_url(val)
+}
+
+pub fn SlatApp.toggle_auto_update_filters(mut app: SlatApp) needs { std.sys.Fs } {
+    app.config.auto_update_filters = !app.config.auto_update_filters
+    let msg = if app.config.auto_update_filters { "Auto-update filters: On" } else { "Auto-update filters: Off" }
+    app.status_notice = .Some(msg.clone())
+    app.persist_config(msg)
+}
+
+pub fn SlatApp.reload_filters_from_settings(mut app: SlatApp) {
+    app.engine.send(.ReloadFilters)
+    app.settings.feedback = .Some("Reloaded local filter lists")
+    app.status_notice = .Some("Reloaded local filter lists")
+}
+
+pub fn SlatApp.save_widevine_path_from_settings(mut app: SlatApp) needs { std.sys.Fs } {
+    let trimmed = app.settings.widevine_path_input.trim()
+    if trimmed.is_empty() {
+        app.config.widevine_cdm_path = .None
+        app.settings.widevine_path_input = ""
+        app.persist_config("Cleared Widevine CDM path")
+    } else {
+        app.config.widevine_cdm_path = .Some(trimmed.clone())
+        app.settings.widevine_path_input = trimmed
+        app.persist_config("Saved Widevine CDM path (restart Engine to apply)")
+    }
+}
+
+pub fn SlatApp.clear_widevine_path_from_settings(mut app: SlatApp) needs { std.sys.Fs } {
+    app.config.widevine_cdm_path = .None
+    app.settings.widevine_path_input = ""
+    app.persist_config("Cleared Widevine CDM path")
+}
+
+pub fn SlatApp.toggle_auto_check_updates(mut app: SlatApp) needs { std.sys.Fs } {
+    app.config.auto_check_updates = !app.config.auto_check_updates
+    let msg = if app.config.auto_check_updates { "Auto-check updates: On" } else { "Auto-check updates: Off" }
+    app.status_notice = .Some(msg.clone())
+    app.persist_config(msg)
+}
+
+pub fn SlatApp.check_for_updates(
+    mut app: SlatApp,
+    manual: bool,
+) needs { std.sys.Clock, std.sys.Process } {
+    if app.update_state.is_busy() {
+        return
+    }
+    app.update_state = .Checking
+    match app.updater.check_latest() {
+        .Ok(.Some(rel)) => {
+            let ver = rel.version.clone()
+            app.update_state = .Available(move rel)
+            app.status_notice = .Some("Update v${ver} available")
+            app.settings.feedback = .Some("Update v${ver} is available")
+        }
+        .Ok(.None) => {
+            app.update_state = .UpToDate { checked_at_epoch: now_epoch_secs() }
+            if manual {
+                app.status_notice = .Some("Slat is up to date (v${CURRENT_VERSION})")
+                app.settings.feedback = .Some("Slat is up to date")
+            }
+        }
+        .Err(err) => {
+            app.update_state = .Error(err.clone())
+            if manual {
+                app.status_notice = .Some("Update check failed")
+                app.settings.feedback = .Some(err)
+            }
+        }
+    }
+}
+
+pub fn SlatApp.install_available_update(
+    mut app: SlatApp,
+) needs { slat_core.SlatSqliteSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SlatMacPlatform, SlatMacSys } {
+    let .Some(rel) = app.update_state.available_release() else { return }
+    app.update_state = .Downloading { release: rel.duplicate(), progress_pct: .Some(0u8) }
+    app.update_state = .Verifying { release: rel.duplicate() }
+    match app.updater.download_and_stage(rel.duplicate()) {
+        .Ok(staged) => {
+            app.update_state = .Installing { release: rel.duplicate() }
+            match app.updater.launch_swap_and_relaunch(staged) {
+                .Ok(()) => {
+                    app.status_notice = .Some("Installing v${rel.version} & restarting…")
+                    app.settings.feedback = .Some("Installing v${rel.version} & restarting…")
+                    if app.updater.should_quit_after_swap() {
+                        app.flush_persistence()
+                        app.engine.shutdown()
+                        app.quit_requested = true
+                    }
+                }
+                .Err(err) => {
+                    app.update_state = .Error(err.clone())
+                    app.settings.feedback = .Some(err)
+                }
+            }
+        }
+        .Err(err) => {
+            app.update_state = .Error(err.clone())
+            app.settings.feedback = .Some(err)
+        }
+    }
+}
+
+pub fn SlatApp.open_update_release_notes(
+    mut app: SlatApp,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock } {
+    let .Some(rel) = app.update_state.available_release() else { return }
+    if !rel.html_url.is_empty() {
+        app.close_settings()
+        let _ = app.open_slat(rel.html_url)
+    }
+}
+
+pub fn SlatApp.start_recording_keybinding(mut app: SlatApp, action_id: str) {
+    app.settings.recording_action = .Some(action_id.clone())
+    app.settings.feedback = .Some("Press a key or Cmd chord (Esc to cancel)")
+}
+
+pub fn SlatApp.record_keybinding_stroke(
+    mut app: SlatApp,
+    stroke: slat_core.KeyStroke,
+) needs { std.sys.Fs } {
+    let rec_opt = std.mem.take(mut app.settings.recording_action)
+    let .Some(action_id) = move rec_opt else { return }
+    if stroke.key == "Escape" && !stroke.modifiers.cmd {
+        app.settings.feedback = .Some("Canceled shortcut recording")
+        return
+    }
+    match slat_core.KeymapOverrides.validate_stroke(stroke) {
+        .Err(err) => {
+            app.settings.recording_action = .Some(action_id)
+            app.settings.feedback = .Some(err)
+        }
+        .Ok(canonical) => {
+            match app.config.keybindings.set_binding(action_id, canonical.clone()) {
+                .Ok(replaced) => {
+                    app.key_router = slat_core.KeyRouter.new(app.config.keybindings.clone())
+                    let nice = slat_core.KeymapOverrides.format_chord(canonical)
+                    let msg = match replaced {
+                        .Some(prev) => "Bound ${nice} (replaced ${prev})"
+                        .None => "Bound ${nice}"
+                    }
+                    app.status_notice = .Some(msg.clone())
+                    app.persist_config(msg)
+                }
+                .Err(err) => {
+                    app.settings.feedback = .Some(err)
+                }
+            }
+        }
+    }
+}
+
+pub fn SlatApp.reset_keybinding(mut app: SlatApp, action_id: str) needs { std.sys.Fs } {
+    app.config.keybindings.reset_binding(action_id)
+    app.key_router = slat_core.KeyRouter.new(app.config.keybindings.clone())
+    app.settings.recording_action = .None
+    app.persist_config("Reset shortcut to default")
+}
+
+pub fn SlatApp.reset_all_keybindings(mut app: SlatApp) needs { std.sys.Fs } {
+    app.config.keybindings.reset_all()
+    app.key_router = slat_core.KeyRouter.new(app.config.keybindings.clone())
+    app.settings.recording_action = .None
+    app.persist_config("Reset all shortcuts to defaults")
+}
+
+pub fn SlatApp.reset_settings_to_defaults(mut app: SlatApp) needs { std.sys.Fs } {
+    app.config = slat_core.Config.default()
+    app.key_router = slat_core.KeyRouter.new(app.config.keybindings.clone())
+    app.settings.recording_action = .None
+    app.pending_font_sync = true
+    app.sync_settings_inputs()
+    app.reframe_strip_to_focused()
+    app.sync_visibility(app.last_viewport_w, app.last_viewport_h, app.last_scale)
+    app.status_notice = .Some("Reset settings to defaults")
+    app.persist_config("Reset all settings to defaults")
+}
+
 pub fn SlatApp.sync_space_manager_inputs(mut app: SlatApp) {
     let selected_id = match app.space_manager.selected_space {
         .Some(id) => if app.workspace.space_index(id).is_some() { id } else { app.workspace.active_space }
@@ -2929,6 +3151,116 @@ pub fn SlatApp.delete_space_by_id(
     app.space_manager.feedback = .Some("Deleted Space")
     app.sync_space_manager_inputs()
     true
+}
+
+pub fn SlatApp.select_space_in_manager(mut app: SlatApp, id: slat_core.SpaceId) {
+    app.space_manager.selected_space = .Some(id)
+    app.space_manager.confirm_delete = false
+    app.space_manager.feedback = .None
+    app.sync_space_manager_inputs()
+}
+
+pub fn SlatApp.submit_new_space_from_manager(
+    mut app: SlatApp,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock } {
+    let raw_name = app.space_manager.new_name_input.trim()
+    let label = if raw_name.is_empty() { "Space" } else { raw_name }
+    let container: slat_core.SpaceContainer = if app.space_manager.new_container_isolated {
+        let raw_cid = if app.space_manager.new_container_input.trim().is_empty() {
+            label.clone()
+        } else {
+            app.space_manager.new_container_input.trim()
+        }
+        match slat_core.SpaceContainer.normalize_id(raw_cid) {
+            .Some(cid) => .Isolated(move cid)
+            .None => .Shared
+        }
+    } else {
+        .Shared
+    }
+    let sid = app.create_space_with_container(label, move container)
+    app.space_manager.mode = .Manage
+    app.space_manager.selected_space = .Some(sid)
+    app.space_manager.new_name_input = ""
+    app.space_manager.new_container_isolated = false
+    app.space_manager.new_container_input = ""
+    app.space_manager.feedback = .Some("Created Space \"${label}\"")
+    app.sync_space_manager_inputs()
+}
+
+pub fn SlatApp.save_selected_space_from_manager(
+    mut app: SlatApp,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock } {
+    let target_id = match app.space_manager.selected_space {
+        .Some(id) => if app.workspace.space_index(id).is_some() { id } else { app.workspace.active_space }
+        .None => app.workspace.active_space
+    }
+    let trimmed_name = app.space_manager.name_input.trim()
+    let renamed = if !trimmed_name.is_empty() {
+        app.workspace.rename_space(target_id, trimmed_name)
+    } else {
+        false
+    }
+    let eff_name = match app.workspace.space_view(target_id) {
+        .Some(sp) => sp.name.clone()
+        .None => trimmed_name
+    }
+    let next_cont: slat_core.SpaceContainer = if app.space_manager.container_isolated {
+        let raw_cid = if app.space_manager.container_input.trim().is_empty() {
+            eff_name
+        } else {
+            app.space_manager.container_input.trim()
+        }
+        match slat_core.SpaceContainer.normalize_id(raw_cid) {
+            .Some(cid) => .Isolated(move cid)
+            .None => .Shared
+        }
+    } else {
+        .Shared
+    }
+    let cont_changed = app.set_space_container_by_id(target_id, move next_cont)
+    if renamed || cont_changed {
+        app.mark_dirty()
+        app.space_manager.feedback = .Some("Saved Space settings")
+        app.status_notice = .Some("Updated Space")
+    } else {
+        app.space_manager.feedback = .Some("No changes to save")
+    }
+    app.sync_space_manager_inputs()
+}
+
+pub fn SlatApp.reorder_space_delta(mut app: SlatApp, id: slat_core.SpaceId, delta: i32) needs { std.sys.Clock } {
+    if app.workspace.move_space_delta(id, delta).is_some() {
+        app.mark_dirty()
+        app.space_manager.feedback = .Some("Reordered Space")
+    }
+}
+
+pub fn SlatApp.move_focused_slat_to_space(
+    mut app: SlatApp,
+    target_id: slat_core.SpaceId,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock } {
+    let .Some(slat_id) = app.workspace.active_space_view().focused_slat else { return }
+    let src_cont = app.container_id_for_slat(slat_id)
+    if !app.workspace.move_slat_to_space(slat_id, target_id) {
+        return
+    }
+    let dst_cont = app.container_id_for_slat(slat_id)
+    if src_cont != dst_cont {
+        if app.workspace.find_slat(slat_id) is .Some((si, li)) {
+            let url = app.workspace.spaces[si].slats[li].url.clone()
+            let vw = app.last_viewport_w
+            let vh = app.last_viewport_h
+            let scale = app.last_scale
+            app.engine.send(.CloseSlat { slat_id })
+            let _ = remove_slat_id(mut app.created_slats, slat_id)
+            app.create_slat_in_engine(slat_id, url, vw, vh, scale)
+        }
+    }
+    app.reframe_strip_to_focused()
+    app.sync_visibility(app.last_viewport_w, app.last_viewport_h, app.last_scale)
+    app.mark_dirty()
+    app.space_manager.feedback = .Some("Moved Slat to Space")
 }
 
 // --- Context menu ---
@@ -3178,6 +3510,94 @@ pub fn SlatApp.toggle_downloads_panel(mut app: SlatApp) needs { slat_core.SlatSq
     if app.downloads_open { app.close_downloads_panel() } else { app.open_downloads_panel() }
 }
 
+pub fn SlatApp.cancel_download(mut app: SlatApp, download_id: u64) {
+    app.engine.send(.CancelDownload { download_id })
+    app.status_notice = .Some("Canceling download…")
+}
+
+priv fn SlatApp.download_path_for(app: SlatApp, download_id: u64) -> Option<str> {
+    for d in app.downloads {
+        if d.download_id == download_id {
+            if d.path is .Some(p) { return .Some(p.clone()) }
+        }
+    }
+    for rec in app.download_history {
+        if rec.download_id == download_id {
+            if rec.path is .Some(p) { return .Some(p.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn SlatApp.open_download_file(mut app: SlatApp, download_id: u64) needs { SlatMacPlatform } {
+    if app.download_path_for(download_id) is .Some(path) {
+        let _ = SlatMacPlatform.open_file(path)
+    }
+}
+
+pub fn SlatApp.reveal_download_in_finder(mut app: SlatApp, download_id: u64) needs { SlatMacPlatform } {
+    if app.download_path_for(download_id) is .Some(path) {
+        let _ = SlatMacPlatform.open_in_finder(path)
+    }
+}
+
+pub fn SlatApp.retry_download(
+    mut app: SlatApp,
+    download_id: u64,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock } {
+    let url_opt: Option<str> = .None
+    for rec in app.download_history {
+        if rec.download_id == download_id {
+            url_opt = .Some(rec.url.clone())
+            break
+        }
+    }
+    if url_opt is .Some(url) {
+        app.close_downloads_panel()
+        let _ = app.open_slat(url)
+    }
+}
+
+pub fn SlatApp.remove_download_record(mut app: SlatApp, download_id: u64) needs { slat_core.SlatSqliteSys } {
+    let _: bool = try { app.store.delete_download(download_id)? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => false
+    }
+    let next_hist: Vec<slat_core.DownloadRecord> = []
+    for rec in move std.mem.take(mut app.download_history) {
+        if rec.download_id != download_id {
+            next_hist.push(move rec)
+        }
+    }
+    app.download_history = move next_hist
+    app.dismiss_download_toast(download_id)
+}
+
+pub fn SlatApp.dismiss_download_toast(mut app: SlatApp, download_id: u64) {
+    let next_dl: Vec<DownloadToast> = []
+    for d in move std.mem.take(mut app.downloads) {
+        if d.download_id != download_id {
+            next_dl.push(move d)
+        }
+    }
+    app.downloads = move next_dl
+}
+
+pub fn SlatApp.clear_completed_downloads(mut app: SlatApp) needs { slat_core.SlatSqliteSys } {
+    let _: u64 = try { app.store.clear_completed_downloads()? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => 0u64
+    }
+    app.download_history = try { app.store.list_downloads(100u64)? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => []
+    }
+    let active_toasts: Vec<DownloadToast> = []
+    for d in move std.mem.take(mut app.downloads) {
+        if !d.done {
+            active_toasts.push(move d)
+        }
+    }
+    app.downloads = move active_toasts
+}
+
 pub fn SlatApp.is_url_bookmarked(app: SlatApp, url: str) -> bool {
     app.bookmarked_urls.contains(url.trim())
 }
@@ -3284,6 +3704,76 @@ pub fn SlatApp.refresh_library(mut app: SlatApp) needs { slat_core.SlatSqliteSys
         set.insert(b.url.clone())
     }
     app.bookmarked_urls = move set
+}
+
+pub fn SlatApp.delete_bookmark(mut app: SlatApp, id: i64) needs { slat_core.SlatSqliteSys, std.sys.Clock } {
+    let ok: bool = try { app.store.remove_bookmark_by_id(id)? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => false
+    }
+    if ok {
+        app.refresh_library()
+        app.library.feedback = .Some("Deleted bookmark")
+    }
+}
+
+pub fn SlatApp.delete_history_entry(mut app: SlatApp, url: str) needs { slat_core.SlatSqliteSys, std.sys.Clock } {
+    let ok: bool = try { app.store.delete_history_url(url)? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => false
+    }
+    if ok {
+        app.refresh_library()
+        app.library.feedback = .Some("Removed history entry")
+    }
+}
+
+pub fn SlatApp.clear_all_history(mut app: SlatApp) needs { slat_core.SlatSqliteSys, std.sys.Clock } {
+    let n: u64 = try { app.store.clear_history()? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => 0u64
+    }
+    app.refresh_library()
+    app.library.feedback = .Some("Cleared ${n} history entries")
+}
+
+priv fn default_bookmarks_html_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "${home}/Downloads/slat-bookmarks.html"
+        }
+    }
+    "/tmp/slat-bookmarks.html"
+}
+
+pub fn SlatApp.export_bookmarks_default(mut app: SlatApp) needs { slat_core.SlatSqliteSys, std.sys.Env, std.sys.Fs } {
+    let html_opt: Option<str> = try { .Some(app.store.export_bookmarks_html()?) } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => .None
+    }
+    let .Some(html) = html_opt else {
+        app.library.feedback = .Some("Failed to export bookmarks")
+        return
+    }
+    let path = default_bookmarks_html_path()
+    let ok: bool = try { std.sys.write_text(path, html)?; true } catch { std.sys.IoError { .. } => false }
+    if ok {
+        app.library.feedback = .Some("Exported bookmarks to ~/Downloads/slat-bookmarks.html")
+    } else {
+        app.library.feedback = .Some("Failed to write bookmarks file")
+    }
+}
+
+pub fn SlatApp.import_bookmarks_default(mut app: SlatApp) needs { slat_core.SlatSqliteSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let path = default_bookmarks_html_path()
+    let html_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    let .Some(html) = html_opt else {
+        app.library.feedback = .Some("Place slat-bookmarks.html in ~/Downloads to import")
+        return
+    }
+    let n: u64 = try { app.store.import_bookmarks_html(html, now_epoch_secs())? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => 0u64
+    }
+    app.refresh_library()
+    app.library.feedback = .Some("Imported ${n} bookmarks")
 }
 
 // --- Find bar helpers ---
@@ -3596,6 +4086,10 @@ pub fn SlatApp.handle_global_key(
     is_repeat: bool,
 ) -> bool needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
     let stroke = ui_key_to_stroke(key, mods)
+    if app.settings.open && app.settings.recording_action.is_some() {
+        app.record_keybinding_stroke(stroke)
+        return true
+    }
     let page_focused = match app.workspace.active_space_view().focused() {
         .Some(s) => s.input_focused
         .None => false
@@ -3646,7 +4140,7 @@ pub fn SlatApp.handle_global_key(
 pub fn SlatApp.reduce_msg(
     mut app: SlatApp,
     move msg: SlatMsg,
-) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
     match move msg {
         .Noop => {}
         .SwitchSpace(id) => app.switch_space_id(id)
@@ -3754,7 +4248,157 @@ pub fn SlatApp.reduce_msg(
         .FindPrev => app.send_find(false)
         .CloseFind => app.close_find()
         .ConfirmSaveLogin => app.confirm_save_login_banner()
-        .DismissSaveLogin => app.save_banner = .None
+        .DismissSaveLogin => {
+            app.save_banner = .None
+            if app.input_mode == .DeadboltPicker && !app.deadbolt_picker.open {
+                app.input_mode = .Normal
+            }
+        }
+        // Overview
+        .OverviewJumpToSlat(sid) => app.jump_to_slat_from_overview(sid)
+        .OverviewClose => app.close_overview()
+        .OverviewNewSlat => {
+            app.close_overview()
+            let _ = app.dispatch_action(.NewSlat)
+        }
+        // Help
+        .CloseHelp => app.close_help()
+        // Context menu
+        .CloseContextMenu => app.close_context_menu()
+        .ExecuteContextMenuIndex(idx) => {
+            if context_menu_nth_actionable(app.context_menu.entries.view_of(), idx) is .Some(item) {
+                app.execute_context_menu_action(move item.action)
+            } else {
+                app.close_context_menu()
+            }
+        }
+        // Downloads
+        .CloseDownloads => app.close_downloads_panel()
+        .OpenDownloads => app.open_downloads_panel()
+        .CancelDownload(id) => app.cancel_download(id)
+        .OpenDownloadFile(id) => app.open_download_file(id)
+        .RevealDownloadInFinder(id) => app.reveal_download_in_finder(id)
+        .RetryDownload(id) => app.retry_download(id)
+        .CopyDownloadUrl(url) => {
+            let _ = SlatMacPlatform.clipboard_write(url)
+            app.last_clipboard_copy = .Some(url)
+            app.status_notice = .Some("Copied download URL")
+        }
+        .RemoveDownloadRecord(id) => app.remove_download_record(id)
+        .ClearCompletedDownloads => app.clear_completed_downloads()
+        .DismissDownloadToast(id) => app.dismiss_download_toast(id)
+        // Library
+        .OpenLibraryTab(tab) => app.open_library(tab)
+        .CloseLibrary => app.close_library()
+        .LibraryQueryChanged(next_q) => {
+            app.library.query = move next_q
+            app.refresh_library()
+        }
+        .LibrarySelectFolder(folder) => app.library.selected_folder = move folder
+        .LibraryOpenUrlCurrent(url) => {
+            app.close_library()
+            app.navigate_focused(url)
+        }
+        .LibraryOpenUrlNewSlat(url) => {
+            app.close_library()
+            let _ = app.open_slat(url)
+        }
+        .LibraryDeleteBookmark(id) => app.delete_bookmark(id)
+        .LibraryDeleteHistory(url) => app.delete_history_entry(url)
+        .LibraryClearHistory => app.clear_all_history()
+        .LibraryExportBookmarks => app.export_bookmarks_default()
+        .LibraryImportBookmarks => app.import_bookmarks_default()
+        // Deadbolt picker
+        .CloseDeadboltPicker => app.close_deadbolt_picker()
+        .DeadboltUnlock => app.trigger_deadbolt_unlock()
+        .DeadboltFillLogin { index, login_ref, copy_otp_only } => {
+            app.deadbolt_picker.selected = index
+            app.trigger_deadbolt_fill(login_ref, copy_otp_only)
+        }
+        .DeadboltFillConditionalPasskey { index, passkey_ref } => {
+            app.deadbolt_picker.selected = index
+            app.trigger_conditional_passkey_fill(passkey_ref)
+        }
+        .DeadboltCopySelectedOtp => {
+            let pk_count: u64 = 0u64
+            if app.deadbolt_picker.slat_id is .Some(sid) {
+                for c in app.conditional_passkeys {
+                    if c.slat_id == sid {
+                        pk_count = c.passkeys.len()
+                        break
+                    }
+                }
+            }
+            if app.deadbolt_picker.selected >= pk_count {
+                let lidx = app.deadbolt_picker.selected - pk_count
+                if lidx < app.deadbolt_picker.logins.len() {
+                    let lref = app.deadbolt_picker.logins[lidx].login_ref.clone()
+                    app.trigger_deadbolt_fill(lref, true)
+                }
+            }
+        }
+        .DeadboltGeneratePassword => app.trigger_deadbolt_generate()
+        // Passkey prompt
+        .PasskeyConfirm => app.confirm_passkey_prompt()
+        .PasskeyFallback => app.fallback_passkey_prompt()
+        .PasskeyCancel => app.cancel_passkey_prompt()
+        .PasskeySelectAndAssert { index, passkey_ref } => {
+            app.passkey_prompt.selected = index
+            app.trigger_passkey_get_ref(passkey_ref)
+        }
+        // Space manager
+        .CloseSpaceManager => app.close_space_manager()
+        .SetSpaceManagerMode(mode) => app.set_space_manager_mode(mode)
+        .SelectSpaceInManager(id) => app.select_space_in_manager(id)
+        .SpaceMgrNameChanged(s) => app.space_manager.name_input = move s
+        .SpaceMgrContainerIsolated(iso) => app.space_manager.container_isolated = iso
+        .SpaceMgrContainerInputChanged(s) => app.space_manager.container_input = move s
+        .SpaceMgrSaveSelected => app.save_selected_space_from_manager()
+        .SpaceMgrNewNameChanged(s) => app.space_manager.new_name_input = move s
+        .SpaceMgrNewContainerIsolated(iso) => app.space_manager.new_container_isolated = iso
+        .SpaceMgrNewContainerInputChanged(s) => app.space_manager.new_container_input = move s
+        .SpaceMgrCreateSubmit => app.submit_new_space_from_manager()
+        .SpaceMgrReorder { id, delta } => app.reorder_space_delta(id, delta)
+        .SpaceMgrMoveFocusedSlatTo(id) => app.move_focused_slat_to_space(id)
+        .SpaceMgrRequestDelete => app.space_manager.confirm_delete = true
+        .SpaceMgrCancelDelete => app.space_manager.confirm_delete = false
+        .SpaceMgrConfirmDelete(id) => { let _ = app.delete_space_by_id(id) }
+        // Settings panel
+        .CloseSettings => app.close_settings()
+        .SetSettingsTab(tab) => app.set_settings_tab(tab)
+        .SettingsSetSearchEngine(url) => app.set_search_engine_url(url)
+        .SettingsSearchInputChanged(s) => app.settings.search_engine_input = move s
+        .SettingsSaveSearchEngine => app.save_search_engine_from_settings()
+        .SettingsSetNewSlatUrl(url) => app.set_default_new_slat_url(url)
+        .SettingsNewSlatInputChanged(s) => app.settings.new_slat_url_input = move s
+        .SettingsSaveNewSlatUrl => app.save_new_slat_url_from_settings()
+        .SettingsToggleAutoCheckUpdates => app.toggle_auto_check_updates()
+        .SettingsCheckForUpdates => app.check_for_updates(true)
+        .SettingsInstallUpdate => app.install_available_update()
+        .SettingsOpenReleaseNotes => app.open_update_release_notes()
+        .SettingsSetThemePreset(p) => app.set_theme_preset(p)
+        .SettingsSetThemeMode(m) => app.set_theme_mode(m)
+        .SettingsSetAccentColor(a) => app.set_accent_color(a)
+        .SettingsSetUiFont(f) => app.set_ui_font(f)
+        .SettingsSetFontSize(s) => app.set_font_size(s)
+        .SettingsSetRailPosition(r) => app.set_rail_position(r)
+        .SettingsSetWindowPadding(p) => app.set_window_padding(p)
+        .SettingsSetSlatGap(g) => app.set_slat_gap(g)
+        .SettingsSetCornerRadius(r) => app.set_corner_radius(r)
+        .SettingsStartRecordKeybinding(id) => app.start_recording_keybinding(id)
+        .SettingsResetKeybinding(id) => app.reset_keybinding(id)
+        .SettingsResetAllKeybindings => app.reset_all_keybindings()
+        .SettingsToggleAutoUpdateFilters => app.toggle_auto_update_filters()
+        .SettingsReloadFilters => app.reload_filters_from_settings()
+        .SettingsToggleSiteShield => app.toggle_shield_for_focused()
+        .SettingsWidevineInputChanged(s) => app.settings.widevine_path_input = move s
+        .SettingsSaveWidevinePath => app.save_widevine_path_from_settings()
+        .SettingsClearWidevinePath => app.clear_widevine_path_from_settings()
+        .SettingsOpenDeadboltPicker => {
+            app.close_settings()
+            app.open_deadbolt_picker()
+        }
+        .SettingsResetDefaults => app.reset_settings_to_defaults()
         .KeyPressed { key, mods, is_repeat } => {
             let _ = app.handle_global_key(key, mods, is_repeat)
         }

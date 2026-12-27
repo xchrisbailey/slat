@@ -19,6 +19,8 @@ pub shareable extern service SlatMacSys {
     fn wake_pipe_signal(write_fd: i32) = "slat_mac_wake_pipe_signal"
     fn wake_pipe_drain(read_fd: i32) = "slat_mac_wake_pipe_drain"
     fn wake_pipe_close(read_fd: i32, write_fd: i32) = "slat_mac_wake_pipe_close"
+    fn realpath(path: [u8], mut out_buf: [u8]) -> u64 = "slat_mac_realpath"
+    fn spawn_update_swap(script: [u8], pid_s: [u8], target: [u8], staged: [u8], backup: [u8]) -> i32 = "slat_mac_spawn_update_swap"
 }
 
 /// Platform capability service wrapping macOS desktop operations so headless tests can inject a fake layer.
@@ -34,6 +36,8 @@ pub shareable service SlatMacPlatform {
     fn open_in_finder(path: str) -> bool
     fn current_exe_path() -> Option<str>
     fn getpid() -> u32
+    fn realpath(path: str) -> Option<str>
+    fn spawn_update_swap(script: str, pid_s: str, target: str, staged: str, backup: str) -> bool
 }
 
 pub layer SlatMacPlatformLive: SlatMacPlatform needs { SlatMacSys } {
@@ -90,6 +94,26 @@ pub layer SlatMacPlatformLive: SlatMacPlatform needs { SlatMacSys } {
     fn getpid() -> u32 {
         SlatMacSys.getpid()
     }
+    fn realpath(path: str) -> Option<str> {
+        let p_bytes: [u8] = path
+        let out_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let n = SlatMacSys.realpath(p_bytes, mut out_buf.items.slice_mut(0u64, 4096u64))
+        if n == 0u64 {
+            return .None
+        }
+        let view = out_buf.view_of()
+        let end = if n < view.len() { n } else { view.len() }
+        let s = std.text.from_utf8_slice(view[0u64..end]) ?? ""
+        if s.is_empty() { .None } else { .Some(s) }
+    }
+    fn spawn_update_swap(script: str, pid_s: str, target: str, staged: str, backup: str) -> bool {
+        let sb: [u8] = script
+        let pb: [u8] = pid_s
+        let tb: [u8] = target
+        let stb: [u8] = staged
+        let bb: [u8] = backup
+        SlatMacSys.spawn_update_swap(sb, pb, tb, stb, bb) != 0i32
+    }
 }
 
 @derive(Copy, Eq)
@@ -110,6 +134,8 @@ pub layer SlatMacPlatformFake(config: FakeMacConfig): SlatMacPlatform {
     fn open_in_finder(_path: str) -> bool { true }
     fn current_exe_path() -> Option<str> { .None }
     fn getpid() -> u32 { config.pid }
+    fn realpath(path: str) -> Option<str> { .Some(path.clone()) }
+    fn spawn_update_swap(_script: str, _pid_s: str, _target: str, _staged: str, _backup: str) -> bool { true }
 }
 
 /// Resolves the bundled fonts directory (`Resources/fonts` or workspace `crates/slat-app/assets/fonts`)

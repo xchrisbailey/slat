@@ -23,11 +23,37 @@ pub fn sync_window_fonts(mut sh: ui.Window, font: slat_core.UiFont) needs { ui.W
     let _ = sh.font(ui.FACE_MONO, mono, 4u8)
 }
 
-/// Extension hook where Phase 6 (#44) plugs in the remaining 11 secondary overlay views
-/// (Overview, Deadbolt picker, Passkey prompt, Downloads, Library, Settings, Space Manager,
-/// Context Menu, Help overlay, Toasts, Updater).
-pub fn draw_secondary_overlays(_app: SlatApp, _pal: ThemePalette, mut _v: ui.View<SlatMsg>) {
-    ()
+/// Renders all active secondary floating & modal overlay views cleanly on top of the root stack.
+/// Note: Space Overview replaces the workspace body inside the root shell so the Space rail/sidebar
+/// remains interactive, and inline `SaveLoginBanner` renders inside the focused Slat card.
+pub fn draw_secondary_overlays(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    if !app.downloads.is_empty() && !app.downloads_open {
+        draw_downloads_toast(app, pal, mut v)
+    }
+    if app.context_menu.open {
+        draw_context_menu(app, pal, mut v)
+    }
+    if app.deadbolt_picker.open {
+        draw_deadbolt_picker(app, pal, mut v)
+    }
+    if app.passkey_prompt.open {
+        draw_passkey_prompt(app, pal, mut v)
+    }
+    if app.downloads_open {
+        draw_downloads_panel(app, pal, mut v)
+    }
+    if app.library.open {
+        draw_library_panel(app, pal, mut v)
+    }
+    if app.space_manager.open {
+        draw_space_manager(app, pal, mut v)
+    }
+    if app.settings.open {
+        draw_settings_panel(app, pal, mut v)
+    }
+    if app.help_open {
+        draw_help_overlay(app, pal, mut v)
+    }
 }
 
 /// Finds the 0-based index of the active Space in `workspace.spaces`.
@@ -77,12 +103,20 @@ pub fn draw_slat_with_inset(app: SlatApp, titlebar_inset: f32, mut v: ui.View<Sl
         if app.config.rail_position == .Left {
             v.row("shell-left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 draw_space_sidebar(app, pal, titlebar_inset, app.config.sidebar_collapsed, rects.view_of(), mut v)
-                draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+                if app.overview.open {
+                    draw_overview(app, pal, ws_w, ws_h, mut v)
+                } else {
+                    draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+                }
             }
         } else {
             v.col("shell-top", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 draw_space_rail(app, pal, titlebar_inset, vp.w, mut v)
-                draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+                if app.overview.open {
+                    draw_overview(app, pal, ws_w, ws_h, mut v)
+                } else {
+                    draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+                }
             }
         }
 
@@ -127,7 +161,7 @@ pub fn input_slat(
     mut app: SlatApp,
     mut w: ui.Scene<SlatMsg>,
     ev: ui.Input,
-) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
     let pending: Vec<SlatMsg> = []
     w.input_with(
         mut pending,
@@ -149,7 +183,7 @@ pub fn route_slat_event(
     mut sh: ui.Window,
     mut w: ui.Scene<SlatMsg>,
     ev: ui.engine.HostEvent,
-) -> bool needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+) -> bool needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
     let pending: Vec<SlatMsg> = []
     let alive = sh.route_event_with(
         ev,
@@ -203,9 +237,12 @@ priv fn decode_host_mods(bits: u32) -> ui.Mods {
     }
 }
 
-/// Returns true when a text field modal (Omnibar or Find bar) owns keyboard input.
+/// Returns true when a text field modal (Omnibar, Find bar, Library, Space Manager, or non-recording Settings) owns keyboard input.
 priv fn text_field_overlay_active(app: SlatApp) -> bool {
-    app.omnibar.open || app.find_bar.open
+    if app.settings.open {
+        return app.settings.recording_action.is_none()
+    }
+    app.omnibar.open || app.find_bar.open || app.library.open || app.space_manager.open
 }
 
 /// Syncs pending window-level side effects (focusing Omnibar/Find fields, font reload, window drag,
@@ -216,7 +253,7 @@ priv fn sync_window_effects(
     mut w: ui.Scene<SlatMsg>,
     mut last_ui_theme: ui.tokens.Theme,
 ) -> bool
-    needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys }
+    needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys }
 {
     let changed = false
 
@@ -271,7 +308,7 @@ priv fn sync_window_effects(
 /// Runs the native macOS Slat browser window and event loop.
 priv fn run_live_app() -> u8
     needs {
-        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net,
         std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost,
         slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
         SlatMacPlatform, SlatMacSys,
@@ -321,6 +358,7 @@ priv fn run_live_app() -> u8
         sys_dark,
     )
     app.set_config_path(cfg_path)
+    app.set_updater(UpdaterBackend.from_live(LiveUpdaterBackend.new()))
     defer app.close()
 
     let init_theme = ui_theme_of(app.config.theme, app.config.theme_preset, app.system_dark)
@@ -527,7 +565,10 @@ pub fn main() -> u8 {
         let args = std.os.args()
         for a in args {
             if a == "--smoke" {
-                return run_phase5_smoke()
+                return run_smoke()
+            }
+            if a == "--interop-check" {
+                return run_interop_check()
             }
         }
         run_live_app()

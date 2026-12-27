@@ -1,0 +1,113 @@
+namespace slat_app
+
+/// Renders the native frosted right-click context menu popover for web Slats.
+pub fn draw_context_menu(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let menu = app.context_menu
+    let menu_w = 232.0f32
+    let item_count = context_menu_actionable_count(menu.entries.view_of())
+    let sep_count = if menu.entries.len() > item_count { menu.entries.len() - item_count } else { 0u64 }
+    let max_list_h = slat_core.f32_max(vp.h - SPACE_RAIL_HEIGHT - 20.0f32, 120.0f32)
+    let est_h = slat_core.f32_min(
+        14.0f32 + item_count.to_f32() * 29.0f32 + sep_count.to_f32() * 9.0f32,
+        slat_core.f32_max(vp.h - SPACE_RAIL_HEIGHT - 16.0f32, 120.0f32),
+    )
+
+    let max_left = slat_core.f32_max(vp.w - menu_w - 8.0f32, 8.0f32)
+    let left = slat_core.f32_clamp(menu.anchor_x, 8.0f32, max_left)
+    let min_top = SPACE_RAIL_HEIGHT + 4.0f32
+    let max_top = slat_core.f32_max(vp.h - est_h - 8.0f32, min_top)
+    let top = slat_core.f32_clamp(menu.anchor_y, min_top, max_top)
+
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+    })
+    let popover_st = v.style(floating_card_style(pal, 10.0f32))
+    let item_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let shortcut_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(pal.surface_active),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(9.0f32, 5.5f32),
+    })
+    let row_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(9.0f32, 5.5f32),
+    })
+
+    let selected = if item_count == 0u64 {
+        0u64
+    } else if menu.selected >= item_count {
+        item_count - 1u64
+    } else {
+        menu.selected
+    }
+
+    v.stack("context-menu-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseContextMenu)
+
+        v.rect("ctx-dismiss", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseContextMenu)
+
+        v.col("context-menu-pos", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            pad: ui.Insets { left, top, right: 8.0f32, bottom: 8.0f32 },
+        }) { mut v =>
+            v.col("context-menu-popover", ui.Box {
+                w: .Fixed { pt: menu_w },
+                max_w: menu_w,
+                h: .Hug,
+                pad: ui.Insets.all(6.0f32),
+                style: popover_st,
+            }) { mut v =>
+                v.scroll("context-menu-list", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    max_h: max_list_h,
+                    gap: 2.0f32,
+                }) { mut v =>
+                    let item_ord: u64 = 0u64
+                    for entry_idx in 0u64..menu.entries.len() {
+                        match menu.entries[entry_idx] {
+                            .Separator => {
+                                v.col_at("ctx-sep", entry_idx, ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    pad: ui.Insets.xy(0.0f32, 3.0f32),
+                                }) { mut v =>
+                                    draw_hairline_h(mut v, "h", pal)
+                                }
+                            }
+                            .Item(item) => {
+                                let ord = item_ord
+                                item_ord = item_ord + 1u64
+                                let is_sel = ord == selected
+                                v.row_at("ctx-item", entry_idx, ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 8.0f32,
+                                    align: .Center,
+                                    style: if is_sel { row_sel_st } else { row_idle_st },
+                                }) { mut v =>
+                                    v.text_box("lbl", elide_text(item.label, 24u64), .Fill, .Hug, item_st)
+                                    if item.shortcut is .Some(sc) {
+                                        v.text("sc", sc, shortcut_st)
+                                    }
+                                }
+                                v.on_click(.ExecuteContextMenuIndex(ord))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

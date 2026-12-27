@@ -1,0 +1,1103 @@
+namespace slat_app
+
+/// Headless smoke viewport dimensions matching Rust `crates/slat-app/src/smoke.rs`.
+pub const SMOKE_VIEWPORT_W: f32 = 1280.0f32
+pub const SMOKE_VIEWPORT_H: f32 = 800.0f32
+pub const SMOKE_WORKSPACE_H: f32 = SMOKE_VIEWPORT_H - SPACE_RAIL_HEIGHT
+
+/// Warm-frame heap allocation budgets checked at the end of `--smoke`.
+pub const WARM_IDLE_ALLOC_BUDGET: u64 = 16u64
+pub const WARM_REBUILD_ALLOC_BUDGET: u64 = 4096u64
+
+/// Summary statistics returned by `run_smoke_scenarios()` and reusable for Phase 8 benchmarking.
+@derive(Copy, Eq, Show)
+pub struct SmokeStats {
+    pub frames_rendered: u64
+    pub lint_checks: u64
+    pub warm_idle_allocs: u64
+    pub warm_rebuild_allocs: u64
+}
+
+/// Reusable single-frame benchmark helper for Phase 8 (`slat_bench`) UI microbenchmarks.
+pub fn benchmark_frame_step(
+    app: SlatApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+    mut w: ui.Scene<SlatMsg>,
+    invalidate: bool,
+) -> u64 {
+    if invalidate {
+        w.invalidate()
+    }
+    let before = std.perf.heap_allocs()
+    let _ = step_slat_outline(app, mut shell, outline, mut w)
+    std.perf.heap_allocs() - before
+}
+
+priv fn smoke_step_and_lint(
+    mut app: SlatApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+    mut w: ui.Scene<SlatMsg>,
+    mut frames: u64,
+    mut lints: u64,
+    stage: str,
+) -> Result<(), str> needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Unix, std.sys.Net, SlatMacPlatform } {
+    let _ = app.drain_engine_events()
+    let _ = app.drain_deadbolt_events()
+    let _ = app.step_strip_scroll_animation()
+    w.invalidate()
+    let _ = step_slat_outline(app, mut shell, outline, mut w)
+    frames = frames + 1u64
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    lints = lints + 1u64
+    if !findings.is_empty() {
+        let f0 = findings[0u64]
+        let slug = f0.rule.slug()
+        let r = f0.rect
+        return .Err("layout lint failure at '${stage}': ${findings.len()} finding(s), first: ${slug} node=${f0.node} rect=(${r.x},${r.y},${r.w}x${r.h}) measured=${f0.measured} limit=${f0.limit}: ${f0.detail}")
+    }
+    .Ok(())
+}
+
+priv fn smoke_press_key(
+    mut app: SlatApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+    mut w: ui.Scene<SlatMsg>,
+    mut frames: u64,
+    mut lints: u64,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    stage: str,
+) -> Result<(), str>
+    needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys }
+{
+    let _ = app.handle_global_key(key, mods, false)
+    smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, stage)
+}
+
+priv fn smoke_click_id(
+    mut app: SlatApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+    mut w: ui.Scene<SlatMsg>,
+    mut frames: u64,
+    mut lints: u64,
+    id: ui.Id,
+    stage: str,
+) -> Result<(), str>
+    needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys }
+{
+    let .Some(rect) = w.rect_of(id) else {
+        return .Err("missing target element rect at '${stage}'")
+    }
+    let cx = rect.x + rect.w * 0.5f32
+    let cy = rect.y + rect.h * 0.5f32
+    input_slat(mut app, mut w, ui.Input.Down { x: cx, y: cy })
+    input_slat(mut app, mut w, ui.Input.Up { x: cx, y: cy })
+    smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, stage)
+}
+
+priv fn make_smoke_app(
+    db_path: str,
+    move mock_deadbolt: slat_deadbolt.MockDeadboltBackend,
+) -> Result<SlatApp, str>
+    needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs }
+{
+    let store = try {
+        slat_core.Store.open(db_path)?
+    } catch {
+        e => {
+            mock_deadbolt.close()
+            return .Err("Store.open failed: ${e}")
+        }
+    }
+    let app = SlatApp.with_backends(
+        slat_core.Config.default(),
+        move store,
+        EngineBackend.from_mock(MockEngineHost.new()),
+        slat_deadbolt.DeadboltBackend.from_mock(move mock_deadbolt),
+        true,
+    )
+    app.sync_viewport(SMOKE_VIEWPORT_W, SMOKE_WORKSPACE_H, 2.0f32)
+    .Ok(move app)
+}
+
+/// Runs all 7 end-to-end headless smoke scenarios (+ Scenario 8 Theme Presets & RailPositions
+/// matrix and warm-frame heap allocation budget check) driving production `SlatApp` through
+/// `ui.Scene` + `ui.FakeShell` + `ui.OutlineText` + `MockEngineHost` + `MockDeadboltBackend`
+/// + temporary on-disk SQLite WAL database.
+pub fn run_smoke_scenarios() -> Result<SmokeStats, str>
+    needs {
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net,
+        SlatMacPlatform, SlatMacSys,
+    }
+{
+    let pid = SlatMacPlatform.getpid()
+    let ts = now_epoch_secs()
+    let tmp_dir = "/tmp/slat-blood-smoke-${pid}-${ts}"
+    let mk_ok: bool = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok {
+        return .Err("failed to create temp smoke directory ${tmp_dir}")
+    }
+    defer rm_rf_quiet(tmp_dir)
+    let db_path = "${tmp_dir}/slat-smoke.db"
+
+    let frames: u64 = 0u64
+    let lints: u64 = 0u64
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let opt = ui.Mods { opt: true }
+    let outline = ui.OutlineText {}
+
+    // --- Part A: Scenarios 1..=6 (incl. 6b..6h) ---
+    {
+        let mock_db = slat_deadbolt.MockDeadboltBackend.new(.Locked { touch_id_ready: true })
+        mock_db.seed_login(
+            slat_deadbolt.MockLogin {
+                login_ref: "personal:gh",
+                vault: "Personal",
+                title: "GitHub",
+                urls: ["https://github.com/login"],
+                username: .Some("chris"),
+                password: .Some("s3cr3t-passphrase"),
+                otp: .Some("654321"),
+            },
+        )
+
+        let app = match make_smoke_app(db_path, move mock_db) {
+            .Ok(a) => move a
+            .Err(e) => return .Err(e)
+        }
+        defer app.close()
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, SMOKE_VIEWPORT_W, SMOKE_VIEWPORT_H)
+        let shell = ui.FakeShell {}
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "initial frame") is .Err(e) {
+            return .Err(e)
+        }
+
+        // Scenario 1: Spaces creation, rename, and Cmd+1 / Cmd+2 switching.
+        app.submit_omnibar(":space new Research")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 1: space new") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.spaces.len() != 2u64 || app.workspace.active_space_view().name != "Research" {
+            return .Err("Scenario 1: expected second Space 'Research' to be active")
+        }
+
+        app.submit_omnibar(":space rename DeepWork")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 1: space rename") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.active_space_view().name != "DeepWork" {
+            return .Err("Scenario 1: expected Space renamed to 'DeepWork'")
+        }
+
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 49u32 }, cmd, "Cmd+1 space") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.active_space_view().name != "Main" {
+            return .Err("Scenario 1: expected Cmd+1 to switch to Main Space")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 50u32 }, cmd, "Cmd+2 space") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.active_space_view().name != "DeepWork" {
+            return .Err("Scenario 1: expected Cmd+2 to switch back to DeepWork Space")
+        }
+
+        // Scenario 2: Strip layout: 5 Slats, width preset cycling (`r`), focus scroll framing, and visibility culling.
+        for i in 2u64..6u64 {
+            let _ = app.open_slat("https://strip-${i}.example.com")
+        }
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 2: strip 5 slats") is .Err(e) {
+            return .Err(e)
+        }
+        let wp0 = match app.workspace.active_space_view().focused() {
+            .Some(s) => s.width_preset
+            .None => return .Err("Scenario 2: expected focused Slat")
+        }
+        if wp0 != .ThreeQuarter {
+            return .Err("Scenario 2: expected default width preset ThreeQuarter")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 114u32 }, no_mods, "cycle preset Full") is .Err(e) {
+            return .Err(e)
+        }
+        let wp1 = match app.workspace.active_space_view().focused() {
+            .Some(s) => s.width_preset
+            .None => return .Err("Scenario 2: missing focused Slat")
+        }
+        if wp1 != .Full {
+            return .Err("Scenario 2: expected width preset Full after 'r'")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 114u32 }, no_mods, "cycle preset Half") is .Err(e) {
+            return .Err(e)
+        }
+        let wp2 = match app.workspace.active_space_view().focused() {
+            .Some(s) => s.width_preset
+            .None => return .Err("Scenario 2: missing focused Slat")
+        }
+        if wp2 != .Half {
+            return .Err("Scenario 2: expected width preset Half after second 'r'")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 114u32 }, no_mods, "cycle preset ThreeQuarter") is .Err(e) {
+            return .Err(e)
+        }
+
+        let (strip_rects, strip_pill) = app.active_layout_rects(SMOKE_VIEWPORT_W, SMOKE_WORKSPACE_H)
+        if strip_pill.is_some() {
+            return .Err("Scenario 2: Strip mode must not show a Tile pagination pill")
+        }
+        let has_culled = for r in strip_rects {
+            if !r.visible { break true }
+        } else { false }
+        if !has_culled {
+            return .Err("Scenario 2: expected off-screen Slat culling in 5-Slat Strip")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 91u32 }, no_mods, "strip focus prev") is .Err(e) {
+            return .Err(e)
+        }
+        let has_culled_ipc = for m in app.engine.mock.sent {
+            if m is .SetVisibility { visible: false, .. } { break true }
+        } else { false }
+        if !has_culled_ipc {
+            return .Err("Scenario 2: expected SetVisibility { visible: false } IPC for culled Strip Slat")
+        }
+
+        // Scenario 3: Tile mode across 1, 2, 3, 4, and 6 Slats (exact 4-slat sliding window & pagination pill).
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 49u32 }, cmd, "switch Main for Tile") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.active_space_view().layout_mode != .Strip {
+            return .Err("Scenario 3: expected Main Space initially in Strip mode")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 116u32 }, no_mods, "toggle Tile mode") is .Err(e) {
+            return .Err(e)
+        }
+        let counts: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 6u64]
+        for ci in 0u64..5u64 {
+            let count = counts[ci]
+            while app.workspace.active_space_view().slats.len() < count {
+                let next = app.workspace.active_space_view().slats.len() + 1u64
+                let _ = app.open_slat("https://tile-${next}.example.com")
+            }
+            if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 3: tile ${count} slats") is .Err(e) {
+                return .Err(e)
+            }
+            let (rects, pill) = app.active_layout_rects(SMOKE_VIEWPORT_W, SMOKE_WORKSPACE_H)
+            let vis: u64 = 0u64
+            for r in rects {
+                if r.visible { vis = vis + 1u64 }
+            }
+            if count <= 4u64 {
+                if vis != count || pill.is_some() {
+                    return .Err("Scenario 3: tile ${count} expected ${count} visible & no pill, got ${vis}")
+                }
+            } else {
+                if vis != 4u64 {
+                    return .Err("Scenario 3: tile 6 expected 4 visible, got ${vis}")
+                }
+                if pill != .Some("3–6 of 6") {
+                    return .Err("Scenario 3: tile 6 expected pill '3–6 of 6'")
+                }
+                for _k in 0u64..5u64 {
+                    if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 91u32 }, no_mods, "tile slide left") is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+                let (_, shifted_pill) = app.active_layout_rects(SMOKE_VIEWPORT_W, SMOKE_WORKSPACE_H)
+                if shifted_pill != .Some("1–4 of 6") {
+                    return .Err("Scenario 3: tile 6 shifted start expected pill '1–4 of 6'")
+                }
+            }
+        }
+
+        // Scenario 4: Dual-Layer KeyRouter: Hint (`f` / `F`), WebInput auto-yield, PassThrough (`i`), Cmd preemption, Option passthrough.
+        app.navigate_focused("https://github.com/login")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 4: navigate github") is .Err(e) {
+            return .Err(e)
+        }
+        let .Some(focused_slat) = app.workspace.active_space_view().focused_slat else {
+            return .Err("Scenario 4: missing focused Slat")
+        }
+
+        // Seed deterministic hints on MockEngineHost for `f` and `F`
+        app.engine.mock.set_hints(focused_slat, [
+            slat_core.HintTarget { id: 1u64, x: 48.0f32, y: 64.0f32, width: 120.0f32, height: 24.0f32, tag: "a" },
+            slat_core.HintTarget { id: 2u64, x: 200.0f32, y: 120.0f32, width: 120.0f32, height: 24.0f32, tag: "button" },
+        ])
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 102u32 }, no_mods, "Hint f open") is .Err(e) {
+            return .Err(e)
+        }
+        if app.input_mode != .Hint || app.hint_session.is_none() {
+            return .Err("Scenario 4: expected Hint mode active after 'f'")
+        }
+        let hint_label: str = match app.hint_session {
+            .Some(sess) => sess.entries[0u64].label.clone()
+            .None => return .Err("Scenario 4: missing hint session")
+        }
+        let hbytes: [u8] = hint_label
+        for bi in 0u64..hbytes.len() {
+            if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: hbytes[bi].to_u32() }, no_mods, "Hint char") is .Err(e) {
+                return .Err(e)
+            }
+        }
+        if app.input_mode != .Normal {
+            return .Err("Scenario 4: expected Hint match to return to Normal")
+        }
+
+        // `F` opens hint target in a new Slat via `SlatOpenRequested`
+        let slats_before_big_f = app.workspace.active_space_view().slats.len()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 70u32 }, shift, "Hint F open") is .Err(e) {
+            return .Err(e)
+        }
+        let hint_label_new: str = match app.hint_session {
+            .Some(sess) => sess.entries[0u64].label.clone()
+            .None => return .Err("Scenario 4: missing hint F session")
+        }
+        let hb2: [u8] = hint_label_new
+        for bi in 0u64..hb2.len() {
+            if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: hb2[bi].to_u32() }, no_mods, "Hint F char") is .Err(e) {
+                return .Err(e)
+            }
+        }
+        if app.workspace.active_space_view().slats.len() != slats_before_big_f + 1u64 {
+            return .Err("Scenario 4: expected Hint 'F' activation to open a new Slat")
+        }
+
+        // SlatInputFocus auto-yield -> Esc blurs; Pass-through (`i`) -> Option+h passthrough -> Cmd+L preempts -> Esc Normal
+        app.focus_slat(focused_slat)
+        if app.workspace.find_slat(focused_slat) is .Some((si, li)) {
+            app.workspace.spaces[si].slats[li].input_focused = true
+        }
+        app.input_mode = .WebInput
+        app.engine.mock.sent.clear()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 106u32 }, no_mods, "WebInput forwards j") is .Err(e) {
+            return .Err(e)
+        }
+        let fwd_j = for m in app.engine.mock.sent {
+            if m is .KeyEvent { key: "j", .. } { break true }
+        } else { false }
+        if !fwd_j {
+            return .Err("Scenario 4: expected WebInput to forward 'j' to CEF")
+        }
+        app.engine.mock.sent.clear()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "WebInput Esc blurs") is .Err(e) {
+            return .Err(e)
+        }
+        if app.input_mode != .Normal {
+            return .Err("Scenario 4: expected Esc in WebInput to blur back to Normal")
+        }
+        let sent_esc = for m in app.engine.mock.sent {
+            if m is .KeyEvent { key: "Escape", key_code: 0x1Bu32, .. } { break true }
+        } else { false }
+        let sent_blur = for m in app.engine.mock.sent {
+            if m is .BlurActiveInput { .. } { break true }
+        } else { false }
+        if !sent_esc || !sent_blur {
+            return .Err("Scenario 4: expected Esc in WebInput to send Escape KeyEvent + BlurActiveInput")
+        }
+
+        // PassThrough (`i`), Spaceman Option+h passthrough, Cmd+L preemption, Esc to Normal
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 105u32 }, no_mods, "enter PassThrough") is .Err(e) {
+            return .Err(e)
+        }
+        if app.input_mode != .PassThrough {
+            return .Err("Scenario 4: expected 'i' to enter PassThrough")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 104u32 }, opt, "Option+h passthrough") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 108u32 }, cmd, "Cmd+L preempts PassThrough") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.omnibar.open || app.input_mode != .Omnibar {
+            return .Err("Scenario 4: expected Cmd+L to preempt PassThrough and open Omnibar")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "Esc closes Omnibar") is .Err(e) {
+            return .Err(e)
+        }
+        if app.omnibar.open || app.input_mode != .Normal {
+            return .Err("Scenario 4: expected Esc to close Omnibar to Normal")
+        }
+
+        // Scenario 5: Omnibar URL resolution, FTS5 history autocomplete, `:commands`, and Help overlay.
+        app.navigate_focused("https://docs.rs/slat/latest")
+        let _ = app.drain_engine_events()
+        app.open_omnibar(.NavigateCurrent, "docs")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 5: omnibar FTS5 results") is .Err(e) {
+            return .Err(e)
+        }
+        let omni_entries = build_omnibar_entries(app)
+        let has_docs_hit = for e in omni_entries {
+            if e is .History { url, .. } {
+                if url.contains("docs.rs/slat/latest") { break true }
+            }
+        } else { false }
+        if !has_docs_hit {
+            return .Err("Scenario 5: expected FTS5 history match for docs.rs/slat/latest")
+        }
+
+        app.submit_omnibar(":shield")
+        app.submit_omnibar(":theme dark")
+        app.submit_omnibar(":space container work")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "scenario 5: omnibar commands") is .Err(e) {
+            return .Err(e)
+        }
+        if app.workspace.active_space_view().container.isolated_id() != .Some("work") {
+            return .Err("Scenario 5: expected :space container work to isolate active Space")
+        }
+        let has_work_create = for m in app.engine.mock.sent {
+            if m is .CreateSlat { container_id: .Some("work"), .. } { break true }
+        } else { false }
+        if !has_work_create {
+            return .Err("Scenario 5: expected CreateSlat with container_id=work")
+        }
+
+        // Help cheatsheet via `?`, toggle off, reopen via `:help`, close via `Esc`
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 63u32 }, shift, "open help with ?") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.help_open || app.input_mode != .Help {
+            return .Err("Scenario 5: expected ? to open Help overlay")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 63u32 }, shift, "close help with ?") is .Err(e) {
+            return .Err(e)
+        }
+        if app.help_open || app.input_mode != .Normal {
+            return .Err("Scenario 5: expected second ? to close Help overlay")
+        }
+        app.submit_omnibar(":help")
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "help via :help") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.help_open || app.input_mode != .Help {
+            return .Err("Scenario 5: expected :help to open Help overlay")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "Esc closes help") is .Err(e) {
+            return .Err(e)
+        }
+        if app.help_open || app.input_mode != .Normal {
+            return .Err("Scenario 5: expected Esc to close Help overlay")
+        }
+
+        // Scenario 6: Deadbolt picker (Locked -> NotRunning -> ProtocolMismatch -> Unlock -> Fill) + Save banner + Passkey create/get + all overlays.
+        app.navigate_focused("https://github.com/login")
+        let _ = app.drain_engine_events()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 112u32 }, cmd_shift, "open Deadbolt picker Locked") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.deadbolt_picker.open {
+            return .Err("Scenario 6: expected Deadbolt picker open")
+        }
+
+        let prev_status = app.vault_status
+        app.vault_status = .NotRunning
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt NotRunning") is .Err(e) {
+            return .Err(e)
+        }
+        app.vault_status = .ProtocolMismatch { expected: 48u32, found: 47u32 }
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt ProtocolMismatch") is .Err(e) {
+            return .Err(e)
+        }
+        app.vault_status = prev_status
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt restore Locked") is .Err(e) {
+            return .Err(e)
+        }
+
+        // Unlock with Enter in Locked state -> Ready + 1 seeded GitHub login
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Enter, no_mods, "unlock Deadbolt") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt unlocked with logins") is .Err(e) {
+            return .Err(e)
+        }
+        if app.vault_status != .Ready || app.deadbolt_picker.logins.len() != 1u64 {
+            return .Err("Scenario 6: expected Deadbolt Ready with 1 seeded GitHub login")
+        }
+
+        app.engine.mock.sent.clear()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Enter, no_mods, "fill Deadbolt login") is .Err(e) {
+            return .Err(e)
+        }
+        let filled = for m in app.engine.mock.sent {
+            if m is .FillCredentials { username: "chris", .. } { break true }
+        } else { false }
+        if !filled || app.deadbolt_picker.open {
+            return .Err("Scenario 6: expected HostMsg.FillCredentials dispatched & picker closed")
+        }
+
+        // SaveLoginBanner -> confirm save
+        let .Some(target_slat) = app.workspace.active_space_view().focused_slat else {
+            return .Err("Scenario 6: missing focused slat")
+        }
+        app.check_submitted_login(SubmittedLogin {
+            slat_id: target_slat,
+            origin: "https://github.com",
+            url: "https://github.com/login",
+            title: "GitHub",
+            username: "octocat",
+            password: "new-secret",
+        })
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt save banner") is .Err(e) {
+            return .Err(e)
+        }
+        if app.save_banner.is_none() {
+            return .Err("Scenario 6: expected SaveLoginBanner to appear")
+        }
+        app.confirm_save_login_banner()
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Deadbolt banner dismissed") is .Err(e) {
+            return .Err(e)
+        }
+        if app.save_banner.is_some() {
+            return .Err("Scenario 6: expected SaveLoginBanner dismissed")
+        }
+
+        // Passkey create & get flows
+        app.engine.mock.sent.clear()
+        app.engine.mock.push_event(.PasskeyCreateRequested {
+            slat_id: target_slat,
+            request_id: 901u64,
+            origin: "https://github.com",
+            rp_id: .Some("github.com"),
+            challenge: "Y2hhbGxlbmdl",
+            user_id: "dXNlci0x",
+            user_name: "octocat",
+            user_display_name: "The Octocat",
+            algorithms: .Some([.Some(-7i32)]),
+            exclude: [],
+            user_verification: .Some("preferred"),
+            attachment: .Some("platform"),
+            attestation: .Some("none"),
+            has_unsupported_extensions: false,
+        })
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Passkey create prompt") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.passkey_prompt.open {
+            return .Err("Scenario 6: expected Passkey create prompt open")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Enter, no_mods, "confirm passkey create") is .Err(e) {
+            return .Err(e)
+        }
+        let pk_created = for m in app.engine.mock.sent {
+            if m is .PasskeyReply { request_id: 901u64, reply: .Created(_), .. } { break true }
+        } else { false }
+        if !pk_created || app.passkey_prompt.open {
+            return .Err("Scenario 6: expected PasskeyReply.Created")
+        }
+
+        app.engine.mock.push_event(.PasskeyGetRequested {
+            slat_id: target_slat,
+            request_id: 902u64,
+            origin: "https://github.com",
+            rp_id: .Some("github.com"),
+            challenge: "Y2hhbGxlbmdl",
+            allow: .None,
+            user_verification: .Some("preferred"),
+            mediation: .None,
+            has_unsupported_extensions: false,
+        })
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Passkey get prompt") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "Passkey get loaded") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Enter, no_mods, "confirm passkey get") is .Err(e) {
+            return .Err(e)
+        }
+        let pk_assert = for m in app.engine.mock.sent {
+            if m is .PasskeyReply { request_id: 902u64, reply: .Assertion(_), .. } { break true }
+        } else { false }
+        if !pk_assert || app.passkey_prompt.open {
+            return .Err("Scenario 6: expected PasskeyReply.Assertion")
+        }
+
+        // 6b. Settings panel across all 5 tabs
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 44u32 }, cmd, "open settings panel") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.settings.open || app.input_mode != .Settings {
+            return .Err("Scenario 6b: expected Settings panel open after Cmd+,")
+        }
+        let tabs: [SettingsTab; 5] = [.Appearance, .Keybindings, .Privacy, .Deadbolt, .General]
+        for ti in 0u64..5u64 {
+            app.set_settings_tab(tabs[ti])
+            if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "settings tab ${tabs[ti].label()}") is .Err(e) {
+                return .Err(e)
+            }
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close settings panel") is .Err(e) {
+            return .Err(e)
+        }
+        if app.settings.open || app.input_mode != .Normal {
+            return .Err("Scenario 6b: expected Settings panel closed after Esc")
+        }
+
+        // 6c. Space manager Create & Manage modes via UI clicks
+        let new_space_id = ui.key("root")
+            .child("shell-top")
+            .child("space-rail-wrap")
+            .child("space-rail")
+            .child("space-pills")
+            .child("space-new-btn")
+        if smoke_click_id(mut app, mut shell, outline, mut w, mut frames, mut lints, new_space_id, "click space-new-btn") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.space_manager.open || app.input_mode != .SpaceManager || app.space_manager.mode != .Create {
+            return .Err("Scenario 6c: expected Space manager open in Create mode")
+        }
+        let manage_btn_id = ui.key("root")
+            .child("space-mgr-backdrop")
+            .child("space-mgr-dialog")
+            .child("space-mgr-header")
+            .child("mode-track")
+            .child("space-mgr-mode-manage")
+        if smoke_click_id(mut app, mut shell, outline, mut w, mut frames, mut lints, manage_btn_id, "click space-mgr-mode-manage") is .Err(e) {
+            return .Err(e)
+        }
+        if app.space_manager.mode != .Manage {
+            return .Err("Scenario 6c: expected Space manager switched to Manage mode")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close space manager") is .Err(e) {
+            return .Err(e)
+        }
+        if app.space_manager.open || app.input_mode != .Normal {
+            return .Err("Scenario 6c: expected Space manager closed after Esc")
+        }
+
+        // 6d. Right-click context menu
+        if app.workspace.active_space_view().focused_slat is .Some(fid) {
+            app.engine.mock.push_event(.ContextMenuRequested(slat_ipc.ContextMenuContext {
+                slat_id: fid,
+                x: 1180.0f32,
+                y: 720.0f32,
+                link_url: .Some("https://example.org/smoke-link"),
+                src_url: .None,
+                has_image: false,
+                selection_text: .Some("smoke selection"),
+                is_editable: false,
+                page_url: .Some("https://example.org"),
+                frame_url: .Some("https://example.org"),
+                can_go_back: true,
+                can_go_forward: false,
+            }))
+            if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "context menu") is .Err(e) {
+                return .Err(e)
+            }
+            if !app.context_menu.open || app.input_mode != .ContextMenu {
+                return .Err("Scenario 6d: expected ContextMenu open")
+            }
+            if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close context menu") is .Err(e) {
+                return .Err(e)
+            }
+            if app.context_menu.open || app.input_mode != .Normal {
+                return .Err("Scenario 6d: expected ContextMenu closed after Esc")
+            }
+        }
+
+        // 6e. Downloads toast + Downloads manager panel (Cmd+Shift+J)
+        app.engine.mock.push_event(.DownloadStarted {
+            download_id: 77u64,
+            url: "https://example.org/slat.dmg",
+            filename: "Slat-0.1.1-arm64.dmg",
+            total_bytes: .Some(10_485_760u64),
+        })
+        app.engine.mock.push_event(.DownloadProgress {
+            download_id: 77u64,
+            received_bytes: 5_242_880u64,
+            total_bytes: .Some(10_485_760u64),
+        })
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "downloads toast in-progress") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 106u32 }, cmd_shift, "open downloads panel") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.downloads_open || app.input_mode != .Downloads {
+            return .Err("Scenario 6e: expected Downloads panel open")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close downloads panel") is .Err(e) {
+            return .Err(e)
+        }
+        if app.downloads_open || app.input_mode != .Normal {
+            return .Err("Scenario 6e: expected Downloads panel closed")
+        }
+
+        // 6f. DevTools toggle via Cmd+Shift+I
+        let dt_target = app.workspace.active_space_view().focused_slat
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 105u32 }, cmd_shift, "open devtools") is .Err(e) {
+            return .Err(e)
+        }
+        if dt_target is .Some(sid) {
+            if !app.is_devtools_open_for(sid) {
+                return .Err("Scenario 6f: expected DevTools open for focused Slat")
+            }
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 105u32 }, cmd_shift, "close devtools") is .Err(e) {
+            return .Err(e)
+        }
+        if dt_target is .Some(sid) {
+            if app.is_devtools_open_for(sid) {
+                return .Err("Scenario 6f: expected DevTools closed")
+            }
+        }
+
+        // 6g. Bookmark toggle (Cmd+D) + Bookmarks & History Library (Cmd+Shift+B / Cmd+Y)
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 100u32 }, cmd, "toggle bookmark") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 98u32 }, cmd_shift, "open bookmarks library") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.library.open || app.library.tab != .Bookmarks || app.input_mode != .Library {
+            return .Err("Scenario 6g: expected Library open on Bookmarks tab")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 121u32 }, cmd, "open history library") is .Err(e) {
+            return .Err(e)
+        }
+        if app.library.tab != .History {
+            return .Err("Scenario 6g: expected Library switched to History tab")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close library") is .Err(e) {
+            return .Err(e)
+        }
+        if app.library.open || app.input_mode != .Normal {
+            return .Err("Scenario 6g: expected Library closed")
+        }
+
+        // 6h. Space Overview across 1, 4, 6, and 18 Slats with zero overflow, hint jump, Space switch, bare 'x' safety
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 50u32 }, cmd, "switch DeepWork for overview") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 122u32 }, no_mods, "open overview via z") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.overview.open || app.input_mode != .Overview {
+            return .Err("Scenario 6h: expected Overview open after 'z'")
+        }
+        let before_cnt = app.workspace.active_space_view().slats.len()
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 120u32 }, no_mods, "non-hint x in overview") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.overview.open || app.workspace.active_space_view().slats.len() != before_cnt {
+            return .Err("Scenario 6h: bare 'x' inside Overview must not close Slat or exit")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: 49u32 }, cmd, "Cmd+1 inside overview") is .Err(e) {
+            return .Err(e)
+        }
+        if !app.overview.open || app.workspace.active_space_view().name != "Main" {
+            return .Err("Scenario 6h: expected Overview to stay open after Cmd+1")
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Escape, no_mods, "close overview via Esc") is .Err(e) {
+            return .Err(e)
+        }
+        if app.overview.open || app.input_mode != .Normal {
+            return .Err("Scenario 6h: expected Overview closed after Esc")
+        }
+
+        let orig_layout = app.workspace.active_space_view().layout_mode
+        let ov_counts: [u64; 3] = [4u64, 6u64, 18u64]
+        for oi in 0u64..3u64 {
+            let count = ov_counts[oi]
+            while app.workspace.active_space_view().slats.len() < count {
+                let next = app.workspace.active_space_view().slats.len() + 1u64
+                let _ = app.open_slat("https://ov-${next}.example.com")
+            }
+            app.open_overview()
+            if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "overview ${count} slats") is .Err(e) {
+                return .Err(e)
+            }
+            app.close_overview()
+        }
+
+        // Multi-char overview hint jump + Backspace
+        app.open_overview()
+        if smoke_step_and_lint(mut app, mut shell, outline, mut w, mut frames, mut lints, "overview 18 for jump") is .Err(e) {
+            return .Err(e)
+        }
+        let target_pair: Option<(slat_core.SlatId, str)> = match app.overview.session {
+            .Some(sess) => {
+                let found: Option<(slat_core.SlatId, str)> = .None
+                for e in sess.entries {
+                    let eb: [u8] = e.label
+                    if eb.len() >= 2u64 {
+                        found = .Some((e.slat_id, e.label.clone()))
+                        break
+                    }
+                }
+                found
+            }
+            .None => .None
+        }
+        let .Some((target_id, target_label)) = target_pair else {
+            return .Err("Scenario 6h: expected multi-char hint label for 18 Slats")
+        }
+        let tb: [u8] = target_label
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: tb[0u64].to_u32() }, no_mods, "overview hint first char") is .Err(e) {
+            return .Err(e)
+        }
+        if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Backspace, no_mods, "overview hint backspace") is .Err(e) {
+            return .Err(e)
+        }
+        for ti in 0u64..tb.len() {
+            if smoke_press_key(mut app, mut shell, outline, mut w, mut frames, mut lints, .Char { ch: tb[ti].to_u32() }, no_mods, "overview hint jump char") is .Err(e) {
+                return .Err(e)
+            }
+        }
+        if app.overview.open
+            || app.workspace.active_space_view().focused_slat != .Some(target_id)
+            || app.workspace.active_space_view().layout_mode != orig_layout
+        {
+            return .Err("Scenario 6h: expected Overview hint jump to focus Slat and preserve layout mode")
+        }
+
+        while app.workspace.active_space_view().slats.len() > 6u64 {
+            let last_idx = app.workspace.active_space_view().slats.len() - 1u64
+            let last_id = app.workspace.active_space_view().slats[last_idx].id
+            app.close_slat_by_id(last_id)
+        }
+        app.flush_persistence()
+    }
+
+    // --- Part B: Scenario 7 (SQLite Session Save & Restore) + Theme Presets / RailPositions Matrix + Warm-Frame Alloc Budget ---
+    let restored_app = match make_smoke_app(db_path, slat_deadbolt.MockDeadboltBackend.ready()) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    defer restored_app.close()
+
+    if restored_app.workspace.spaces.len() != 2u64 {
+        return .Err("Scenario 7: expected 2 restored Spaces, got ${restored_app.workspace.spaces.len()}")
+    }
+    if restored_app.workspace.spaces[1u64].name != "DeepWork" {
+        return .Err("Scenario 7: expected second restored Space 'DeepWork'")
+    }
+    if restored_app.workspace.spaces[0u64].container.isolated_id() != .Some("work") {
+        return .Err("Scenario 7: expected restored Space[0] container 'work'")
+    }
+    if restored_app.workspace.spaces[1u64].container.isolated_id().is_some() {
+        return .Err("Scenario 7: expected restored Space[1] container Shared")
+    }
+
+    let rw = ui.Scene.open<SlatMsg>(4096u64, SMOKE_VIEWPORT_W, SMOKE_VIEWPORT_H)
+    let rshell = ui.FakeShell {}
+    if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "scenario 7: restored session frame") is .Err(e) {
+        return .Err(e)
+    }
+
+    // All 5 ThemePresets x Top/Left (expanded & collapsed) + Omnibar + Overview + Settings Appearance (Large)
+    for pi in 0u64..5u64 {
+        let preset = slat_core.THEME_PRESET_ALL[pi]
+        restored_app.set_theme_preset(preset)
+        if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} default") is .Err(e) {
+            return .Err(e)
+        }
+        for ri in 0u64..2u64 {
+            let rail = slat_core.RAIL_POSITION_ALL[ri]
+            restored_app.set_rail_position(rail)
+            if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} rail ${rail.label()}") is .Err(e) {
+                return .Err(e)
+            }
+            if rail == .Left {
+                restored_app.toggle_sidebar_collapsed()
+                if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} left collapsed") is .Err(e) {
+                    return .Err(e)
+                }
+                restored_app.toggle_sidebar_collapsed()
+                if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} left expanded") is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+        restored_app.open_omnibar(.SpaceSwitcher, ":")
+        if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} omnibar") is .Err(e) {
+            return .Err(e)
+        }
+        restored_app.open_overview()
+        if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} overview") is .Err(e) {
+            return .Err(e)
+        }
+        restored_app.close_overview()
+        restored_app.set_font_size(.Large)
+        restored_app.open_settings_tab(.Appearance)
+        if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} settings appearance large") is .Err(e) {
+            return .Err(e)
+        }
+        restored_app.close_settings()
+        restored_app.set_font_size(.Regular)
+        if smoke_step_and_lint(mut restored_app, mut rshell, outline, mut rw, mut frames, mut lints, "preset ${preset.label()} reset normal") is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    // Warm-frame heap allocation budget check (warm twice + measure idle & rebuild alloc counts)
+    let _ = restored_app.refresh_palette_cache()
+    let _ = benchmark_frame_step(restored_app, mut rshell, outline, mut rw, true)
+    let _ = benchmark_frame_step(restored_app, mut rshell, outline, mut rw, true)
+    let warm_idle_allocs = benchmark_frame_step(restored_app, mut rshell, outline, mut rw, false)
+    let warm_rebuild_allocs = benchmark_frame_step(restored_app, mut rshell, outline, mut rw, true)
+
+    if warm_idle_allocs > WARM_IDLE_ALLOC_BUDGET {
+        return .Err("warm idle frame exceeded heap alloc budget: ${warm_idle_allocs} > ${WARM_IDLE_ALLOC_BUDGET}")
+    }
+    if warm_rebuild_allocs > WARM_REBUILD_ALLOC_BUDGET {
+        return .Err("warm rebuild frame exceeded heap alloc budget: ${warm_rebuild_allocs} > ${WARM_REBUILD_ALLOC_BUDGET}")
+    }
+
+    .Ok(SmokeStats {
+        frames_rendered: frames,
+        lint_checks: lints,
+        warm_idle_allocs,
+        warm_rebuild_allocs,
+    })
+}
+
+/// CLI entrypoint for `blood run slat_app.main -- --smoke`.
+pub fn run_smoke() -> u8
+    needs {
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net,
+        SlatMacPlatform, SlatMacSys,
+    }
+{
+    match run_smoke_scenarios() {
+        .Ok(stats) => {
+            let msg = "[slat-smoke] PASS: all 7 headless UI & integration scenarios (+ 5 Theme Presets & RailPositions) passed with 0 layout lint findings (frames=${stats.frames_rendered}, lint_checks=${stats.lint_checks}, warm_idle_allocs=${stats.warm_idle_allocs}, warm_rebuild_allocs=${stats.warm_rebuild_allocs})\n"
+            let ok: bool = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { 0u8 } else { 1u8 }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("[slat-smoke] FAIL: ${err}")
+            1u8
+        }
+    }
+}
+
+/// Live cross-interop verification (`--interop-check`, honors `SLAT_ENGINE_BIN`):
+/// boots Blood `RealEngineHost` against either `Slat Engine Blood.app` or Rust `Slat Engine.app`,
+/// opens a real `data:text/html` webpage, verifies IPC `SlatMeta` title completion AND receives
+/// a real zero-copy macOS Mach `IOSurfaceRef` frame (`width > 0 && height > 0`)!
+pub fn run_interop_check() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net,
+        std.tasks.Tasks, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys, SlatMacPlatform, SlatMacSys,
+    }
+{
+    let pid = SlatMacPlatform.getpid()
+    let ts = now_epoch_secs()
+    let tmp_dir = "/tmp/slat-interop-${pid}-${ts}"
+    let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; std.sys.Fs.make_dir_all("${tmp_dir}/filters")?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        std.sys.Stdio.eprintln("[slat-interop] FAIL: cannot create temp dir")
+        return 1u8
+    }
+    defer rm_rf_quiet(tmp_dir)
+
+    let .Some(engine_bin) = locate_engine_binary() else {
+        std.sys.Stdio.eprintln("[slat-interop] FAIL: locate_engine_binary() returned None (set SLAT_ENGINE_BIN)")
+        return 1u8
+    }
+
+    let (host, sup_args) = try {
+        RealEngineHost.start_with_config(EngineStartConfig {
+            engine_bin: engine_bin.clone(),
+            socket_path: "${tmp_dir}/ipc.sock",
+            profile_dir: "${tmp_dir}/profile",
+            filter_dir: "${tmp_dir}/filters",
+            widevine_cdm_path: .None,
+        })?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("[slat-interop] FAIL: RealEngineHost.start_with_config: ${e}")
+            return 1u8
+        }
+    }
+    defer host.close()
+
+    let sid = slat_core.SlatId.new(1u64)
+    host.register_surface(sid)
+    let page_url = "data:text/html,<title>Slat Interop OK</title><body style='background:%23224488;color:white;font-size:48px'><h1>Interop OK</h1></body>"
+    host.send(.CreateSlat {
+        slat_id: sid,
+        url: page_url,
+        width_pt: 800.0f32,
+        height_pt: 600.0f32,
+        scale: 2.0f32,
+        container_id: .None,
+    })
+
+    let sup_ch: std.sync.Channel<EngineSupervisorArgs> = std.sync.Channel.new<EngineSupervisorArgs>(1u64)
+    match sup_ch.try_send(move sup_args) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+
+    let saw_ready = false
+    let saw_title = false
+    let saw_surface = false
+    let frame_w: u32 = 0u32
+    let frame_h: u32 = 0u32
+    let frame_rev: u64 = 0u64
+
+    scope {
+        let sup_task = fork {
+            let got: Option<EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+            match move got {
+                .Some(a) => run_engine_supervisor(move a)
+                .None => {}
+            }
+        }
+
+        let deadline = now_wall_ns() + 20_000_000_000i64
+        while now_wall_ns() < deadline && !(saw_ready && saw_title && saw_surface) {
+            let evs = host.drain_events()
+            for ev in move evs {
+                match move ev {
+                    .Ready { .. } => saw_ready = true
+                    .SlatMeta { slat_id, title, is_loading, .. } => {
+                        if slat_id == sid && title == "Slat Interop OK" && !is_loading {
+                            saw_title = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if host.take_latest_frame(sid) is .Some(frame) {
+                if frame.width > 0u32 && frame.height > 0u32 && frame.surface_ref != 0u64 {
+                    saw_surface = true
+                    frame_w = frame.width
+                    frame_h = frame.height
+                    frame_rev = frame.revision
+                }
+                frame.release()
+            }
+            if !(saw_ready && saw_title && saw_surface) {
+                std.sys.Clock.sleep(std.time.millis(25i64))
+            }
+        }
+
+        host.shutdown()
+        sup_ch.close()
+        let _ = sup_task.join_ok()
+    }
+    std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+
+    if saw_ready && saw_title && saw_surface {
+        let ok_msg = "[slat-interop] PASS: engine=${engine_bin} ready=true title='Slat Interop OK' iosurface=${frame_w}x${frame_h} rev=${frame_rev}\n"
+        let _: bool = try { std.sys.Stdio.write_out(ok_msg)?; true } catch { std.sys.IoError { .. } => false }
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("[slat-interop] FAIL: engine=${engine_bin} ready=${saw_ready} title=${saw_title} iosurface=${saw_surface}")
+        1u8
+    }
+}

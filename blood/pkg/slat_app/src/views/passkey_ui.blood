@@ -1,0 +1,264 @@
+namespace slat_app
+
+/// Renders the native WebAuthn Passkey registration & sign-in prompt modal via Deadbolt.
+pub fn draw_passkey_prompt(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let dialog_w = slat_core.f32_clamp(vp.w - 48.0f32, 320.0f32, 460.0f32)
+    let dialog_max_h = slat_core.f32_clamp(vp.h - 96.0f32, 220.0f32, 430.0f32)
+    let list_max_h = slat_core.f32_max(dialog_max_h - 170.0f32, 110.0f32)
+
+    let backdrop_st = v.style(ui.Style { bg: .Some(pal.scrim), overlay: true, blocks_input: true })
+    let dialog_st = v.style(modal_card_style(pal))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 9.0f32,
+        pad: ui.Insets.all(11.0f32),
+        clip_children: true,
+    })
+    let err_box_st = v.style(ui.Style { bg: .Some(pal.danger_soft), radius: 8.0f32, pad: ui.Insets.all(9.0f32) })
+    let warn_box_st = v.style(ui.Style { bg: .Some(pal.warning_soft), radius: 8.0f32, pad: ui.Insets.all(9.0f32) })
+    let title_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.title_font(14.5f32), text_trim: .Cap })
+    let body_fg_st = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.5f32, 500.0f32) })
+    let body_muted_st = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.5f32, 500.0f32) })
+    let body_danger_st = v.style(ui.Style { color: .Some(pal.danger), font: pal.font_sans(12.5f32, 500.0f32) })
+    let body_warn_st = v.style(ui.Style { color: .Some(pal.warning), font: pal.font_sans(12.0f32, 500.0f32) })
+    let mono_subtle_st = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(11.0f32) })
+    let mono_accent_st = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(11.0f32), text_trim: .Cap })
+    let pill_st = v.style(ui.Style { bg: .Some(pal.pill_bg), corners: .Capsule, pad: ui.Insets.xy(7.0f32, 2.0f32) })
+    let pill_txt_st = v.style(ui.Style { color: .Some(pal.pill_fg), font: pal.font_sans(10.0f32, 600.0f32), text_trim: .Cap })
+    let primary_btn_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 7.0f32, pad: ui.Insets.xy(11.0f32, 6.5f32) })
+    let well_btn_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(9.0f32, 6.5f32),
+    })
+    let btn_accent_fg = v.style(ui.Style { color: .Some(pal.accent_fg), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+    let btn_fg = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+    let btn_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 600.0f32), text_trim: .Cap })
+    let row_sel_st = v.style(ui.Style { bg: .Some(pal.surface_active), radius: 8.0f32, pad: ui.Insets.xy(10.0f32, 8.0f32) })
+    let row_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(10.0f32, 8.0f32),
+    })
+
+    let prompt = app.passkey_prompt
+    let title_text = match prompt.kind {
+        .Create { .. } => "Create Passkey in Deadbolt"
+        .Get { .. } => "Sign in with Passkey"
+    }
+    let subtitle_text = if !prompt.effective_rp_id.is_empty() {
+        prompt.effective_rp_id.clone()
+    } else if !prompt.origin.is_empty() {
+        prompt.origin.clone()
+    } else {
+        "Deadbolt Passkey"
+    }
+
+    v.col("passkey-prompt-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .PasskeyCancel)
+
+        v.col("passkey-prompt-dialog", ui.Box {
+            w: .Fixed { pt: dialog_w },
+            max_w: dialog_w,
+            h: .Hug,
+            max_h: dialog_max_h,
+            style: dialog_st,
+        }) { mut v =>
+            // Header
+            v.row("passkey-prompt-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0f32,
+                align: .Center,
+                pad: ui.Insets.xy(16.0f32, 12.0f32),
+            }) { mut v =>
+                v.col("hdr-col", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 2.0f32,
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    v.text_box("t", title_text, .Fill, .Hug, title_st)
+                    v.text_box("s", elide_text(subtitle_text, 44u64), .Fill, .Hug, mono_subtle_st)
+                }
+                draw_close_button(mut v, "passkey-prompt-close", pal, .PasskeyCancel)
+            }
+
+            draw_hairline_h(mut v, "pk-div", pal)
+
+            // Content
+            v.col("passkey-prompt-content", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 10.0f32,
+                pad: ui.Insets.xy(16.0f32, 12.0f32),
+            }) { mut v =>
+                if prompt.error is .Some(err) {
+                    v.col("passkey-prompt-err", ui.Box { w: .Fill, h: .Hug, style: err_box_st }) { mut v =>
+                        v.text_box("e", err, .Fill, .Hug, body_danger_st)
+                    }
+                }
+
+                match app.vault_status {
+                    .Ready => {
+                        if prompt.verify == .Required && !prompt.can_verify && !prompt.loading {
+                            v.col("passkey-touchid-warn", ui.Box { w: .Fill, h: .Hug, style: warn_box_st }) { mut v =>
+                                v.text_box(
+                                    "w",
+                                    "This site requires Touch ID verification. Run `deadbolt touchid on` if Touch ID is not yet enabled.",
+                                    .Fill,
+                                    .Hug,
+                                    body_warn_st,
+                                )
+                            }
+                        }
+
+                        match prompt.kind {
+                            .Create { user_name, user_display_name, .. } => {
+                                let display = if !user_display_name.is_empty() && user_display_name != user_name {
+                                    "${user_display_name} (${user_name})"
+                                } else if !user_name.is_empty() {
+                                    user_name.clone()
+                                } else {
+                                    "New account passkey"
+                                }
+                                v.col("passkey-create-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0f32, style: card_st }) { mut v =>
+                                    v.text_box("disp", elide_text(display, 42u64), .Fill, .Hug, body_fg_st)
+                                    v.text_box("note", "Saves a synced ES256 passkey directly in Deadbolt.", .Fill, .Hug, mono_subtle_st)
+                                }
+
+                                let primary_label = if prompt.busy { "Waiting for Touch ID..." } else { "Create Passkey (Enter)" }
+                                v.row("passkey-create-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                    v.row("passkey-create-confirm-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: primary_btn_st }) { mut v =>
+                                        v.text("ok", primary_label, btn_accent_fg)
+                                    }
+                                    v.on_click(.PasskeyConfirm)
+
+                                    v.row("passkey-fallback-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                        v.text("fb", "Browser", btn_muted)
+                                    }
+                                    v.on_click(.PasskeyFallback)
+
+                                    v.row("passkey-cancel-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                        v.text("can", "Cancel (Esc)", btn_fg)
+                                    }
+                                    v.on_click(.PasskeyCancel)
+                                }
+                            }
+                            .Get { passkeys, .. } => {
+                                if prompt.loading {
+                                    v.text_box("passkey-get-loading", "Loading passkeys from Deadbolt...", .Fill, .Hug, body_muted_st)
+                                } else if passkeys.is_empty() {
+                                    v.text_box("passkey-get-empty", "No matching passkey saved in Deadbolt for this site.", .Fill, .Hug, body_muted_st)
+                                    v.row("passkey-get-empty-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                                        v.row("passkey-get-fallback-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                            v.text("fb", "Use Browser WebAuthn", btn_fg)
+                                        }
+                                        v.on_click(.PasskeyFallback)
+
+                                        v.row("passkey-get-cancel-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                            v.text("can", "Cancel (Esc)", btn_fg)
+                                        }
+                                        v.on_click(.PasskeyCancel)
+                                    }
+                                } else {
+                                    let sel = if prompt.selected >= passkeys.len() { passkeys.len() - 1u64 } else { prompt.selected }
+                                    v.scroll("passkey-list", ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        max_h: list_max_h,
+                                        gap: 3.0f32,
+                                    }) { mut v =>
+                                        for idx in 0u64..passkeys.len() {
+                                            let pk = passkeys[idx]
+                                            let is_sel = idx == sel
+                                            let pk_title = match pk.username {
+                                                .Some(u) => if !u.is_empty() { u.clone() } else { "Passkey" }
+                                                .None => "Passkey"
+                                            }
+                                            let sub = match pk.created {
+                                                .Some(d) => "${pk.vault} · ${d}"
+                                                .None => pk.vault.clone()
+                                            }
+                                            v.row_at("passkey-row", idx, ui.Box {
+                                                w: .Fill,
+                                                h: .Hug,
+                                                gap: 8.0f32,
+                                                align: .Center,
+                                                style: if is_sel { row_sel_st } else { row_idle_st },
+                                            }) { mut v =>
+                                                v.col("info", ui.Box {
+                                                    w: .Fill,
+                                                    h: .Hug,
+                                                    gap: 1.0f32,
+                                                    style: v.style(ui.Style { clip_children: true }),
+                                                }) { mut v =>
+                                                    v.text_box("t", elide_text(pk_title, 30u64), .Fill, .Hug, body_fg_st)
+                                                    v.text_box("s", elide_text(sub, 34u64), .Fill, .Hug, mono_subtle_st)
+                                                }
+                                                v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                                                    v.text("p", "PASSKEY", pill_txt_st)
+                                                }
+                                            }
+                                            v.on_click(.PasskeySelectAndAssert { index: idx, passkey_ref: pk.passkey_ref.clone() })
+                                        }
+                                    }
+                                    if prompt.busy {
+                                        v.text_box("passkey-busy-indicator", "Waiting for Touch ID...", .Fill, .Hug, mono_accent_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Locked { touch_id_ready } => {
+                        let btn_label = if touch_id_ready { "Unlock with Touch ID (Enter)" } else { "Open Deadbolt (Enter)" }
+                        v.text_box(
+                            "passkey-locked-msg",
+                            "Deadbolt vault is locked. Unlock to complete the passkey request.",
+                            .Fill,
+                            .Hug,
+                            body_muted_st,
+                        )
+                        v.row("passkey-locked-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0f32, align: .Center }) { mut v =>
+                            v.row("passkey-unlock-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: primary_btn_st }) { mut v =>
+                                v.text("u", btn_label, btn_accent_fg)
+                            }
+                            v.on_click(.DeadboltUnlock)
+
+                            v.row("passkey-locked-cancel-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: well_btn_st }) { mut v =>
+                                v.text("can", "Cancel (Esc)", btn_fg)
+                            }
+                            v.on_click(.PasskeyCancel)
+                        }
+                    }
+                    .NotRunning => {
+                        v.text_box("passkey-offline-msg", "Deadbolt daemon is not running.", .Fill, .Hug, body_muted_st)
+                    }
+                    .ProtocolMismatch { expected, found } => {
+                        v.text_box(
+                            "passkey-mismatch-msg",
+                            "Deadbolt protocol mismatch (expected v${expected}, found v${found}).",
+                            .Fill,
+                            .Hug,
+                            body_danger_st,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
