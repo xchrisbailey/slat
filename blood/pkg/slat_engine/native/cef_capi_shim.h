@@ -89,24 +89,81 @@ void slat_cef_run_message_loop(void);
 void slat_cef_quit_message_loop(void);
 void slat_cef_shutdown(void);
 
-// Event queue polling & wakeup.
+// Policy RPC opcodes executed synchronously by the dedicated Blood policy_worker task.
+#define SLAT_POLICY_OP_SHUTDOWN          0
+#define SLAT_POLICY_OP_RESOURCE_LOAD     1
+#define SLAT_POLICY_OP_RELOAD_FILTERS    2
+#define SLAT_POLICY_OP_SET_SITE_SHIELD   3
+#define SLAT_POLICY_OP_REMOVE_SLAT       4
+#define SLAT_POLICY_OP_LOAD_END          5
+#define SLAT_POLICY_OP_LOAD_ERROR        6
+
+// Flat C ABI header matching Blood `@repr(C) struct RawPolicyReq`.
+typedef struct {
+    int32_t op;
+    int32_t flag;
+    int32_t rtype;
+    int32_t _pad;
+    uint64_t slat_id;
+    uint64_t len0;
+    uint64_t len1;
+    uint64_t len2;
+} slat_policy_req_hdr_t;
+
+// Event queue polling & zero-latency CFRunLoop wakeup.
 int32_t slat_cef_poll_event(slat_cef_event_t *out_ev);
 uint64_t slat_cef_event_copy_bytes(int32_t slot, uint8_t *out_buf, size_t out_cap);
-void slat_cef_wait_events_timeout_ms(int32_t timeout_ms);
+void slat_cef_pump_runloop_once(int32_t max_timeout_ms);
+void slat_cef_wake_main_loop(void);
 void slat_cef_wake_event_loop(void);
 void slat_cef_surface_release(uint64_t surface_ref);
+
+// Direct zero-hop Mach IOSurface transmitter used by rh_on_accelerated_paint.
+int32_t slat_cef_connect_mach_tx(const uint8_t *service_name, size_t service_name_len);
+void slat_cef_close_mach_tx(void);
+
+// Synchronous policy worker RPC (TID_IO & UI -> Blood policy_worker).
+int32_t slat_cef_policy_wait_req(slat_policy_req_hdr_t *out_req);
+uint64_t slat_cef_policy_copy_slot(int32_t slot, uint8_t *out_buf, size_t out_cap);
+void slat_cef_policy_reply_resource(
+    int32_t allow,
+    const uint8_t *redirect_url,
+    size_t redirect_url_len,
+    int32_t set_referrer,
+    const uint8_t *referrer_url,
+    size_t referrer_url_len,
+    int32_t referrer_policy,
+    const uint8_t *gpc_name,
+    size_t gpc_name_len,
+    const uint8_t *gpc_val,
+    size_t gpc_val_len
+);
+void slat_cef_policy_reply_str(int32_t status, const uint8_t *out_str, size_t out_str_len);
+int32_t slat_cef_policy_call(
+    int32_t op,
+    uint64_t slat_id,
+    int32_t flag,
+    const uint8_t *arg0,
+    size_t arg0_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+);
+uint64_t slat_cef_policy_copy_ui_out(uint8_t *out_buf, size_t out_cap);
+void slat_cef_policy_shutdown(void);
 
 // Ephemeral port & local DevTools /json/list fetch.
 uint16_t slat_cef_pick_ephemeral_port(void);
 uint64_t slat_cef_fetch_devtools_json_list(uint16_t port, uint8_t *out_buf, size_t out_cap);
 
 // Browser & viewport operations.
-void slat_cef_set_viewport(
+int32_t slat_cef_set_viewport(
     uint64_t slat_id,
     float width_pt,
     float height_pt,
     float scale,
-    int32_t visible
+    int32_t visible,
+    int32_t reset_slot
 );
 int32_t slat_cef_create_browser(
     uint64_t slat_id,
@@ -174,20 +231,6 @@ int32_t slat_cef_send_dev_tools_message(uint64_t slat_id, const uint8_t *json, s
 void slat_cef_send_farble_process_msg(uint64_t slat_id, const uint8_t *csv, size_t csv_len);
 uint64_t slat_cef_get_main_frame_url(uint64_t slat_id, uint8_t *out_buf, size_t out_cap);
 
-// Async callback completion for resource loading & downloads.
-void slat_cef_resolve_resource_load(
-    uint64_t pending_id,
-    int32_t allow,
-    const uint8_t *redirect_url,
-    size_t redirect_url_len,
-    int32_t set_referrer,
-    const uint8_t *referrer_url,
-    size_t referrer_url_len,
-    int32_t referrer_policy,
-    const uint8_t *gpc_name,
-    size_t gpc_name_len,
-    const uint8_t *gpc_val,
-    size_t gpc_val_len
-);
+// Async callback completion for downloads.
 void slat_cef_continue_download(uint64_t download_id, const uint8_t *dest_path, size_t dest_path_len);
 void slat_cef_cancel_download(uint64_t download_id);

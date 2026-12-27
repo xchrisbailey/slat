@@ -54,6 +54,29 @@ pub const CEF_EDIT_SELECT_ALL: i32 = 3i32
 pub const CEF_EDIT_UNDO: i32 = 4i32
 pub const CEF_EDIT_REDO: i32 = 5i32
 
+// Policy RPC opcodes matching `native/cef_capi_shim.h`.
+pub const SLAT_POLICY_OP_SHUTDOWN: i32 = 0i32
+pub const SLAT_POLICY_OP_RESOURCE_LOAD: i32 = 1i32
+pub const SLAT_POLICY_OP_RELOAD_FILTERS: i32 = 2i32
+pub const SLAT_POLICY_OP_SET_SITE_SHIELD: i32 = 3i32
+pub const SLAT_POLICY_OP_REMOVE_SLAT: i32 = 4i32
+pub const SLAT_POLICY_OP_LOAD_END: i32 = 5i32
+pub const SLAT_POLICY_OP_LOAD_ERROR: i32 = 6i32
+
+/// Flat C ABI header matching `slat_policy_req_hdr_t` in `native/cef_capi_shim.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct RawPolicyReq {
+    pub op: i32 = 0i32
+    pub flag: i32 = 0i32
+    pub rtype: i32 = 0i32
+    pub _pad: i32 = 0i32
+    pub slat_id: u64 = 0u64
+    pub len0: u64 = 0u64
+    pub len1: u64 = 0u64
+    pub len2: u64 = 0u64
+}
+
 /// Flat C ABI struct matching `slat_cef_event_t` in `native/cef_capi_shim.h`.
 @repr(C)
 @derive(Eq, Show)
@@ -111,14 +134,48 @@ pub shareable extern service SlatCefSys {
 
     fn poll_event(mut out_ev: RawCefEvent) -> i32 = "slat_cef_poll_event"
     fn event_copy_bytes(slot: i32, mut out_buf: [u8]) -> u64 = "slat_cef_event_copy_bytes"
-    fn wait_events_timeout_ms(timeout_ms: i32) = "slat_cef_wait_events_timeout_ms"
+    fn pump_runloop_once(max_timeout_ms: i32) = "slat_cef_pump_runloop_once"
+    fn wake_main_loop() = "slat_cef_wake_main_loop"
     fn wake_event_loop() = "slat_cef_wake_event_loop"
     fn surface_release(surface_ref: u64) = "slat_cef_surface_release"
+
+    fn connect_mach_tx(service_name: [u8]) -> i32 = "slat_cef_connect_mach_tx"
+    fn close_mach_tx() = "slat_cef_close_mach_tx"
+
+    fn policy_wait_req(mut out_req: RawPolicyReq) -> i32 = "slat_cef_policy_wait_req"
+    fn policy_copy_slot(slot: i32, mut out_buf: [u8]) -> u64 = "slat_cef_policy_copy_slot"
+    fn policy_reply_resource(
+        allow: i32,
+        redirect_url: [u8],
+        set_referrer: i32,
+        referrer_url: [u8],
+        referrer_policy: i32,
+        gpc_name: [u8],
+        gpc_val: [u8],
+    ) = "slat_cef_policy_reply_resource"
+    fn policy_reply_str(status: i32, out_str: [u8]) = "slat_cef_policy_reply_str"
+    fn policy_call(
+        op: i32,
+        slat_id: u64,
+        flag: i32,
+        arg0: [u8],
+        mut out_buf: [u8],
+        @ptr mut out_len: [u64],
+    ) -> i32 = "slat_cef_policy_call"
+    fn policy_copy_ui_out(mut out_buf: [u8]) -> u64 = "slat_cef_policy_copy_ui_out"
+    fn policy_shutdown() = "slat_cef_policy_shutdown"
 
     fn pick_ephemeral_port() -> u16 = "slat_cef_pick_ephemeral_port"
     fn fetch_devtools_json_list(port: u16, mut out_buf: [u8]) -> u64 = "slat_cef_fetch_devtools_json_list"
 
-    fn set_viewport(slat_id: u64, width_pt: f32, height_pt: f32, scale: f32, visible: i32) = "slat_cef_set_viewport"
+    fn set_viewport(
+        slat_id: u64,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
+        visible: i32,
+        reset_slot: i32,
+    ) -> i32 = "slat_cef_set_viewport"
     fn create_browser(
         slat_id: u64,
         url: [u8],
@@ -170,16 +227,6 @@ pub shareable extern service SlatCefSys {
     fn send_farble_process_msg(slat_id: u64, csv: [u8]) = "slat_cef_send_farble_process_msg"
     fn get_main_frame_url(slat_id: u64, mut out_buf: [u8]) -> u64 = "slat_cef_get_main_frame_url"
 
-    fn resolve_resource_load(
-        pending_id: u64,
-        allow: i32,
-        redirect_url: [u8],
-        set_referrer: i32,
-        referrer_url: [u8],
-        referrer_policy: i32,
-        gpc_name: [u8],
-        gpc_val: [u8],
-    ) = "slat_cef_resolve_resource_load"
     fn continue_download(download_id: u64, dest_path: [u8]) = "slat_cef_continue_download"
     fn cancel_download(download_id: u64) = "slat_cef_cancel_download"
 }

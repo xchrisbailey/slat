@@ -1,21 +1,21 @@
 # Slat 4-Tier Benchmark Report: Rust vs Blood
 
 > [!NOTE]
-> Generated directly from measured runs via `./benchmarks/run-all.sh` on **20261227T101511Z** (commit `a20176cc79d6`). Raw dataset: `benchmarks/results/20261227T101511Z.json`.
+> Generated directly from measured runs via `./benchmarks/run-all.sh` on **20261227T104949Z** (commit `022e5dba0868`). Raw dataset: `benchmarks/results/20261227T104949Z.json`.
 
 ## Executive Summary & Key Winners
 
 | Tier | Dimension | Rust `--release` | Rust `--release` (checked+native) | Blood `--opt 3 --lto thin` | Verdict |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| Tier 1 | Cold clean build (full app+engine) | 60.90 s | 64.79 s | 19.68 s | **3.09x faster** (Blood) |
-| Tier 1 | Stripped `slat-app` binary | 55.51 MiB | 56.12 MiB | 3.94 MiB | **92.9% smaller** (14.08x) |
-| Tier 1 | `.app` bundle excl. CEF | 112.58 MiB | — | 16.37 MiB | **85.5% smaller** (6.88x) |
-| Tier 2 | Subsystem microbenchmarks (30 suites) | Rust wins: 1 | Rust (chk) wins: 1 | Blood wins: 29 vs rel / 29 vs chk | 0 ties vs rel, 0 ties vs chk |
-| Tier 3 | Warm UI frame rebuild (median) | 50.12 µs | 50.04 µs | 32.17 µs | **1.56x faster** (Blood) |
-| Tier 3 | `--smoke` peak RSS | 57.1 MiB | 57.0 MiB | 22.6 MiB | **60.5% smaller** (2.53x) |
-| Tier 4 | Packaged cold launch → 1st IOSurface | 220.9 ms | — | 229.1 ms | 1.04x slower (Rust 1.04x) |
-| Tier 4 | 10-Slat physical RSS (app+engine+CEF) | 2050.3 MiB | — | 2050.5 MiB | ~same |
-| Tier 4 | SIGKILL crash → auto-recovery → 1st frame | 292.3 ms | — | 304.0 ms | 1.04x slower (Rust 1.04x) |
+| Tier 1 | Cold clean build (full app+engine) | 59.82 s | 64.04 s | 19.39 s | **3.09x faster** (Blood) |
+| Tier 1 | Stripped `slat-app` binary | 55.51 MiB | 56.12 MiB | 3.96 MiB | **92.9% smaller** (14.02x) |
+| Tier 1 | `.app` bundle excl. CEF | 112.58 MiB | — | 16.40 MiB | **85.4% smaller** (6.86x) |
+| Tier 2 | Subsystem microbenchmarks (30 suites) | Rust wins: 0 | Rust (chk) wins: 0 | Blood wins: 30 vs rel / 30 vs chk | 0 ties vs rel, 0 ties vs chk |
+| Tier 3 | Warm UI frame rebuild (median) | 50.29 µs | 49.83 µs | 31.96 µs | **1.57x faster** (Blood) |
+| Tier 3 | `--smoke` peak RSS | 57.0 MiB | 57.0 MiB | 22.5 MiB | **60.6% smaller** (2.54x) |
+| Tier 4 | Packaged cold launch → 1st IOSurface | 293.6 ms | — | 227.1 ms | **1.29x faster** (Blood) |
+| Tier 4 | 10-Slat physical RSS (app+engine+CEF) | 2050.2 MiB | — | 2049.8 MiB | ~same |
+| Tier 4 | SIGKILL crash → auto-recovery → 1st frame | 303.5 ms | — | 270.3 ms | **1.12x faster** (Blood) |
 
 ## Environment & Fair Baseline Methodology
 
@@ -44,34 +44,34 @@ Blood `--opt 3` retains checked integer overflow traps and compiles for `BLOOD_C
 
 | Benchmark | Rust `--release` / dev | Rust checked+native | Blood `--opt 3 --lto thin` / dev | Delta (Blood vs Rust) |
 | :--- | ---: | ---: | ---: | :--- |
-| Cold clean release build (`slat-app` + `slat-engine` + helper) | 60.90 s | 64.79 s | 19.68 s | **3.09x faster** (Blood) |
-| Core (`slat-core` vs `slat_core`) — 1-line incremental `check` | 2.38 s | — | 0.08 s | **28.08x faster** (Blood) |
-| Core (`slat-core` vs `slat_core`) — 1-line incremental `test` | 1.49 s | — | 11.93 s | 8.01x slower (Rust 8.01x) |
-| Core (`slat-core` vs `slat_core`) — 1-line incremental `build` (dev) | 1.85 s | — | 3.37 s | 1.82x slower (Rust 1.82x) |
-| App (`slat-app` vs `slat_app`) — 1-line incremental `check` | 7.58 s | — | 0.09 s | **83.44x faster** (Blood) |
-| App (`slat-app` vs `slat_app`) — 1-line incremental `test` | 4.91 s | — | 9.67 s | 1.97x slower (Rust 1.97x) |
-| App (`slat-app` vs `slat_app`) — 1-line incremental `build` (dev) | 2.02 s | — | 1.01 s | **2.01x faster** (Blood) |
-| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `check` | 16.76 s | — | 0.09 s | **179.86x faster** (Blood) |
-| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `test` | 3.28 s | — | 7.31 s | 2.23x slower (Rust 2.23x) |
-| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `build` (dev) | 1.32 s | — | 2.16 s | 1.63x slower (Rust 1.63x) |
+| Cold clean release build (`slat-app` + `slat-engine` + helper) | 59.82 s | 64.04 s | 19.39 s | **3.09x faster** (Blood) |
+| Core (`slat-core` vs `slat_core`) — 1-line incremental `check` | 0.34 s | — | 0.08 s | **4.03x faster** (Blood) |
+| Core (`slat-core` vs `slat_core`) — 1-line incremental `test` | 1.06 s | — | 11.20 s | 10.60x slower (Rust 10.60x) |
+| Core (`slat-core` vs `slat_core`) — 1-line incremental `build` (dev) | 0.48 s | — | 3.40 s | 7.14x slower (Rust 7.14x) |
+| App (`slat-app` vs `slat_app`) — 1-line incremental `check` | 0.78 s | — | 0.09 s | **8.78x faster** (Blood) |
+| App (`slat-app` vs `slat_app`) — 1-line incremental `test` | 4.66 s | — | 9.28 s | 1.99x slower (Rust 1.99x) |
+| App (`slat-app` vs `slat_app`) — 1-line incremental `build` (dev) | 1.95 s | — | 1.01 s | **1.93x faster** (Blood) |
+| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `check` | 0.84 s | — | 0.10 s | **8.59x faster** (Blood) |
+| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `test` | 3.01 s | — | 6.28 s | 2.08x slower (Rust 2.08x) |
+| Engine (`slat-engine` vs `slat_engine`) — 1-line incremental `build` (dev) | 1.29 s | — | 2.14 s | 1.66x slower (Rust 1.66x) |
 
 ### 1.2 Release Binary & `.app` Bundle Sizes
 
 | Artifact | Rust `--release` (unstripped / stripped) | Rust checked+native (unstripped / stripped) | Blood `--opt 3 --lto thin` (unstripped / stripped) | Delta (Stripped, Blood vs Rust) |
 | :--- | ---: | ---: | ---: | :--- |
-| `slat-app` | 65.35 MiB / 55.51 MiB | 66.12 MiB / 56.12 MiB | 3.94 MiB / 3.94 MiB | **92.9% smaller** (14.08x) |
-| `slat-engine` | 42.12 MiB / 35.36 MiB | 42.86 MiB / 35.91 MiB | 2.30 MiB / 2.30 MiB | **93.5% smaller** (15.39x) |
-| `slat-engine-helper` | 466.3 KiB / 405.1 KiB | 466.3 KiB / 405.1 KiB | 100.8 KiB / 100.9 KiB | **75.1% smaller** (4.02x) |
-| `.app` bundle (excl. 279.28 MiB CEF) | 112.58 MiB | — | 16.37 MiB | **85.5% smaller** (6.88x) |
-| `.app` bundle (total incl. CEF) | 391.86 MiB | — | 295.65 MiB | **24.6% smaller** (1.33x) |
+| `slat-app` | 65.35 MiB / 55.51 MiB | 66.12 MiB / 56.12 MiB | 3.96 MiB / 3.96 MiB | **92.9% smaller** (14.02x) |
+| `slat-engine` | 42.12 MiB / 35.36 MiB | 42.86 MiB / 35.91 MiB | 2.30 MiB / 2.30 MiB | **93.5% smaller** (15.38x) |
+| `slat-engine-helper` | 466.3 KiB / 405.0 KiB | 466.3 KiB / 405.0 KiB | 100.8 KiB / 100.9 KiB | **75.1% smaller** (4.02x) |
+| `.app` bundle (excl. 279.28 MiB CEF) | 112.58 MiB | — | 16.40 MiB | **85.4% smaller** (6.86x) |
+| `.app` bundle (total incl. CEF) | 391.86 MiB | — | 295.68 MiB | **24.5% smaller** (1.33x) |
 
 ### 1.3 Verification Suite Wall Times
 
 | Verification Gate | Rust | Blood | Delta (Blood vs Rust) |
 | :--- | ---: | ---: | :--- |
-| Workspace unit tests (`cargo test --workspace` vs `blood test`) | 14.93 s | 11.84 s | **1.26x faster** (Blood) |
-| Headless 7-scenario `--smoke` (dev runner) | 5.01 s | 0.54 s | **9.33x faster** (Blood) |
-| Model-checking suites (`./scripts/tear.sh` vs `blood test slat_verify --seeds 100`) | 17.69 s | 8.24 s | **2.15x faster** (Blood) |
+| Workspace unit tests (`cargo test --workspace` vs `blood test`) | 14.46 s | 12.01 s | **1.20x faster** (Blood) |
+| Headless 7-scenario `--smoke` (dev runner) | 5.14 s | 0.55 s | **9.42x faster** (Blood) |
+| Model-checking suites (`./scripts/tear.sh` vs `blood test slat_verify --seeds 100`) | 17.78 s | 8.38 s | **2.12x faster** (Blood) |
 
 ## Tier 2 — Micro & Subsystem Benchmarks
 
@@ -79,34 +79,34 @@ Blood `--opt 3` retains checked integer overflow traps and compiles for `BLOOD_C
 
 | Benchmark | Unit | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | vs Rust `--release` | vs Rust checked+native |
 | :--- | :---: | ---: | ---: | ---: | :--- | :--- |
-| `core/strip_layout_10` | us | 0.065 [0.065–0.065] (p95 0.076) | 0.066 [0.066–0.067] (p95 0.077) | 0.036 [0.033–0.036] (p95 0.036) | **1.81x faster** (Blood) | **1.84x faster** (Blood) |
-| `core/tile_layout_10` | us | 0.049 [0.049–0.049] (p95 0.052) | 0.049 [0.049–0.049] (p95 0.055) | 0.026 [0.025–0.026] (p95 0.031) | **1.92x faster** (Blood) | **1.90x faster** (Blood) |
-| `core/overview_layout_10` | us | 0.053 [0.053–0.053] (p95 0.059) | 0.055 [0.055–0.055] (p95 0.067) | 0.028 [0.028–0.028] (p95 0.029) | **1.87x faster** (Blood) | **1.94x faster** (Blood) |
-| `core/strip_layout_50` | us | 0.140 [0.140–0.140] (p95 0.154) | 0.140 [0.140–0.140] (p95 0.155) | 0.101 [0.096–0.102] (p95 0.111) | **1.39x faster** (Blood) | **1.38x faster** (Blood) |
-| `core/tile_layout_50` | us | 0.084 [0.084–0.084] (p95 0.096) | 0.084 [0.084–0.086] (p95 0.090) | 0.044 [0.044–0.044] (p95 0.047) | **1.89x faster** (Blood) | **1.90x faster** (Blood) |
-| `core/overview_layout_50` | us | 0.101 [0.100–0.102] (p95 0.103) | 0.105 [0.105–0.105] (p95 0.111) | 0.060 [0.060–0.060] (p95 0.074) | **1.70x faster** (Blood) | **1.76x faster** (Blood) |
-| `core/strip_layout_200` | us | 0.371 [0.366–0.376] (p95 0.410) | 0.369 [0.363–0.372] (p95 0.399) | 0.305 [0.301–0.312] (p95 0.332) | **1.22x faster** (Blood) | **1.21x faster** (Blood) |
-| `core/tile_layout_200` | us | 0.217 [0.217–0.217] (p95 0.227) | 0.226 [0.226–0.227] (p95 0.242) | 0.128 [0.128–0.128] (p95 0.134) | **1.70x faster** (Blood) | **1.77x faster** (Blood) |
-| `core/overview_layout_200` | us | 0.308 [0.307–0.308] (p95 0.332) | 0.312 [0.312–0.312] (p95 0.335) | 0.191 [0.191–0.191] (p95 0.199) | **1.61x faster** (Blood) | **1.63x faster** (Blood) |
-| `core/hints_100` | us | 1.83 [1.83–1.88] (p95 1.96) | 1.92 [1.92–1.96] (p95 2.00) | 0.292 [0.292–0.292] (p95 0.334) | **6.28x faster** (Blood) | **6.57x faster** (Blood) |
-| `core/hints_1000` | us | 12.96 [12.96–13.00] (p95 13.21) | 12.00 [12.00–12.00] (p95 12.12) | 2.88 [2.88–2.92] (p95 3.00) | **4.51x faster** (Blood) | **4.17x faster** (Blood) |
-| `core/hints_10000` | us | 155.5 [155.4–162.5] (p95 177.2) | 153.2 [153.1–153.3] (p95 173.9) | 24.46 [24.42–24.50] (p95 28.17) | **6.36x faster** (Blood) | **6.26x faster** (Blood) |
-| `core/keyrouter_100k` | ms | 0.457 [0.456–0.467] (p95 0.489) | 0.446 [0.446–0.449] (p95 0.477) | 0.273 [0.268–0.277] (p95 0.285) | **1.67x faster** (Blood) | **1.63x faster** (Blood) |
-| `core/config_toml_roundtrip` | us | 12.46 [12.42–12.46] (p95 12.75) | 12.71 [12.67–12.71] (p95 13.00) | 0.958 [0.958–0.958] (p95 1.00) | **13.00x faster** (Blood) | **13.27x faster** (Blood) |
-| `core/sqlite_history_ingest_10k` | ms | 534.6 [528.9–547.1] (p95 544.8) | 536.5 [531.7–547.7] (p95 545.9) | 434.4 [433.8–456.9] (p95 453.0) | **1.23x faster** (Blood) | **1.23x faster** (Blood) |
-| `core/sqlite_fts5_search` | us | 4,682.2 [4,664.7–4,692.4] (p95 4,754.4) | 4,648.7 [4,631.1–4,661.0] (p95 4,772.9) | 2,889.3 [2,879.3–2,894.9] (p95 2,960.0) | **1.62x faster** (Blood) | **1.61x faster** (Blood) |
+| `core/strip_layout_10` | us | 0.066 [0.066–0.066] (p95 0.076) | 0.066 [0.060–0.066] (p95 0.067) | 0.034 [0.034–0.034] (p95 0.034) | **1.95x faster** (Blood) | **1.95x faster** (Blood) |
+| `core/tile_layout_10` | us | 0.049 [0.049–0.049] (p95 0.055) | 0.051 [0.046–0.051] (p95 0.051) | 0.026 [0.025–0.026] (p95 0.026) | **1.93x faster** (Blood) | **1.99x faster** (Blood) |
+| `core/overview_layout_10` | us | 0.054 [0.053–0.054] (p95 0.059) | 0.054 [0.054–0.054] (p95 0.055) | 0.028 [0.028–0.028] (p95 0.028) | **1.95x faster** (Blood) | **1.98x faster** (Blood) |
+| `core/strip_layout_50` | us | 0.140 [0.140–0.140] (p95 0.156) | 0.135 [0.129–0.138] (p95 0.139) | 0.101 [0.101–0.101] (p95 0.112) | **1.38x faster** (Blood) | **1.34x faster** (Blood) |
+| `core/tile_layout_50` | us | 0.083 [0.082–0.083] (p95 0.096) | 0.082 [0.082–0.082] (p95 0.083) | 0.045 [0.045–0.045] (p95 0.045) | **1.83x faster** (Blood) | **1.82x faster** (Blood) |
+| `core/overview_layout_50` | us | 0.101 [0.101–0.101] (p95 0.107) | 0.102 [0.101–0.103] (p95 0.106) | 0.059 [0.059–0.059] (p95 0.060) | **1.70x faster** (Blood) | **1.71x faster** (Blood) |
+| `core/strip_layout_200` | us | 0.369 [0.362–0.373] (p95 0.401) | 0.360 [0.359–0.364] (p95 0.387) | 0.306 [0.300–0.317] (p95 0.332) | **1.21x faster** (Blood) | **1.18x faster** (Blood) |
+| `core/tile_layout_200` | us | 0.220 [0.220–0.220] (p95 0.228) | 0.215 [0.215–0.216] (p95 0.217) | 0.128 [0.128–0.128] (p95 0.130) | **1.72x faster** (Blood) | **1.68x faster** (Blood) |
+| `core/overview_layout_200` | us | 0.308 [0.307–0.308] (p95 0.320) | 0.312 [0.312–0.312] (p95 0.319) | 0.191 [0.190–0.191] (p95 0.194) | **1.61x faster** (Blood) | **1.64x faster** (Blood) |
+| `core/hints_100` | us | 1.88 [1.83–1.88] (p95 2.00) | 1.83 [1.83–1.83] (p95 1.96) | 0.292 [0.292–0.292] (p95 0.334) | **6.42x faster** (Blood) | **6.28x faster** (Blood) |
+| `core/hints_1000` | us | 13.08 [13.04–13.12] (p95 14.17) | 12.00 [11.92–12.00] (p95 12.17) | 2.88 [2.88–2.88] (p95 2.96) | **4.55x faster** (Blood) | **4.17x faster** (Blood) |
+| `core/hints_10000` | us | 155.6 [152.0–156.4] (p95 161.1) | 153.4 [153.3–153.5] (p95 153.6) | 24.50 [24.50–24.54] (p95 24.62) | **6.35x faster** (Blood) | **6.26x faster** (Blood) |
+| `core/keyrouter_100k` | ms | 0.443 [0.440–0.444] (p95 0.450) | 0.444 [0.444–0.444] (p95 0.450) | 0.252 [0.244–0.252] (p95 0.252) | **1.76x faster** (Blood) | **1.76x faster** (Blood) |
+| `core/config_toml_roundtrip` | us | 12.29 [12.29–12.29] (p95 12.58) | 12.62 [12.62–12.67] (p95 12.92) | 0.958 [0.958–0.958] (p95 0.959) | **12.83x faster** (Blood) | **13.18x faster** (Blood) |
+| `core/sqlite_history_ingest_10k` | ms | 530.5 [526.2–534.3] (p95 533.6) | 525.2 [523.1–529.2] (p95 528.7) | 431.8 [428.8–659.8] (p95 614.2) | **1.23x faster** (Blood) | **1.22x faster** (Blood) |
+| `core/sqlite_fts5_search` | us | 4,673.2 [4,665.7–4,688.5] (p95 4,753.5) | 4,631.0 [4,628.1–4,637.5] (p95 4,678.9) | 2,835.0 [2,831.6–2,838.4] (p95 2,863.7) | **1.65x faster** (Blood) | **1.63x faster** (Blood) |
 
 ### 2.2 `slat-privacy` vs `slat_privacy` (3,204-rule EasyList/EasyPrivacy Corpus)
 
 | Benchmark | Unit | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | vs Rust `--release` | vs Rust checked+native |
 | :--- | :---: | ---: | ---: | ---: | :--- | :--- |
-| `privacy/filter_compile` | ms | 1.22 [1.19–1.28] (p95 1.34) | 1.19 [1.18–1.24] (p95 1.26) | 0.370 [0.368–0.374] (p95 0.378) | **3.29x faster** (Blood) | **3.21x faster** (Blood) |
-| `privacy/snapshot_save` | ms | 0.029 [0.029–0.029] (p95 0.029) | 0.029 [0.029–0.030] (p95 0.030) | 0.021 [0.021–0.021] (p95 0.021) | **1.40x faster** (Blood) | **1.40x faster** (Blood) |
-| `privacy/snapshot_load` | ms | 0.282 [0.281–0.283] (p95 0.286) | 0.281 [0.279–0.282] (p95 0.290) | 0.062 [0.062–0.062] (p95 0.062) | **4.56x faster** (Blood) | **4.55x faster** (Blood) |
-| `privacy/check_request_100k` | ms | 93.88 [93.66–94.28] (p95 94.70) | 97.64 [97.06–98.60] (p95 99.49) | 12.68 [12.64–12.71] (p95 12.75) | **7.40x faster** (Blood) | **7.70x faster** (Blood) |
-| `privacy/cosmetic_lookup_10k` | ms | 185.5 [185.2–186.4] (p95 189.3) | 188.1 [187.7–189.2] (p95 190.6) | 38.21 [38.00–39.31] (p95 39.95) | **4.85x faster** (Blood) | **4.92x faster** (Blood) |
-| `privacy/tracking_strip_100k` | ms | 7.92 [7.58–7.94] (p95 7.99) | 16.56 [16.47–16.63] (p95 16.66) | 3.69 [3.68–3.73] (p95 3.74) | **2.15x faster** (Blood) | **4.49x faster** (Blood) |
-| `privacy/hardened_referrer_100k` | ms | 12.56 [12.46–12.66] (p95 12.70) | 13.80 [13.53–14.04] (p95 14.15) | 5.14 [5.10–5.24] (p95 5.32) | **2.44x faster** (Blood) | **2.69x faster** (Blood) |
+| `privacy/filter_compile` | ms | 1.21 [1.18–1.26] (p95 1.30) | 1.21 [1.19–1.23] (p95 1.24) | 0.366 [0.363–0.367] (p95 0.369) | **3.30x faster** (Blood) | **3.31x faster** (Blood) |
+| `privacy/snapshot_save` | ms | 0.029 [0.029–0.029] (p95 0.029) | 0.029 [0.029–0.029] (p95 0.030) | 0.021 [0.021–0.021] (p95 0.022) | **1.38x faster** (Blood) | **1.39x faster** (Blood) |
+| `privacy/snapshot_load` | ms | 0.282 [0.280–0.288] (p95 0.291) | 0.280 [0.279–0.281] (p95 0.284) | 0.062 [0.062–0.062] (p95 0.064) | **4.53x faster** (Blood) | **4.51x faster** (Blood) |
+| `privacy/check_request_100k` | ms | 93.97 [93.40–94.85] (p95 95.10) | 96.42 [96.05–96.59] (p95 97.06) | 12.13 [12.11–12.39] (p95 12.44) | **7.75x faster** (Blood) | **7.95x faster** (Blood) |
+| `privacy/cosmetic_lookup_10k` | ms | 184.9 [184.5–185.2] (p95 185.7) | 186.1 [185.9–186.2] (p95 186.3) | 38.48 [37.68–39.22] (p95 39.55) | **4.80x faster** (Blood) | **4.84x faster** (Blood) |
+| `privacy/tracking_strip_100k` | ms | 7.70 [7.66–7.73] (p95 7.75) | 16.44 [16.28–16.47] (p95 16.64) | 3.78 [3.74–3.87] (p95 3.88) | **2.03x faster** (Blood) | **4.34x faster** (Blood) |
+| `privacy/hardened_referrer_100k` | ms | 12.41 [12.35–12.45] (p95 12.46) | 13.93 [13.91–13.97] (p95 14.01) | 5.73 [5.54–5.95] (p95 6.03) | **2.17x faster** (Blood) | **2.43x faster** (Blood) |
 
 - **Snapshot size:** Rust `.dat` = `298.5 KiB` vs Blood `.bdat` = `211.7 KiB` (**29.1% smaller** (1.41x)).
 - **100k request block parity:** Rust blocked `23000` / 100,000 requests; Blood blocked `23000` / 100,000 requests.
@@ -115,31 +115,31 @@ Blood `--opt 3` retains checked integer overflow traps and compiles for `BLOOD_C
 
 | Benchmark | Unit | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | vs Rust `--release` | vs Rust checked+native |
 | :--- | :---: | ---: | ---: | ---: | :--- | :--- |
-| `ipc/ndjson_encode_100k` | ms | 9.08 [8.99–9.11] (p95 9.13) | 8.69 [8.67–8.78] (p95 8.82) | 4.03 [3.99–4.06] (p95 4.09) | **2.25x faster** (Blood) | **2.16x faster** (Blood) |
-| `ipc/ndjson_decode_100k` | ms | 13.58 [13.48–13.65] (p95 13.98) | 13.94 [13.93–14.03] (p95 14.13) | 3.54 [3.50–3.56] (p95 3.59) | **3.83x faster** (Blood) | **3.93x faster** (Blood) |
-| `ipc/unix_ping_pong` | us | 6.00 [6.00–6.00] (p95 9.46) | 6.33 [6.21–8.46] (p95 10.00) | 9.42 [9.38–9.46] (p95 10.79) | 1.57x slower (Rust 1.57x) | 1.49x slower (Rust 1.49x) |
-| `ipc/mach_iosurface_rtt` | us | 10.00 [9.92–10.19] (p95 13.18) | 9.42 [9.29–9.50] (p95 10.92) | 4.46 [4.42–4.50] (p95 7.04) | **2.24x faster** (Blood) | **2.11x faster** (Blood) |
-| `ipc/mach_iosurface_max_fps` | fps | 129,948.5 [127,900.1–130,762.8] (p95 130,669.7) | 131,546.1 [130,130.7–132,122.9] (p95 132,095.5) | 1,539,398.2 [1,476,559.6–1,586,933.8] (p95 1,579,274.5) | **11.85x faster** (Blood) | **11.70x faster** (Blood) |
+| `ipc/ndjson_encode_100k` | ms | 8.60 [8.56–8.63] (p95 8.65) | 8.75 [8.72–8.76] (p95 8.77) | 3.89 [3.88–3.91] (p95 3.93) | **2.21x faster** (Blood) | **2.25x faster** (Blood) |
+| `ipc/ndjson_decode_100k` | ms | 14.02 [13.75–14.11] (p95 14.13) | 13.93 [13.91–13.94] (p95 13.96) | 3.49 [3.47–3.55] (p95 3.62) | **4.01x faster** (Blood) | **3.99x faster** (Blood) |
+| `ipc/unix_ping_pong` | us | 6.08 [6.08–6.12] (p95 9.34) | 6.08 [6.04–6.10] (p95 9.80) | 2.21 [2.17–2.21] (p95 2.46) | **2.76x faster** (Blood) | **2.75x faster** (Blood) |
+| `ipc/mach_iosurface_rtt` | us | 9.58 [8.92–10.00] (p95 13.08) | 8.98 [8.71–9.31] (p95 12.42) | 7.04 [7.00–7.12] (p95 8.46) | **1.36x faster** (Blood) | **1.28x faster** (Blood) |
+| `ipc/mach_iosurface_max_fps` | fps | 131,956.9 [125,910.2–136,980.4] (p95 136,521.9) | 131,329.8 [130,977.6–133,333.3] (p95 133,194.7) | 1,460,475.5 [1,457,283.0–1,499,157.1] (p95 1,492,330.1) | **11.07x faster** (Blood) | **11.12x faster** (Blood) |
 
 ### 2.4 `slat-deadbolt` vs `slat_deadbolt` (Origin Guard & v48 `AF_UNIX` Daemon)
 
 | Benchmark | Unit | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | vs Rust `--release` | vs Rust checked+native |
 | :--- | :---: | ---: | ---: | ---: | :--- | :--- |
-| `deadbolt/origin_normalize_100k` | ms | 29.72 [29.63–30.12] (p95 30.17) | 29.78 [29.46–29.88] (p95 29.90) | 13.81 [13.74–13.98] (p95 14.17) | **2.15x faster** (Blood) | **2.16x faster** (Blood) |
-| `deadbolt/unix_daemon_rtt` | us | 25.35 [25.00–25.83] (p95 31.99) | 25.60 [25.12–25.92] (p95 35.13) | 14.12 [13.88–14.38] (p95 21.56) | **1.80x faster** (Blood) | **1.81x faster** (Blood) |
+| `deadbolt/origin_normalize_100k` | ms | 29.42 [29.19–29.64] (p95 29.93) | 29.27 [29.16–29.66] (p95 30.12) | 14.25 [14.22–14.30] (p95 14.32) | **2.06x faster** (Blood) | **2.05x faster** (Blood) |
+| `deadbolt/unix_daemon_rtt` | us | 24.29 [23.94–24.69] (p95 28.36) | 24.58 [24.25–24.85] (p95 30.23) | 13.17 [12.88–13.42] (p95 15.00) | **1.84x faster** (Blood) | **1.87x faster** (Blood) |
 
 ## Tier 3 — Headless UI Frame & Smoke Benchmarks (`rune::Runtime` vs Blood `ui.Scene`)
 
 | Benchmark | Unit | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | vs Rust `--release` | vs Rust checked+native |
 | :--- | :---: | ---: | ---: | ---: | :--- | :--- |
-| `ui/cold_initial_frame` | us | 2,123.7 [2,066.5–2,388.3] (p95 8,127.6) | 2,127.7 [2,098.6–2,210.5] (p95 8,106.5) | 47.67 [47.17–57.00] (p95 297.0) | **44.55x faster** (Blood) | **44.64x faster** (Blood) |
-| `ui/warm_frame_rebuild` | us | 50.12 [50.00–50.25] (p95 55.75) | 50.04 [49.98–50.17] (p95 63.22) | 32.17 [32.12–32.21] (p95 32.73) | **1.56x faster** (Blood) | **1.56x faster** (Blood) |
-| `ui/warm_frame_idle` | us | 0.616 [0.613–0.622] (p95 0.644) | 0.583 [0.582–0.584] (p95 0.607) | 0.010 [0.010–0.010] (p95 0.010) | **60.59x faster** (Blood) | **57.38x faster** (Blood) |
-| `ui/transition_strip_scroll` | us | 78.10 [76.10–82.08] (p95 107.7) | 76.94 [74.83–79.75] (p95 112.3) | 32.54 [32.48–32.62] (p95 35.57) | **2.40x faster** (Blood) | **2.36x faster** (Blood) |
-| `ui/transition_tile_reflow` | us | 276.3 [256.9–279.1] (p95 482.7) | 277.1 [261.3–278.6] (p95 481.3) | 39.69 [33.67–42.77] (p95 45.27) | **6.96x faster** (Blood) | **6.98x faster** (Blood) |
-| `ui/transition_hint_filter` | us | 51.96 [51.62–54.21] (p95 277.3) | 52.52 [51.85–59.83] (p95 278.6) | 32.38 [32.35–32.42] (p95 32.88) | **1.60x faster** (Blood) | **1.62x faster** (Blood) |
-| `ui/transition_omnibar_typing` | us | 311.1 [275.8–337.6] (p95 1,158.9) | 310.0 [275.4–338.5] (p95 1,170.5) | 90.35 [89.46–91.85] (p95 103.9) | **3.44x faster** (Blood) | **3.43x faster** (Blood) |
-| `ui/transition_settings_tabs` | us | 334.6 [287.2–484.5] (p95 838.0) | 362.6 [294.6–485.0] (p95 820.4) | 54.15 [53.92–69.46] (p95 87.14) | **6.18x faster** (Blood) | **6.70x faster** (Blood) |
+| `ui/cold_initial_frame` | us | 2,086.6 [2,040.1–2,119.2] (p95 7,785.5) | 2,107.1 [2,091.1–2,163.2] (p95 8,195.1) | 50.00 [48.67–58.08] (p95 290.5) | **41.73x faster** (Blood) | **42.14x faster** (Blood) |
+| `ui/warm_frame_rebuild` | us | 50.29 [50.17–50.54] (p95 60.54) | 49.83 [49.79–49.96] (p95 62.75) | 31.96 [31.92–31.96] (p95 34.69) | **1.57x faster** (Blood) | **1.56x faster** (Blood) |
+| `ui/warm_frame_idle` | us | 0.606 [0.604–0.610] (p95 0.632) | 0.610 [0.608–0.612] (p95 0.632) | 0.010 [0.010–0.010] (p95 0.010) | **62.72x faster** (Blood) | **63.13x faster** (Blood) |
+| `ui/transition_strip_scroll` | us | 75.48 [74.06–79.10] (p95 112.8) | 76.38 [74.42–79.88] (p95 110.9) | 32.29 [32.23–32.38] (p95 32.62) | **2.34x faster** (Blood) | **2.37x faster** (Blood) |
+| `ui/transition_tile_reflow` | us | 277.6 [266.0–282.0] (p95 489.1) | 277.7 [254.8–279.2] (p95 489.6) | 42.48 [33.42–42.67] (p95 43.49) | **6.53x faster** (Blood) | **6.54x faster** (Blood) |
+| `ui/transition_hint_filter` | us | 53.75 [52.38–58.12] (p95 289.4) | 51.98 [51.58–54.50] (p95 281.6) | 32.29 [32.29–32.33] (p95 36.16) | **1.66x faster** (Blood) | **1.61x faster** (Blood) |
+| `ui/transition_omnibar_typing` | us | 305.9 [274.6–332.7] (p95 1,119.5) | 307.5 [275.7–334.4] (p95 1,164.0) | 88.29 [87.96–89.29] (p95 100.4) | **3.46x faster** (Blood) | **3.48x faster** (Blood) |
+| `ui/transition_settings_tabs` | us | 347.1 [292.3–485.6] (p95 837.1) | 343.5 [301.6–485.5] (p95 837.3) | 54.06 [53.73–76.46] (p95 86.59) | **6.42x faster** (Blood) | **6.35x faster** (Blood) |
 
 - **Heap allocations per frame:** Blood `ui.Scene` measured `3.0` allocs/frame on invalidated rebuild (`0.0` allocs/frame on idle step via `std.perf.heap_allocs()`). Rust `crates/slat-bench` enforces `#![forbid(unsafe_code)]`, so no `unsafe GlobalAlloc` wrapper is installed.
 
@@ -147,8 +147,8 @@ Blood `--opt 3` retains checked integer overflow traps and compiles for `BLOOD_C
 
 | Metric | Rust `--release` | Rust checked+native | Blood `--opt 3 --lto thin` | Blood vs Rust `--release` | Blood vs Rust checked+native |
 | :--- | ---: | ---: | ---: | :--- | :--- |
-| Wall time (median / p95) | 208.7 ms (p95 1614.4) | 208.7 ms (p95 769.8) | 31.7 ms (p95 1269.6) | **6.59x faster** (Blood) | **6.59x faster** (Blood) |
-| Peak RSS (median / p95) | 57.11 MiB (p95 58.34) | 56.98 MiB (p95 57.02) | 22.56 MiB (p95 22.59) | **60.5% smaller** (2.53x) | **60.4% smaller** (2.53x) |
+| Wall time (median / p95) | 206.8 ms (p95 1584.8) | 206.6 ms (p95 747.1) | 32.2 ms (p95 1262.8) | **6.42x faster** (Blood) | **6.42x faster** (Blood) |
+| Peak RSS (median / p95) | 57.03 MiB (p95 58.38) | 56.95 MiB (p95 57.06) | 22.47 MiB (p95 22.48) | **60.6% smaller** (2.54x) | **60.5% smaller** (2.53x) |
 
 ## Tier 4 — Full Packaged App E2E Benchmarks (`Slat.app` vs `Slat Blood.app`)
 
@@ -158,28 +158,28 @@ Both packaged release bundles share the exact same pinned `Chromium Embedded Fra
 
 | E2E Scenario | Unit | Rust (`Slat.app` + `Slat Engine.app`) | Blood (`Slat Blood.app` + `Slat Engine Blood.app`) | Delta (Blood vs Rust) |
 | :--- | :---: | ---: | ---: | :--- |
-| Cold launch → `EngineMsg::Ready` (10 runs) | ms | 156.7 [151.5–422.8] (p95 441.7) | 155.9 [146.3–178.9] (p95 208.2) | ~1.00x (tie) |
-| Cold launch → first painted `IOSurface` (10 runs) | ms | 220.9 [214.9–497.2] (p95 513.2) | 229.1 [214.1–263.9] (p95 421.7) | 1.04x slower (Rust 1.04x) |
-| Heavy DOM + 24 ad/tracker page load (5 runs) | ms | 65.67 [45.13–206.6] (p95 186.6) | 84.01 [73.32–205.1] (p95 190.5) | 1.28x slower (Rust 1.28x) |
-| Engine `SIGKILL` → auto-recovery → 1st frame (5 runs) | ms | 292.3 [274.3–563.1] (p95 562.6) | 304.0 [289.3–325.5] (p95 321.3) | 1.04x slower (Rust 1.04x) |
+| Cold launch → `EngineMsg::Ready` (10 runs) | ms | 200.4 [179.2–416.2] (p95 571.3) | 162.7 [143.3–184.7] (p95 193.7) | **1.23x faster** (Blood) |
+| Cold launch → first painted `IOSurface` (10 runs) | ms | 293.6 [244.0–482.0] (p95 637.5) | 227.1 [205.2–249.0] (p95 267.8) | **1.29x faster** (Blood) |
+| Heavy DOM + 24 ad/tracker page load (5 runs) | ms | 69.22 [60.20–98.05] (p95 92.71) | 39.13 [32.55–91.89] (p95 81.34) | **1.77x faster** (Blood) |
+| Engine `SIGKILL` → auto-recovery → 1st frame (5 runs) | ms | 303.5 [279.5–576.8] (p95 576.8) | 270.3 [260.5–298.6] (p95 293.3) | **1.12x faster** (Blood) |
 
-- **Adblock zero-leak verification (`fixture_server.py /stats`):** Rust server blocked-endpoint hits = `0` (IPC blocked/load = `43`); Blood server blocked-endpoint hits = `0` (IPC blocked/load = `43`).
+- **Adblock zero-leak verification (`fixture_server.py /stats`):** Rust server blocked-endpoint hits = `0` (IPC blocked/load = `44`); Blood server blocked-endpoint hits = `0` (IPC blocked/load = `44`).
 
 ### 4.2 Physical Memory Footprint (`ps -eo pid=,ppid=,rss=` across Host + Engine + CEF Helpers)
 
 | Workload | Rust Total RSS (Host / Engine+CEF / Procs) | Blood Total RSS (Host / Engine+CEF / Procs) | Delta (Total RSS) |
 | :--- | ---: | ---: | :--- |
-| Idle (0 Slats) | 526.8 MiB (18.5 / 508.3 / 5p) | 530.4 MiB (11.4 / 519.0 / 5p) | ~same |
-| 1 Slat | 804.8 MiB (18.8 / 785.9 / 7p) | 806.0 MiB (11.6 / 794.4 / 7p) | ~same |
-| 5 Slats | 1357.1 MiB (18.9 / 1338.2 / 11p) | 1357.8 MiB (11.6 / 1346.2 / 11p) | ~same |
-| 10 Slats | 2050.3 MiB (18.9 / 2031.3 / 16p) | 2050.5 MiB (11.6 / 2038.9 / 16p) | ~same |
+| Idle (0 Slats) | 527.8 MiB (18.6 / 509.2 / 5p) | 528.9 MiB (11.3 / 517.6 / 5p) | ~same |
+| 1 Slat | 806.7 MiB (18.9 / 787.8 / 7p) | 805.4 MiB (11.6 / 793.8 / 7p) | ~same |
+| 5 Slats | 1358.3 MiB (18.9 / 1339.3 / 11p) | 1358.8 MiB (11.6 / 1347.2 / 11p) | ~same |
+| 10 Slats | 2050.2 MiB (19.0 / 2031.2 / 16p) | 2049.8 MiB (11.6 / 2038.2 / 16p) | ~same |
 
 ### 4.3 OSR 60Hz & 120Hz Synthetic Scroll Frame Pacing
 
 | Target Cadence | Rust (p50 / p95 / p99 ms, FPS, dropped) | Blood (p50 / p95 / p99 ms, FPS, dropped) | FPS Delta |
 | :--- | ---: | ---: | :--- |
-| 60 Hz scroll (2.0 s) | 16.29 / 19.89 / 21.76 ms, **64.0 FPS**, 0 drop (128f) | 16.07 / 20.60 / 27.74 ms, **64.0 FPS**, 4 drop (128f) | ~1.00x (tie) |
-| 120 Hz scroll (2.0 s) | 16.87 / 19.00 / 19.88 ms, **60.0 FPS**, 119 drop (120f) | 16.65 / 19.90 / 21.45 ms, **60.0 FPS**, 117 drop (120f) | ~1.00x (tie) |
+| 60 Hz scroll (2.0 s) | 16.60 / 19.74 / 21.78 ms, **64.0 FPS**, 1 drop (128f) | 16.73 / 18.59 / 20.18 ms, **64.0 FPS**, 0 drop (128f) | ~1.00x (tie) |
+| 120 Hz scroll (2.0 s) | 16.79 / 19.89 / 20.85 ms, **60.0 FPS**, 114 drop (120f) | 16.77 / 18.86 / 19.44 ms, **60.0 FPS**, 119 drop (120f) | ~1.00x (tie) |
 
 ## Reproducibility
 
@@ -189,4 +189,4 @@ Run the entire 4-tier benchmark suite from the repository root:
 ./benchmarks/run-all.sh
 ```
 
-Raw JSON metrics are saved to `benchmarks/results/20261227T101511Z.json` and formatted into `benchmarks/REPORT.md` by `benchmarks/report.py`.
+Raw JSON metrics are saved to `benchmarks/results/20261227T104949Z.json` and formatted into `benchmarks/REPORT.md` by `benchmarks/report.py`.
