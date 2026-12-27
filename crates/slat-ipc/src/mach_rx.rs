@@ -653,6 +653,28 @@ impl MachSurfaceSender {
         Ok(())
     }
 
+    /// Safely transmits an [`OwnedIoSurface`] over Mach IPC without exposing raw pointers.
+    pub fn send_owned_iosurface(
+        &self,
+        surface: &OwnedIoSurface,
+        slat_id: SlatId,
+        frame_id: u64,
+        scale_x100: u32,
+    ) -> Result<(), MachPipeError> {
+        // SAFETY: `OwnedIoSurface` guarantees `surface.ptr` is a live, retained BGRA `IOSurfaceRef`.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.send_iosurface(
+                surface.ptr,
+                slat_id,
+                frame_id,
+                surface.width,
+                surface.height,
+                scale_x100,
+            )
+        }
+    }
+
     #[cfg(test)]
     fn remote_port(&self) -> u32 {
         self.remote_port
@@ -667,96 +689,141 @@ impl Drop for MachSurfaceSender {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[allow(unsafe_code)]
+mod iosurface_alloc {
+    use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant};
 
-    #[allow(unsafe_code)]
-    mod test_cf {
-        use std::ffi::c_void;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 
-        pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
-
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            pub static kCFTypeDictionaryKeyCallBacks: c_void;
-            pub static kCFTypeDictionaryValueCallBacks: c_void;
-            pub fn CFNumberCreate(
-                allocator: *const c_void,
-                the_type: isize,
-                value_ptr: *const c_void,
-            ) -> *const c_void;
-            pub fn CFDictionaryCreate(
-                allocator: *const c_void,
-                keys: *const *const c_void,
-                values: *const *const c_void,
-                num_values: isize,
-                key_callbacks: *const c_void,
-                value_callbacks: *const c_void,
-            ) -> *const c_void;
-            pub fn CFRelease(cf: *const c_void);
-        }
-
-        #[link(name = "IOSurface", kind = "framework")]
-        unsafe extern "C" {
-            pub static kIOSurfaceWidth: *const c_void;
-            pub static kIOSurfaceHeight: *const c_void;
-            pub static kIOSurfaceBytesPerElement: *const c_void;
-            pub static kIOSurfaceBytesPerRow: *const c_void;
-            pub static kIOSurfaceAllocSize: *const c_void;
-            pub static kIOSurfacePixelFormat: *const c_void;
-            pub fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
-        }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
     }
 
-    #[allow(unsafe_code)]
-    fn create_test_bgra_iosurface(width: i32, height: i32) -> *mut c_void {
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        static kIOSurfaceWidth: *const c_void;
+        static kIOSurfaceHeight: *const c_void;
+        static kIOSurfaceBytesPerElement: *const c_void;
+        static kIOSurfaceBytesPerRow: *const c_void;
+        static kIOSurfaceAllocSize: *const c_void;
+        static kIOSurfacePixelFormat: *const c_void;
+        fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
+    }
+
+    pub(super) fn create_bgra_iosurface(width: i32, height: i32) -> *mut c_void {
+        if width <= 0 || height <= 0 {
+            return ptr::null_mut();
+        }
         let bpe: i32 = 4;
-        let bpr: i32 = width * bpe;
-        let alloc_size: i32 = bpr * height;
+        let bpr: i32 = width.saturating_mul(bpe);
+        let alloc_size: i32 = bpr.saturating_mul(height);
         let pixel_format: i32 = u32::from_be_bytes(*b"BGRA") as i32;
 
         let vals = [width, height, bpe, bpr, alloc_size, pixel_format];
         // SAFETY: creating temporary CoreFoundation numbers and dictionary with valid pointers and
-        // static IOSurface keys to allocate an in-memory test IOSurface.
+        // static IOSurface keys to allocate an in-memory BGRA IOSurface.
         unsafe {
             let keys = [
-                test_cf::kIOSurfaceWidth,
-                test_cf::kIOSurfaceHeight,
-                test_cf::kIOSurfaceBytesPerElement,
-                test_cf::kIOSurfaceBytesPerRow,
-                test_cf::kIOSurfaceAllocSize,
-                test_cf::kIOSurfacePixelFormat,
+                kIOSurfaceWidth,
+                kIOSurfaceHeight,
+                kIOSurfaceBytesPerElement,
+                kIOSurfaceBytesPerRow,
+                kIOSurfaceAllocSize,
+                kIOSurfacePixelFormat,
             ];
             let cf_nums: Vec<*const c_void> = vals
                 .iter()
                 .map(|v| {
-                    test_cf::CFNumberCreate(
+                    CFNumberCreate(
                         ptr::null(),
-                        test_cf::K_CF_NUMBER_SINT32_TYPE,
+                        K_CF_NUMBER_SINT32_TYPE,
                         (v as *const i32).cast::<c_void>(),
                     )
                 })
                 .collect();
-            let dict = test_cf::CFDictionaryCreate(
+            let dict = CFDictionaryCreate(
                 ptr::null(),
                 keys.as_ptr(),
                 cf_nums.as_ptr(),
                 keys.len() as isize,
-                (&raw const test_cf::kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
-                (&raw const test_cf::kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
             );
-            let surface = test_cf::IOSurfaceCreate(dict);
-            test_cf::CFRelease(dict);
+            let surface = IOSurfaceCreate(dict);
+            CFRelease(dict);
             for n in cf_nums {
-                test_cf::CFRelease(n);
+                CFRelease(n);
             }
             surface
         }
     }
+}
+
+/// Safe RAII owner for an in-memory BGRA macOS `IOSurface` (used in tests and benchmarks).
+pub struct OwnedIoSurface {
+    ptr: *mut c_void,
+    width: u32,
+    height: u32,
+}
+
+impl OwnedIoSurface {
+    /// Allocates a new BGRA `IOSurface` of `width x height` pixels.
+    pub fn new_bgra(width: i32, height: i32) -> Option<Self> {
+        let ptr = iosurface_alloc::create_bgra_iosurface(width, height);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr,
+                width: width as u32,
+                height: height as u32,
+            })
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+impl Drop for OwnedIoSurface {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` is a valid `+1` retained `IOSurfaceRef` allocated by `IOSurfaceCreate`.
+            #[allow(unsafe_code)]
+            unsafe {
+                ffi::CFRelease(self.ptr.cast_const());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn mach_pipe_lifecycle_and_surface_registry() {
@@ -794,17 +861,11 @@ mod tests {
         }));
         pipe.register_surface(slat, surface.clone());
 
-        let iosurface = create_test_bgra_iosurface(8, 8);
-        assert!(!iosurface.is_null(), "IOSurfaceCreate must succeed");
-        let _cf_guard = CfTypeGuard(iosurface.cast_const());
+        let iosurface = OwnedIoSurface::new_bgra(8, 8).expect("IOSurfaceCreate must succeed");
 
-        // SAFETY: `iosurface` is a live BGRA IOSurface created above.
-        #[allow(unsafe_code)]
-        unsafe {
-            sender
-                .send_iosurface(iosurface, slat, 1, 8, 8, 200)
-                .expect("send IOSurface frame over Mach IPC");
-        }
+        sender
+            .send_owned_iosurface(&iosurface, slat, 1, 200)
+            .expect("send IOSurface frame over Mach IPC");
 
         // Wait up to 2 seconds for receiver thread to import the frame and invoke Rune's waker.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -824,13 +885,9 @@ mod tests {
 
         // Sending to an unregistered Slat should still succeed on the Mach channel without crashing
         // or leaking Mach port rights.
-        // SAFETY: `iosurface` is still alive and guarded by `_cf_guard`.
-        #[allow(unsafe_code)]
-        unsafe {
-            sender
-                .send_iosurface(iosurface, SlatId(999), 2, 8, 8, 200)
-                .expect("send to unregistered slat");
-        }
+        sender
+            .send_owned_iosurface(&iosurface, SlatId(999), 2, 200)
+            .expect("send to unregistered slat");
 
         pipe.shutdown();
     }

@@ -561,6 +561,23 @@ impl RealEngineHost {
         (&self.socket_path, &self.profile_dir, &self.filter_dir)
     }
 
+    /// Returns the OS PID of the currently running sidecar child process, if any.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Child::id))
+    }
+
+    /// Returns the current frame revision for a registered Slat surface (`0` if unregistered).
+    pub fn surface_revision(&self, slat_id: SlatId) -> u64 {
+        self.surfaces
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&slat_id).map(NativeSurface::revision))
+            .unwrap_or(0)
+    }
+
     fn record_outbound(&self, msg: &HostMsg) {
         let mut guard = self.tracked_slats.lock().unwrap_or_else(|e| e.into_inner());
         match msg {

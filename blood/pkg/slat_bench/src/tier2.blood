@@ -1,0 +1,1096 @@
+namespace slat_bench
+
+priv const VIEWPORT_W: f32 = 1440.0f32
+priv const VIEWPORT_H: f32 = 900.0f32
+priv const GAP: f32 = 8.0f32
+
+priv fn make_space(count: u64) -> slat_core.SpaceState {
+    let space = slat_core.SpaceState.new(slat_core.SpaceId.new(1u64), "Bench")
+    let presets: [slat_core.WidthPreset; 3] = [.Half, .ThreeQuarter, .Full]
+    for i in 0u64..count {
+        let id = slat_core.SlatId.new(i + 1u64)
+        let slat = slat_core.SlatState.new(id, "https://site-${i}.example.com/page/${i}")
+        slat.width_preset = presets[i % 3u64]
+        slat.title = "Bench Page ${i}"
+        space.slats.push(move slat)
+    }
+    if count > 0u64 {
+        space.focused_slat = .Some(slat_core.SlatId.new((count / 2u64) + 1u64))
+        space.strip_scroll_x = 1200.0f32
+    }
+    move space
+}
+
+pub fn run_tier2(corpus_path: str) -> Result<Vec<BenchEntry>, str>
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process,
+        std.tasks.Tasks, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+    }
+{
+    let out: Vec<BenchEntry> = []
+    if bench_core(mut out) is .Err(e) {
+        return .Err(e)
+    }
+    if bench_privacy(corpus_path, mut out) is .Err(e) {
+        return .Err(e)
+    }
+    if bench_ipc(mut out) is .Err(e) {
+        return .Err(e)
+    }
+    if bench_deadbolt(mut out) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(move out)
+}
+
+priv fn bench_core(mut out: Vec<BenchEntry>) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, slat_core.SlatSqliteSys }
+{
+    let counts: [u64; 3] = [10u64, 50u64, 200u64]
+    let layout_batch: u64 = 1000u64
+    let batch_f = layout_batch.to_f64()
+    for ci in 0u64..3u64 {
+        let count = counts[ci]
+        let space = make_space(count)
+
+        // Strip layout (batched 1,000 calls/sample to eliminate 41.67ns timer quantization)
+        for _ in 0u64..5u64 {
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_strip_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.rects.len())
+            }
+            let _ = std.u64.black_box(acc)
+        }
+        let strip_samples = Vec.with_capacity<f64>(100u64)
+        for _ in 0u64..100u64 {
+            let t0 = std.sys.Clock.now()
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_strip_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.rects.len())
+            }
+            let dt = (std.sys.Clock.now() - t0).to_f64() / (1000.0 * batch_f)
+            let _ = std.u64.black_box(acc)
+            strip_samples.push(dt)
+        }
+        out.push(BenchEntry.from_samples("core/strip_layout_${count}", "us", 1u64, move strip_samples, .None))
+
+        // Tile layout
+        for _ in 0u64..5u64 {
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_tile_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.rects.len() + l.pagination.end_index)
+            }
+            let _ = std.u64.black_box(acc)
+        }
+        let tile_samples = Vec.with_capacity<f64>(100u64)
+        for _ in 0u64..100u64 {
+            let t0 = std.sys.Clock.now()
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_tile_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.rects.len() + l.pagination.end_index)
+            }
+            let dt = (std.sys.Clock.now() - t0).to_f64() / (1000.0 * batch_f)
+            let _ = std.u64.black_box(acc)
+            tile_samples.push(dt)
+        }
+        out.push(BenchEntry.from_samples("core/tile_layout_${count}", "us", 1u64, move tile_samples, .None))
+
+        // Overview layout
+        for _ in 0u64..5u64 {
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_overview_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.cards.len() + l.cols)
+            }
+            let _ = std.u64.black_box(acc)
+        }
+        let ov_samples = Vec.with_capacity<f64>(100u64)
+        for _ in 0u64..100u64 {
+            let t0 = std.sys.Clock.now()
+            let acc: u64 = 0u64
+            for _b in 0u64..layout_batch {
+                let l = slat_core.compute_overview_layout(space, VIEWPORT_W, VIEWPORT_H, GAP)
+                acc = acc.wrapping_add(l.cards.len() + l.cols)
+            }
+            let dt = (std.sys.Clock.now() - t0).to_f64() / (1000.0 * batch_f)
+            let _ = std.u64.black_box(acc)
+            ov_samples.push(dt)
+        }
+        out.push(BenchEntry.from_samples("core/overview_layout_${count}", "us", 1u64, move ov_samples, .None))
+    }
+
+    // Hint label generation: 100 / 1,000 / 10,000
+    let hint_counts: [u64; 3] = [100u64, 1000u64, 10000u64]
+    let hint_iters: [u64; 3] = [200u64, 100u64, 25u64]
+    for hi in 0u64..3u64 {
+        let count = hint_counts[hi]
+        let iters = hint_iters[hi]
+        for _ in 0u64..10u64 {
+            let labels = slat_core.generate_hint_labels(std.u64.black_box(count))
+            let _ = std.u64.black_box(labels.len())
+        }
+        let samples = Vec.with_capacity<f64>(iters)
+        for _ in 0u64..iters {
+            let t0 = std.sys.Clock.now()
+            let labels = slat_core.generate_hint_labels(std.u64.black_box(count))
+            let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+            let _ = std.u64.black_box(labels.len())
+            samples.push(dt)
+        }
+        out.push(BenchEntry.from_samples("core/hints_${count}", "us", count, move samples, .None))
+    }
+
+    // KeyRouter dispatch (100,000 keystrokes per sample)
+    let modes: [slat_core.InputMode; 16] = [
+        .Normal, .Normal, .Normal, .Normal, .Normal, .Normal, .Normal, .Normal,
+        .Normal, .WebInput, .WebInput, .PassThrough, .PassThrough, .Normal, .Normal, .Normal,
+    ]
+    let strokes: Vec<slat_core.KeyStroke> = [
+        slat_core.KeyStroke.bare("j"),
+        slat_core.KeyStroke.bare("k"),
+        slat_core.KeyStroke.bare("f"),
+        slat_core.KeyStroke.bare("g"),
+        slat_core.KeyStroke.bare("g"),
+        slat_core.KeyStroke.bare("r"),
+        slat_core.KeyStroke.cmd("l"),
+        slat_core.KeyStroke.cmd("1"),
+        slat_core.KeyStroke { key: "a", modifiers: slat_core.Modifiers { opt: true } },
+        slat_core.KeyStroke.bare("a"),
+        slat_core.KeyStroke.cmd("t"),
+        slat_core.KeyStroke.bare("x"),
+        slat_core.KeyStroke.bare("Escape"),
+        slat_core.KeyStroke.cmd_shift("t"),
+        slat_core.KeyStroke.bare("["),
+        slat_core.KeyStroke.bare("]"),
+    ]
+    let router = slat_core.KeyRouter.default()
+    for _ in 0u64..3u64 {
+        let d: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let idx = i & 15u64
+            let outcome = router.route(modes[idx], false, strokes[idx])
+            if !(outcome is .ForwardToPage) {
+                d = d + 1u64
+            }
+        }
+        let _ = std.u64.black_box(d)
+    }
+    let kr_samples = Vec.with_capacity<f64>(15u64)
+    for _ in 0u64..15u64 {
+        let t0 = std.sys.Clock.now()
+        let d: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let idx = i & 15u64
+            let outcome = router.route(modes[idx], false, strokes[idx])
+            if !(outcome is .ForwardToPage) {
+                d = d + 1u64
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(d)
+        kr_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("core/keyrouter_100k", "ms", 100000u64, move kr_samples, .None))
+
+    // TOML config parse & serialize roundtrip
+    let sample_toml = "theme = \"dark\"\ntheme_preset = \"spatial_aurora\"\nui_font = \"geist\"\nui_font_size = \"regular\"\nrail_position = \"left\"\nsidebar_collapsed = false\ncorner_radius = \"soft\"\nwindow_padding = \"subtle\"\nslat_gap = \"default\"\naccent_color = \"indigo\"\nsearch_engine = \"https://kagi.com/search?q={}\"\nhomepage = \"https://slat.dev\"\nhttps_first = true\nadblock_enabled = true\nscroll_step_px = 140.0\n\n[keybindings]\nopen_omnibar = \"Cmd+k\"\ntoggle_layout = \"T\"\ncycle_width = \"R\"\n"
+    for _ in 0u64..20u64 {
+        if slat_core.Config.from_toml(sample_toml) is .Some(cfg) {
+            let s = cfg.to_toml()
+            let _ = std.u64.black_box(s.len())
+        }
+    }
+    let cfg_samples = Vec.with_capacity<f64>(200u64)
+    for _ in 0u64..200u64 {
+        let t0 = std.sys.Clock.now()
+        let .Some(cfg) = slat_core.Config.from_toml(sample_toml) else {
+            return .Err("Config.from_toml failed")
+        }
+        let serialized = cfg.to_toml()
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(serialized.len())
+        cfg_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("core/config_toml_roundtrip", "us", 1u64, move cfg_samples, .None))
+
+    // SQLite WAL + FTS5 10,000-row history ingest + FTS5 frecency search
+    let tmp_dir = match new_temp_dir("slat-blood-bench-sql") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    defer rm_rf_quiet(tmp_dir)
+
+    let topics: [str; 10] = [
+        "rust", "blood", "chromium", "macos", "metal",
+        "sqlite", "adblock", "deadbolt", "performance", "spatial",
+    ]
+    let ingest_samples = Vec.with_capacity<f64>(5u64)
+    let last_db_path = "${tmp_dir}/hist_0.db"
+    for run_idx in 0u64..5u64 {
+        let db_path = "${tmp_dir}/hist_${run_idx}.db"
+        let store = try { slat_core.Store.open(db_path)? } catch {
+            e => return .Err("Store.open: ${e}")
+        }
+        let t0 = std.sys.Clock.now()
+        for i in 0u64..10000u64 {
+            let topic = topics[i % 10u64]
+            let bucket = i % 50u64
+            let url = "https://${topic}-${bucket}.example.com/docs/article/${i}"
+            let title = "${topic} Engineering Guide #${i} — Slat Benchmark"
+            let epoch = 1760000000i64 + (i.to_i64()) * 30i64
+            let ok: bool = try {
+                store.record_visit(url, title, epoch)?
+                true
+            } catch {
+                slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => false
+            }
+            if !ok {
+                store.close()
+                return .Err("record_visit failed")
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        store.close()
+        ingest_samples.push(dt)
+        last_db_path = db_path
+    }
+    out.push(BenchEntry.from_samples("core/sqlite_history_ingest_10k", "ms", 10000u64, move ingest_samples, .None))
+
+    let search_store = try { slat_core.Store.open(last_db_path)? } catch {
+        e => return .Err("Store.open search: ${e}")
+    }
+    defer search_store.close()
+    let queries: [str; 10] = [
+        "rust", "blood", "chromium", "metal", "sqlite",
+        "adblock", "deadbolt", "performance", "spatial", "engineering",
+    ]
+    let now_epoch: i64 = 1760350000i64
+    for _ in 0u64..10u64 {
+        let total: u64 = 0u64
+        for qi in 0u64..10u64 {
+            let hits = try { search_store.search_history(queries[qi], now_epoch, 20u64)? } catch {
+                e => return .Err("search_history warmup: ${e}")
+            }
+            total = total + hits.len()
+        }
+        let _ = std.u64.black_box(total)
+    }
+    let search_samples = Vec.with_capacity<f64>(100u64)
+    for _ in 0u64..100u64 {
+        let t0 = std.sys.Clock.now()
+        let total: u64 = 0u64
+        for qi in 0u64..10u64 {
+            let hits = try { search_store.search_history(queries[qi], now_epoch, 20u64)? } catch {
+                e => return .Err("search_history: ${e}")
+            }
+            total = total + hits.len()
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(total)
+        search_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("core/sqlite_fts5_search", "us", 10u64, move search_samples, .None))
+    .Ok(())
+}
+
+priv fn count_active_rules(text: str) -> u64 {
+    let lines = std.text.lines(text)
+    let count: u64 = 0u64
+    for l in lines {
+        let t = l.trim()
+        if !t.is_empty() && !t.starts_with("!") {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn bench_privacy(corpus_path: str, mut out: Vec<BenchEntry>) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let corpus_text = try { std.sys.Fs.read_text(corpus_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("read corpus ${corpus_path} failed")
+    }
+    let rule_count = count_active_rules(corpus_text)
+
+    // Filter compile time
+    for _ in 0u64..2u64 {
+        let b = slat_privacy.AdBlocker.from_filter_lists([corpus_text.clone()])
+        let _ = std.bool.black_box(b.check_request("https://doubleclick.net/ads.js", "https://news.example.com/", .Script, true).is_blocked())
+    }
+    let compile_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let b = slat_privacy.AdBlocker.from_filter_lists([corpus_text.clone()])
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.bool.black_box(b.check_request("https://doubleclick.net/ads.js", "https://news.example.com/", .Script, true).is_blocked())
+        compile_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples(
+        "privacy/filter_compile",
+        "ms",
+        rule_count,
+        move compile_samples,
+        .Some("{\"active_rules\":${rule_count}}"),
+    ))
+
+    // Disk snapshot (.bdat)
+    let tmp_dir = match new_temp_dir("slat-blood-bench-priv") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    defer rm_rf_quiet(tmp_dir)
+    let lists_dir = "${tmp_dir}/lists"
+    let corpus_buf = std.bytes.Bytes.with_capacity(corpus_text.len())
+    corpus_buf.push_str(corpus_text)
+    let corpus_vec = std.bytes.Bytes.into_vec(move corpus_buf)
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(lists_dir)?
+        std.sys.Fs.write("${lists_dir}/easylist_bench.txt", corpus_vec)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        return .Err("failed to stage corpus lists dir")
+    }
+    let snap_path = "${tmp_dir}/filters.bdat"
+    let disk_snap_bytes = try { slat_privacy.compile_snapshot(lists_dir, snap_path)? } catch {
+        e => return .Err("compile_snapshot: ${e}")
+    }
+
+    let blocker = slat_privacy.AdBlocker.from_filter_lists([corpus_text.clone()])
+    let snap_len: u64 = 0u64
+    for _ in 0u64..3u64 {
+        let bytes = blocker.serialize_snapshot()
+        let _ = std.u64.black_box(bytes.len())
+    }
+    let save_samples = Vec.with_capacity<f64>(15u64)
+    for _ in 0u64..15u64 {
+        let t0 = std.sys.Clock.now()
+        let bytes = blocker.serialize_snapshot()
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        snap_len = bytes.len()
+        let _ = std.u64.black_box(snap_len)
+        save_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples(
+        "privacy/snapshot_save",
+        "ms",
+        1u64,
+        move save_samples,
+        .Some("{\"snapshot_bytes\":${snap_len},\"disk_snapshot_bytes\":${disk_snap_bytes},\"format\":\".bdat\"}"),
+    ))
+
+    let snap_bytes = blocker.serialize_snapshot()
+    for _ in 0u64..3u64 {
+        let loaded = try { slat_privacy.AdBlocker.from_snapshot_bytes(snap_bytes.view_of())? } catch {
+            e => return .Err("from_snapshot_bytes warmup: ${e}")
+        }
+        let _ = std.bool.black_box(loaded.check_request("https://doubleclick.net/ads.js", "https://news.example.com/", .Script, true).is_blocked())
+    }
+    let load_samples = Vec.with_capacity<f64>(15u64)
+    for _ in 0u64..15u64 {
+        let t0 = std.sys.Clock.now()
+        let loaded = try { slat_privacy.AdBlocker.from_snapshot_bytes(snap_bytes.view_of())? } catch {
+            e => return .Err("from_snapshot_bytes: ${e}")
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.bool.black_box(loaded.check_request("https://doubleclick.net/ads.js", "https://news.example.com/", .Script, true).is_blocked())
+        load_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples(
+        "privacy/snapshot_load",
+        "ms",
+        1u64,
+        move load_samples,
+        .Some("{\"snapshot_bytes\":${snap_bytes.len()},\"format\":\".bdat\"}"),
+    ))
+
+    // 100,000-URL check_request workload (exact match to Rust tier2.rs)
+    let tlds: [str; 7] = ["com", "net", "io", "org", "co", "xyz", "click"]
+    let req_urls: Vec<str> = Vec.with_capacity<str>(100u64)
+    let req_srcs: Vec<str> = Vec.with_capacity<str>(100u64)
+    let req_rts: Vec<slat_privacy.ResourceType> = Vec.with_capacity<slat_privacy.ResourceType>(100u64)
+    for i in 0u64..100u64 {
+        let rem = i % 5u64
+        if rem == 0u64 {
+            let idx = (i * 13u64) % 1400u64
+            let tld = tlds[idx % 7u64]
+            let p4 = pad_u64(idx, 4u64)
+            req_urls.push("https://adnet-${p4}.example-ads.${tld}/bundle.js")
+            req_srcs.push("https://news.example.com/article/42")
+            req_rts.push(.Script)
+        } else if rem == 1u64 {
+            req_urls.push("https://cdn.example.com/assets/chunk-${i}.js")
+            req_srcs.push("https://news.example.com/article/42")
+            req_rts.push(.Script)
+        } else if rem == 2u64 {
+            let idx = (i * 5u64) % 1200u64
+            let tld = tlds[idx % 7u64]
+            let p4 = pad_u64(idx, 4u64)
+            req_urls.push("https://adnet-${p4}.example-ads.${tld}/sdk.js")
+            req_srcs.push("https://news.example.com/article/42")
+            req_rts.push(.Script)
+        } else if rem == 3u64 {
+            if i % 2u64 == 0u64 {
+                let p3 = pad_u64(i % 120u64, 3u64)
+                req_urls.push("https://ads${p3}a.regex-net.example/v2/slot.js")
+                req_srcs.push("https://blog.example.org/post")
+                req_rts.push(.Script)
+            } else {
+                let p4 = pad_u64(i * 4u64, 4u64)
+                req_urls.push("https://media.example.net/ad-slot-${p4}/banner.js")
+                req_srcs.push("https://blog.example.org/post")
+                req_rts.push(.Script)
+            }
+        } else {
+            req_urls.push("https://images.example.org/photos/hero-${i}.webp")
+            req_srcs.push("https://shop.example.net/item/99")
+            req_rts.push(.Image)
+        }
+    }
+
+    let last_blocked: u64 = 0u64
+    for _ in 0u64..2u64 {
+        let blocked: u64 = 0u64
+        for _r in 0u64..1000u64 {
+            for j in 0u64..100u64 {
+                if blocker.check_request(req_urls[j], req_srcs[j], req_rts[j], true).is_blocked() {
+                    blocked = blocked + 1u64
+                }
+            }
+        }
+        let _ = std.u64.black_box(blocked)
+    }
+    let check_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let blocked: u64 = 0u64
+        for _r in 0u64..1000u64 {
+            for j in 0u64..100u64 {
+                if blocker.check_request(req_urls[j], req_srcs[j], req_rts[j], true).is_blocked() {
+                    blocked = blocked + 1u64
+                }
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        last_blocked = blocked
+        let _ = std.u64.black_box(blocked)
+        check_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples(
+        "privacy/check_request_100k",
+        "ms",
+        100000u64,
+        move check_samples,
+        .Some("{\"blocked_of_100k\":${last_blocked}}"),
+    ))
+
+    // Cosmetic lookup throughput (10,000 lookups)
+    let cosmetic_urls: [str; 6] = [
+        "https://news.example.com/story/1",
+        "https://blog.example.org/post/2",
+        "https://shop.example.net/product/3",
+        "https://video.example.io/watch/4",
+        "https://docs.example.dev/guide/5",
+        "https://clean.example.com/home",
+    ]
+    for _ in 0u64..2u64 {
+        let total: u64 = 0u64
+        for i in 0u64..10000u64 {
+            let res = blocker.url_cosmetic_resources(cosmetic_urls[i % 6u64])
+            total = total + res.hide_selectors.len()
+        }
+        let _ = std.u64.black_box(total)
+    }
+    let cosmetic_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let total: u64 = 0u64
+        for i in 0u64..10000u64 {
+            let res = blocker.url_cosmetic_resources(cosmetic_urls[i % 6u64])
+            total = total + res.hide_selectors.len()
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(total)
+        cosmetic_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("privacy/cosmetic_lookup_10k", "ms", 10000u64, move cosmetic_samples, .None))
+
+    // Tracking-parameter strip throughput (100,000 calls)
+    let tracking_urls: [str; 5] = [
+        "https://news.example.com/article?id=42&utm_source=newsletter&utm_medium=email&fbclid=IwAR123456&page=2",
+        "https://shop.example.net/item/99?color=blue&gclid=Cj0KCQjw&mc_cid=abc&size=large",
+        "https://docs.example.dev/api/reference?section=intro&version=2",
+        "https://video.example.io/watch?v=dQw4w9WgXcQ&si=abcdef12345&t=42",
+        "https://blog.example.org/posts/2026/rust-vs-blood",
+    ]
+    for _ in 0u64..2u64 {
+        let s: u64 = 0u64
+        for i in 0u64..100000u64 {
+            if slat_privacy.strip_tracking_params(tracking_urls[i % 5u64]) is .Some(v) {
+                s = s + v.len()
+            }
+        }
+        let _ = std.u64.black_box(s)
+    }
+    let strip_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let s: u64 = 0u64
+        for i in 0u64..100000u64 {
+            if slat_privacy.strip_tracking_params(tracking_urls[i % 5u64]) is .Some(v) {
+                s = s + v.len()
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(s)
+        strip_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("privacy/tracking_strip_100k", "ms", 100000u64, move strip_samples, .None))
+
+    // Hardened referrer throughput (100,000 calls)
+    let ref_from: [str; 5] = [
+        "https://news.example.com/article/42?secret=1",
+        "https://news.example.com/article/42?secret=1",
+        "https://secure.example.com/login",
+        "http://localhost:8080/page",
+        "data:text/html,<h1>hi</h1>",
+    ]
+    let ref_to: [str; 5] = [
+        "https://news.example.com/assets/app.js",
+        "https://cdn.other-site.org/lib.js",
+        "http://insecure.example.net/pixel",
+        "http://localhost:8080/api/data",
+        "https://example.com/",
+    ]
+    for _ in 0u64..2u64 {
+        let b: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let k = i % 5u64
+            if slat_privacy.hardened_referrer(ref_from[k], ref_to[k]) is .Some(r) {
+                b = b + r.len()
+            }
+        }
+        let _ = std.u64.black_box(b)
+    }
+    let ref_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let b: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let k = i % 5u64
+            if slat_privacy.hardened_referrer(ref_from[k], ref_to[k]) is .Some(r) {
+                b = b + r.len()
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(b)
+        ref_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("privacy/hardened_referrer_100k", "ms", 100000u64, move ref_samples, .None))
+    .Ok(())
+}
+
+priv fn bench_ipc(mut out: Vec<BenchEntry>) -> Result<(), str>
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process,
+        std.tasks.Tasks, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+    }
+{
+    let s1 = slat_core.SlatId.new(42u64)
+    let mods = slat_core.Modifiers { cmd: true }
+    let host_msgs: Vec<slat_ipc.HostMsg> = [
+        slat_ipc.HostMsg.CreateSlat {
+            slat_id: s1,
+            url: "https://github.com/xchrisbailey/slat",
+            width_pt: 1200.0f32,
+            height_pt: 800.0f32,
+            scale: 2.0f32,
+            container_id: .Some("work"),
+        },
+        slat_ipc.HostMsg.SetVisibility {
+            slat_id: s1,
+            visible: true,
+            width_pt: 960.0f32,
+            height_pt: 780.0f32,
+            scale: 2.0f32,
+        },
+        slat_ipc.HostMsg.PointerEvent {
+            slat_id: s1,
+            kind: .Move,
+            x: 412.5f32,
+            y: 318.25f32,
+            button: .Some(.Left),
+            click_count: 1u32,
+            modifiers: mods,
+        },
+        slat_ipc.HostMsg.WheelEvent {
+            slat_id: s1,
+            x: 500.0f32,
+            y: 400.0f32,
+            delta_x: 0.0f32,
+            delta_y: -32.0f32,
+            modifiers: slat_core.Modifiers {},
+        },
+        slat_ipc.HostMsg.KeyEvent {
+            slat_id: s1,
+            kind: .KeyDown,
+            key: "j",
+            text: .Some("j"),
+            key_code: 74u32,
+            native_key_code: 38u32,
+            modifiers: slat_core.Modifiers {},
+            is_repeat: false,
+        },
+        slat_ipc.HostMsg.ScrollTo { slat_id: s1, edge: .Top },
+        slat_ipc.HostMsg.Navigate { slat_id: s1, url: "https://example.com/docs?q=bench" },
+        slat_ipc.HostMsg.FocusSlat { slat_id: s1, focused: true },
+    ]
+    let engine_msgs: Vec<slat_ipc.EngineMsg> = [
+        slat_ipc.EngineMsg.Ready { version: 2u32 },
+        slat_ipc.EngineMsg.SlatMeta {
+            slat_id: s1,
+            url: "https://github.com/xchrisbailey/slat",
+            title: "xchrisbailey/slat: Keyboard-first macOS browser",
+            can_go_back: true,
+            can_go_forward: false,
+            is_loading: false,
+        },
+        slat_ipc.EngineMsg.SlatCursor { slat_id: s1, cursor: .Pointer },
+        slat_ipc.EngineMsg.SlatBlockedCount { slat_id: s1, total_blocked: 24u64 },
+        slat_ipc.EngineMsg.FrameAck { slat_id: s1, frame_id: 1204u64 },
+    ]
+
+    // 100,000 NDJSON encodes
+    for _ in 0u64..2u64 {
+        let total: u64 = 0u64
+        for i in 0u64..50000u64 {
+            total = total + host_msgs[i % 8u64].to_ndjson_line().len()
+        }
+        for i in 0u64..50000u64 {
+            total = total + engine_msgs[i % 5u64].to_ndjson_line().len()
+        }
+        let _ = std.u64.black_box(total)
+    }
+    let enc_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let total: u64 = 0u64
+        for i in 0u64..50000u64 {
+            total = total + host_msgs[i % 8u64].to_ndjson_line().len()
+        }
+        for i in 0u64..50000u64 {
+            total = total + engine_msgs[i % 5u64].to_ndjson_line().len()
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(total)
+        enc_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("ipc/ndjson_encode_100k", "ms", 100000u64, move enc_samples, .None))
+
+    // Pre-encoded lines for 100,000 NDJSON decodes
+    let host_lines: Vec<str> = []
+    for m in host_msgs {
+        host_lines.push(m.to_ndjson_line())
+    }
+    let engine_lines: Vec<str> = []
+    for m in engine_msgs {
+        engine_lines.push(m.to_ndjson_line())
+    }
+
+    for _ in 0u64..2u64 {
+        let acc: u64 = 0u64
+        for i in 0u64..50000u64 {
+            let m = try { slat_ipc.HostMsg.from_ndjson_line(host_lines[i % 8u64])? } catch {
+                e => return .Err("decode host warmup: ${e}")
+            }
+            if !(m is .Shutdown) { acc = acc + 1u64 }
+        }
+        for i in 0u64..50000u64 {
+            let m = try { slat_ipc.EngineMsg.from_ndjson_line(engine_lines[i % 5u64])? } catch {
+                e => return .Err("decode engine warmup: ${e}")
+            }
+            if !(m is .Ready { version: 0u32 }) { acc = acc + 1u64 }
+        }
+        let _ = std.u64.black_box(acc)
+    }
+    let dec_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0u64
+        for i in 0u64..50000u64 {
+            let m = try { slat_ipc.HostMsg.from_ndjson_line(host_lines[i % 8u64])? } catch {
+                e => return .Err("decode host: ${e}")
+            }
+            if !(m is .Shutdown) { acc = acc + 1u64 }
+        }
+        for i in 0u64..50000u64 {
+            let m = try { slat_ipc.EngineMsg.from_ndjson_line(engine_lines[i % 5u64])? } catch {
+                e => return .Err("decode engine: ${e}")
+            }
+            if !(m is .Ready { version: 0u32 }) { acc = acc + 1u64 }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(acc)
+        dec_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("ipc/ndjson_decode_100k", "ms", 100000u64, move dec_samples, .None))
+
+    // Live AF_UNIX NDJSON ping-pong round-trip latency (500 measured round trips)
+    let tmp_dir = match new_temp_dir("slat-blood-bench-ipc") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    defer rm_rf_quiet(tmp_dir)
+    let sock_path = "${tmp_dir}/ping.sock"
+    let listener = try { slat_ipc.IpcListener.bind(sock_path)? } catch {
+        e => return .Err("IpcListener.bind: ${e}")
+    }
+    defer slat_ipc.IpcListener.close(move listener)
+
+    let unix_samples_ch = std.sync.Channel.new<Vec<f64>>(1u64)
+    let client_sock = sock_path.clone()
+    let unix_err: Option<str> = .None
+    scope {
+        let client_task = fork {
+            let samples = Vec.with_capacity<f64>(500u64)
+            let client_res = try {
+                let (rx, tx) = slat_ipc.connect(client_sock)?
+                defer slat_ipc.IpcReader.close(move rx)
+                defer slat_ipc.IpcWriter.close(move tx)
+
+                for i in 0u64..50u64 {
+                    tx.send_host(.FocusSlat { slat_id: slat_core.SlatId.new(i + 1u64), focused: true })?
+                    let _ = rx.recv_engine()?
+                }
+                for i in 0u64..500u64 {
+                    let t0 = std.sys.Clock.now()
+                    tx.send_host(.FocusSlat { slat_id: slat_core.SlatId.new(i + 100u64), focused: true })?
+                    let _ = rx.recv_engine()?
+                    let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+                    samples.push(dt)
+                }
+                tx.send_host(.Shutdown)?
+                tx.shutdown()?
+            }
+            let _ = client_res
+            let _ = unix_samples_ch.try_send(move samples)
+        }
+
+        let acc_res = try {
+            let (rx, tx) = listener.accept()?
+            defer slat_ipc.IpcReader.close(move rx)
+            defer slat_ipc.IpcWriter.close(move tx)
+            while true {
+                match rx.recv_host()? {
+                    .None => break,
+                    .Some(.Shutdown) => break,
+                    .Some(.FocusSlat { slat_id, .. }) => {
+                        tx.send_engine(.FrameAck { slat_id, frame_id: slat_id.raw })?
+                    }
+                    .Some(_) => {}
+                }
+            }
+        }
+        if acc_res is .Err(e) {
+            unix_err = .Some("unix ping-pong server: ${e}")
+        }
+        let _ = client_task.join_ok()
+    }
+    let unix_samples: Vec<f64> = match unix_samples_ch.try_recv() {
+        .Ok(s) => move s
+        .Err(_) => []
+    }
+    std.sync.Channel.close_drain(move unix_samples_ch) { move _ => {} }
+    if unix_err is .Some(e) {
+        return .Err(e)
+    }
+    if unix_samples.len() != 500u64 {
+        return .Err("unix ping-pong expected 500 samples, got ${unix_samples.len()}")
+    }
+    out.push(BenchEntry.from_samples("ipc/unix_ping_pong", "us", 1u64, move unix_samples, .None))
+
+    // Live macOS Mach IOSurface frame pipe round-trip latency & max sustain FPS
+    // Use production wakeup socket pair so RTT measures zero-contention Mach delivery + wakeup.
+    let (wake_rx, wake_tx) = try { std.sys.Unix.pair()? } catch {
+        e => return .Err("Unix.pair wakeup: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move wake_rx)
+    defer std.sys.Net.close_quiet(move wake_tx)
+
+    let pipe = try { slat_ipc.MachSurfacePipe.open_with_wakeup(wake_tx.borrow().raw_fd())? } catch {
+        e => return .Err("MachSurfacePipe.open_with_wakeup: ${e}")
+    }
+    defer slat_ipc.MachSurfacePipe.close(move pipe)
+
+    let sender = try { slat_ipc.MachSurfaceSender.connect(pipe.service_name())? } catch {
+        e => return .Err("MachSurfaceSender.connect: ${e}")
+    }
+    defer slat_ipc.MachSurfaceSender.close(move sender)
+
+    let slat = slat_core.SlatId.new(77u64)
+    let _ = pipe.register_slat(slat)
+    let surface = slat_ipc.SlatMachSys.test_create_iosurface(1280i32, 800i32)
+    if surface == 0u64 {
+        return .Err("test_create_iosurface failed")
+    }
+    defer slat_ipc.SlatMachSys.surface_release(surface)
+
+    let wake_buf = std.bytes.Bytes.with_capacity(16u64)
+
+    // Warmup 30 frames
+    for f in 1u64..31u64 {
+        let send_ok: bool = try {
+            sender.send_iosurface(surface, slat, f, 1280u32, 800u32, 200u32)?
+            true
+        } catch {
+            slat_ipc.MachPipeError.ServiceNameTooLong { .. }
+            | slat_ipc.MachPipeError.InvalidServiceName
+            | slat_ipc.MachPipeError.MachCall { .. }
+            | slat_ipc.MachPipeError.NullSurface
+            | slat_ipc.MachPipeError.IoSurfaceMachPortFailed => false
+        }
+        if !send_ok {
+            return .Err("mach warmup send failed")
+        }
+        wake_buf.clear()
+        let _: bool = try { let _ = std.sys.Net.recv_upto(wake_rx, mut wake_buf, 16u64)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // 500 measured round-trips (send -> Mach recv -> IOSurface import -> wakeup fd)
+    let mach_rtt_samples = Vec.with_capacity<f64>(500u64)
+    for f in 100u64..600u64 {
+        let t0 = std.sys.Clock.now()
+        let send_ok: bool = try {
+            sender.send_iosurface(surface, slat, f, 1280u32, 800u32, 200u32)?
+            true
+        } catch {
+            slat_ipc.MachPipeError.ServiceNameTooLong { .. }
+            | slat_ipc.MachPipeError.InvalidServiceName
+            | slat_ipc.MachPipeError.MachCall { .. }
+            | slat_ipc.MachPipeError.NullSurface
+            | slat_ipc.MachPipeError.IoSurfaceMachPortFailed => false
+        }
+        if !send_ok {
+            return .Err("mach rtt send failed")
+        }
+        wake_buf.clear()
+        let _: bool = try { let _ = std.sys.Net.recv_upto(wake_rx, mut wake_buf, 16u64)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        mach_rtt_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples(
+        "ipc/mach_iosurface_rtt",
+        "us",
+        1u64,
+        move mach_rtt_samples,
+        .Some("{\"width\":1280,\"height\":800}"),
+    ))
+
+    // Sustained burst throughput (5 bursts of 2,000 frames) on pipe without wakeup fd overhead
+    let burst_pipe = try { slat_ipc.MachSurfacePipe.open()? } catch {
+        e => return .Err("MachSurfacePipe.open burst: ${e}")
+    }
+    defer slat_ipc.MachSurfacePipe.close(move burst_pipe)
+    let burst_sender = try { slat_ipc.MachSurfaceSender.connect(burst_pipe.service_name())? } catch {
+        e => return .Err("MachSurfaceSender.connect burst: ${e}")
+    }
+    defer slat_ipc.MachSurfaceSender.close(move burst_sender)
+    let _ = burst_pipe.register_slat(slat)
+
+    let fps_samples = Vec.with_capacity<f64>(5u64)
+    let frame_seq: u64 = 1000u64
+    for _ in 0u64..5u64 {
+        let burst: u64 = 2000u64
+        let start_rev = burst_pipe.revision(slat)
+        let t0 = std.sys.Clock.now()
+        for _k in 0u64..burst {
+            frame_seq = frame_seq + 1u64
+            let send_ok: bool = try {
+                burst_sender.send_iosurface(surface, slat, frame_seq, 1280u32, 800u32, 200u32)?
+                true
+            } catch {
+                slat_ipc.MachPipeError.ServiceNameTooLong { .. }
+                | slat_ipc.MachPipeError.InvalidServiceName
+                | slat_ipc.MachPipeError.MachCall { .. }
+                | slat_ipc.MachPipeError.NullSurface
+                | slat_ipc.MachPipeError.IoSurfaceMachPortFailed => false
+            }
+            if !send_ok {
+                return .Err("mach burst send failed")
+            }
+        }
+        let deadline = std.sys.Clock.now() + 5000000000u64
+        while burst_pipe.revision(slat) < start_rev + burst && std.sys.Clock.now() < deadline {
+            // wait for receiver thread to drain burst
+        }
+        let secs = (std.sys.Clock.now() - t0).to_f64() / 1000000000.0
+        let received = burst_pipe.revision(slat) - start_rev
+        let fps = if secs > 0.0 { received.to_f64() / secs } else { 0.0 }
+        fps_samples.push(fps)
+    }
+    out.push(BenchEntry.from_samples(
+        "ipc/mach_iosurface_max_fps",
+        "fps",
+        2000u64,
+        move fps_samples,
+        .Some("{\"higher_is_better\":true,\"frames_per_burst\":2000}"),
+    ))
+
+    .Ok(())
+}
+
+priv fn read_line_fd(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    while buf.len() < 65536u64 {
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 1024u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n) = n_opt else { return .None }
+        if n == 0u64 {
+            break
+        }
+        let bytes = buf.view_of()
+        for i in 0u64..bytes.len() {
+            if bytes[i] == 10u8 {
+                return try { .Some(std.text.from_utf8_slice(bytes[0u64..i])?) } catch { std.Malformed { .. } => .None }
+            }
+        }
+    }
+    .None
+}
+
+priv fn bench_deadbolt(mut out: Vec<BenchEntry>) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.tasks.Tasks }
+{
+    // Origin normalization throughput (100,000 calls)
+    let origins: [str; 10] = [
+        "https://github.com/login",
+        "https://SUB.Example.COM:8443/path?a=1",
+        "http://localhost:3000/auth",
+        "http://127.0.0.1:8080/signin",
+        "http://app.test:5173/",
+        "http://insecure.example.com/login",
+        "file:///etc/passwd",
+        "https://user:pass@github.com/",
+        "null",
+        "https://accounts.google.com/v3/signin",
+    ]
+    for _ in 0u64..2u64 {
+        let ok_c: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let r = try { slat_deadbolt.normalize_eligible_origin(origins[i % 10u64])? }
+            if r is .Ok(norm) {
+                ok_c = ok_c + norm.len()
+            }
+        }
+        let _ = std.u64.black_box(ok_c)
+    }
+    let norm_samples = Vec.with_capacity<f64>(10u64)
+    for _ in 0u64..10u64 {
+        let t0 = std.sys.Clock.now()
+        let ok_c: u64 = 0u64
+        for i in 0u64..100000u64 {
+            let r = try { slat_deadbolt.normalize_eligible_origin(origins[i % 10u64])? }
+            if r is .Ok(norm) {
+                ok_c = ok_c + norm.len()
+            }
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        let _ = std.u64.black_box(ok_c)
+        norm_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("deadbolt/origin_normalize_100k", "ms", 100000u64, move norm_samples, .None))
+
+    // Local AF_UNIX mock v48 JSON daemon request/reply latency
+    let tmp_dir = match new_temp_dir("slat-blood-bench-db") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    defer rm_rf_quiet(tmp_dir)
+    let sock_path = "${tmp_dir}/daemon.sock"
+    let listen_fd = try { std.sys.Unix.listen(sock_path, 32i32)? } catch {
+        e => return .Err("Unix.listen deadbolt: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move listen_fd)
+
+    let pid_u64 = std.os.current_pid().to_u64()
+    let status_reply = "{\"type\":\"ok\",\"reply\":{\"reply\":\"status\",\"pid\":${pid_u64},\"version\":\"0.1.0\",\"protocol\":48,\"initialized\":true,\"unlocked\":true,\"touch_id_ready\":true,\"quick_unlock_ready\":false}}\n"
+    let list_reply = "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-logins\",\"site\":\"github.com\",\"logins\":[]}}\n"
+
+    let total_expected: u64 = 221u64 // 1 initial status probe + 20 warmup + 200 measured
+    let daemon_samples = Vec.with_capacity<f64>(200u64)
+    let db_err: Option<str> = .None
+
+    scope {
+        let srv_task = fork {
+            for _ in 0u64..total_expected {
+                let fd_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Unix.accept(listen_fd)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let .Some(conn) = move fd_opt else { break }
+                if read_line_fd(conn) is .Some(line) {
+                    let resp = if line.contains("\"status\"") {
+                        status_reply.clone()
+                    } else {
+                        list_reply.clone()
+                    }
+                    let resp_bytes: [u8] = resp
+                    let _: bool = try { std.sys.Net.send(conn, resp_bytes)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+
+        let backend = slat_deadbolt.LiveDeadboltBackend.connect(slat_deadbolt.DeadboltPaths.from_socket(sock_path))
+        defer slat_deadbolt.LiveDeadboltBackend.close(move backend)
+
+        // Warmup 20 requests
+        for _ in 0u64..20u64 {
+            let r = try { backend.list_logins("https://github.com")? }
+            if r is .Err(e) {
+                db_err = .Some("deadbolt warmup: ${e}")
+                break
+            }
+        }
+
+        if db_err.is_none() {
+            for _ in 0u64..200u64 {
+                let t0 = std.sys.Clock.now()
+                let r = try { backend.list_logins("https://github.com")? }
+                let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+                match move r {
+                    .Ok(logins) => {
+                        let _ = std.u64.black_box(logins.len())
+                        daemon_samples.push(dt)
+                    }
+                    .Err(e) => {
+                        db_err = .Some("deadbolt list_logins: ${e}")
+                        break
+                    }
+                }
+            }
+        }
+
+        let _ = srv_task.join_ok()
+    }
+    if db_err is .Some(e) {
+        return .Err(e)
+    }
+    out.push(BenchEntry.from_samples("deadbolt/unix_daemon_rtt", "us", 1u64, move daemon_samples, .None))
+    .Ok(())
+}

@@ -1,0 +1,21 @@
+[package]
+name = "slat-bench"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+deadbolt-proto = { workspace = true }
+rune = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slat-app = { path = "../slat-app" }
+slat-core = { workspace = true }
+slat-deadbolt = { workspace = true }
+slat-ipc = { workspace = true }
+slat-privacy = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }

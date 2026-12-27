@@ -1,5 +1,178 @@
 namespace slat_bench
 
+/// Single benchmark result mirroring Rust `crates/slat-bench` JSON schema.
+pub struct BenchEntry {
+    pub name: str
+    pub unit: str
+    pub iterations: u64
+    pub ops_per_iter: u64
+    pub samples: Vec<f64>
+    pub median: f64
+    pub p95: f64
+    pub p99: f64
+    pub mean: f64
+    pub extra_json: Option<str> = .None
+}
+
+/// Computes linear-interpolated percentile `p` in `[0.0, 1.0]` on a sorted slice of `f64`.
+pub fn percentile_sorted(sorted: [f64], p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let clamped = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    let idx = clamped * ((n - 1u64).to_f64())
+    let lo = idx.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+    let frac = idx - lo.to_f64()
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+/// Sorts a copy of `xs` ascending (insertion/quicksort safe for `f64`).
+pub fn sort_f64(xs: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    let n = out.len()
+    if n <= 1u64 {
+        return move out
+    }
+    for i in 1u64..n {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j = j - 1u64
+        }
+        out[j] = key
+    }
+    move out
+}
+
+pub fn BenchEntry.from_samples(
+    name: str,
+    unit: str,
+    ops_per_iter: u64,
+    move samples: Vec<f64>,
+    extra_json: Option<str>,
+) -> BenchEntry {
+    let sorted = sort_f64(samples.view_of())
+    let median = percentile_sorted(sorted.view_of(), 0.50)
+    let p95 = percentile_sorted(sorted.view_of(), 0.95)
+    let p99 = percentile_sorted(sorted.view_of(), 0.99)
+    let sum: f64 = 0.0
+    for s in samples {
+        sum = sum + s
+    }
+    let n = samples.len()
+    let mean = if n == 0u64 { 0.0 } else { sum / n.to_f64() }
+    let extra_owned: Option<str> = match extra_json {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    BenchEntry {
+        name: name.clone(),
+        unit: unit.clone(),
+        iterations: n,
+        ops_per_iter,
+        samples: move samples,
+        median,
+        p95,
+        p99,
+        mean,
+        extra_json: move extra_owned,
+    }
+}
+
+pub fn pad_u64(v: u64, width: u64) -> str {
+    let raw = "${v}"
+    if raw.len() >= width {
+        return move raw
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let pad = width - raw.len()
+    for _ in 0u64..pad {
+        out.push_byte(48u8)
+    }
+    out.push_str(raw)
+    out.to_str() ?? raw
+}
+
+pub fn rm_rf_quiet(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/rm")
+    cmd.args.push("-rf")
+    cmd.args.push(path.clone())
+    let _: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+pub fn new_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+    let pid = std.os.current_pid()
+    let ns = std.sys.Clock.now()
+    let dir = "/tmp/${prefix}-${pid}-${ns}"
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        return .Err("failed to create temp dir ${dir}")
+    }
+    .Ok(move dir)
+}
+
+pub fn serialize_output(impl_name: str, tier: str, entries: [BenchEntry]) -> str {
+    let w = std.json.Writer.with_capacity(65536u64)
+    w.begin_object()
+    w.field_str("impl_name", impl_name)
+    w.field_str("tier", tier)
+    w.key("benchmarks")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("name", e.name)
+        w.field_str("unit", e.unit)
+        w.field_u64("iterations", e.iterations)
+        w.field_u64("ops_per_iter", e.ops_per_iter)
+        w.key("samples")
+        w.begin_array()
+        for s in e.samples {
+            w.f64(s)
+        }
+        w.end_array()
+        w.field_f64("median", e.median)
+        w.field_f64("p95", e.p95)
+        w.field_f64("p99", e.p99)
+        w.field_f64("mean", e.mean)
+        if e.extra_json is .Some(raw_extra) {
+            w.key("extra")
+            let _: bool = try {
+                w.raw(raw_extra)?
+                true
+            } catch {
+                std.json.Bad { .. } => {
+                    w.null()
+                    false
+                }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
 pub fn bench_noop(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
@@ -8,6 +181,103 @@ pub fn bench_noop(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-test "slat_bench bootstrap" {
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage:\n  slat-bench --tier2 --corpus <path>\n  slat-bench --tier3\n  slat-bench --tier4 --engine <path> --base-url <url> --filter-dir <dir>")
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        slat_core.SlatSqliteSys,
+        slat_ipc.SlatMachSys,
+        slat_ipc.SlatIpcFdSys,
+        slat_app.SlatMacSys,
+        slat_app.SlatMacPlatformLive,
+    } {
+        let args = std.os.args()
+        let mode: str = ""
+        let corpus_path: str = "benchmarks/corpus/easylist_bench.txt"
+        let engine_bin: str = ""
+        let base_url: str = ""
+        let filter_dir: str = ""
+        let label: str = "blood"
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if i == 0u64 && !a.starts_with("-") {
+                i = i + 1u64
+                continue
+            }
+            if a == "--tier2" {
+                mode = "tier2"
+            } else if a == "--tier3" {
+                mode = "tier3"
+            } else if a == "--tier4" {
+                mode = "tier4"
+            } else if a == "--corpus" && i + 1u64 < args.len() {
+                i = i + 1u64
+                corpus_path = args[i].clone()
+            } else if a == "--engine" && i + 1u64 < args.len() {
+                i = i + 1u64
+                engine_bin = args[i].clone()
+            } else if a == "--base-url" && i + 1u64 < args.len() {
+                i = i + 1u64
+                base_url = args[i].clone()
+            } else if a == "--filter-dir" && i + 1u64 < args.len() {
+                i = i + 1u64
+                filter_dir = args[i].clone()
+            } else if a == "--label" && i + 1u64 < args.len() {
+                i = i + 1u64
+                label = args[i].clone()
+            } else {
+                std.sys.Stdio.eprintln("unknown argument: ${a}")
+                print_usage()
+                return 2u8
+            }
+            i = i + 1u64
+        }
+
+        let res: Result<Vec<BenchEntry>, str> = if mode == "tier2" {
+            run_tier2(corpus_path)
+        } else if mode == "tier3" {
+            run_tier3()
+        } else if mode == "tier4" {
+            if engine_bin.is_empty() || base_url.is_empty() {
+                std.sys.Stdio.eprintln("--tier4 requires --engine and --base-url")
+                return 2u8
+            }
+            run_tier4(engine_bin, base_url, filter_dir)
+        } else {
+            print_usage()
+            return 2u8
+        }
+
+        match move res {
+            .Ok(entries) => {
+                let json = serialize_output(label, mode, entries.view_of())
+                let wrote: bool = try {
+                    std.sys.Stdio.write_out(json)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if wrote { 0u8 } else { 1u8 }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("benchmark error: ${err}")
+                1u8
+            }
+        }
+    }
+}
+
+test "slat_bench bootstrap and percentile math" {
     assert slat_core.VERSION == "0.1.1"
+    let entry = BenchEntry.from_samples("test/metric", "us", 1u64, [10.0, 2.0, 6.0, 4.0, 8.0], .None)
+    assert entry.iterations == 5u64
+    assert entry.median == 6.0
+    assert entry.mean == 6.0
+    assert pad_u64(7u64, 4u64) == "0007"
 }
