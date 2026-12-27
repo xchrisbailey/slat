@@ -1,9 +1,700 @@
 namespace slat_privacy
 
+/// Returns the `slat_privacy` package version (matching `slat_core.VERSION`).
 pub fn version() -> str {
     slat_core.VERSION
 }
 
-test "slat_privacy bootstrap" {
-    assert version() == "0.1.1"
+/// ASCII case-insensitive equality check between a byte slice range and an ASCII literal.
+pub fn bytes_eq_ignore_ascii_case(src: [u8], from: u64, to: u64, lit: [u8]) -> bool {
+    if to < from || to > src.len() {
+        return false
+    }
+    let len = to - from
+    if len != lit.len() {
+        return false
+    }
+    for i in 0..len {
+        if slat_core.ascii_lower_byte(src[from + i]) != slat_core.ascii_lower_byte(lit[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` starts with ASCII `prefix` (case-insensitive).
+pub fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() {
+        return false
+    }
+    bytes_eq_ignore_ascii_case(sb, 0u64, pb.len(), pb)
+}
+
+/// Returns `true` if byte `b` is an ASCII letter `[A-Za-z]`.
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Returns `true` if byte `b` is an ASCII digit `[0-9]`.
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Decodes a single ASCII hex digit, or `.None`.
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+/// Trims leading and trailing ASCII control chars and space (`<= 0x20`).
+pub fn trim_c0_space(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && b[lo] <= 32u8 {
+        lo = lo + 1u64
+    }
+    while hi > lo && b[hi - 1u64] <= 32u8 {
+        hi = hi - 1u64
+    }
+    if lo == 0u64 && hi == b.len() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    out.push_bytes(b[lo..hi])
+    out.to_str() ?? ""
+}
+
+/// Normalizes a hostname by trimming whitespace, stripping trailing dots, and ASCII lowercasing.
+pub fn normalize_host_str(host: str) -> str {
+    let trimmed = trim_c0_space(host)
+    let b: [u8] = trimmed
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 46u8 {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(slat_core.ascii_lower_byte(b[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Parsed URL host variant mirroring `url::Host`.
+@derive(Eq, Show)
+pub enum UrlHost {
+    Domain(str),
+    Ipv4(u32),
+    Ipv6(u16, u16, u16, u16, u16, u16, u16, u16),
+    None,
+}
+
+/// Parsed URL structure supporting HTTP(S) canonicalization, IPv4/IPv6, and opaque URLs.
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str
+    pub is_http: bool
+    pub userinfo: str
+    pub host: UrlHost
+    pub host_str: str
+    pub port: Option<u16>
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+}
+
+priv fn parse_ipv4_part(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to {
+        return .None
+    }
+    let len = to - from
+    let radix: u64 = 10u64
+    let start = from
+    if len >= 2u64 && bytes[from] == 48u8 && (bytes[from + 1u64] == 120u8 || bytes[from + 1u64] == 88u8) {
+        radix = 16u64
+        start = from + 2u64
+        if start == to {
+            return .Some(0u64)
+        }
+    } else if len >= 2u64 && bytes[from] == 48u8 {
+        radix = 8u64
+        start = from + 1u64
+    }
+    let val: u64 = 0u64
+    for i in start..to {
+        let b = bytes[i]
+        let digit: u64 = if radix == 16u64 {
+            let .Some(h) = hex_val(b) else { return .None }
+            h.to_u64()
+        } else if radix == 8u64 {
+            if b < 48u8 || b > 55u8 { return .None }
+            (b - 48u8).to_u64()
+        } else {
+            if b < 48u8 || b > 57u8 { return .None }
+            (b - 48u8).to_u64()
+        }
+        if val > 4294967295u64 {
+            return .None
+        }
+        val = val * radix + digit
+        if val > 4294967295u64 {
+            return .None
+        }
+    }
+    .Some(val)
+}
+
+/// Checks if a domain's last non-empty label is numeric per WHATWG URL IPv4 parsing,
+/// and if so parses it as an IPv4 address (returning `.Some(.Some(ip))` if valid IPv4,
+/// `.Some(.None)` if numeric last label but invalid IPv4, or `.None` if normal domain).
+priv fn try_parse_whatwg_ipv4(host: str) -> Option<Option<u32>> {
+    let b: [u8] = host
+    let end = b.len()
+    if end == 0u64 {
+        return .None
+    }
+    if b[end - 1u64] == 46u8 {
+        end = end - 1u64
+        if end == 0u64 {
+            return .None
+        }
+    }
+    // Split parts by '.'
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let p: u64 = 0u64
+    while p <= end {
+        let seg_start = p
+        while p < end && b[p] != 46u8 {
+            p = p + 1u64
+        }
+        starts.push(seg_start)
+        ends.push(p)
+        p = p + 1u64
+    }
+    let n = starts.len()
+    if n == 0u64 {
+        return .None
+    }
+    // Check whether last label is numeric (all digits or 0x hex).
+    let last_s = starts[n - 1u64]
+    let last_e = ends[n - 1u64]
+    if last_s >= last_e {
+        return .None
+    }
+    let last_is_num = parse_ipv4_part(b, last_s, last_e).is_some()
+    if !last_is_num {
+        return .None
+    }
+    if n > 4u64 {
+        return .Some(.None)
+    }
+    let nums: Vec<u64> = []
+    for i in 0..n {
+        let .Some(v) = parse_ipv4_part(b, starts[i], ends[i]) else { return .Some(.None) }
+        nums.push(v)
+    }
+    for i in 0..(n - 1u64) {
+        if nums[i] > 255u64 {
+            return .Some(.None)
+        }
+    }
+    let last = nums[n - 1u64]
+    let shift_bytes = 5u64 - n
+    let limit: u64 = if shift_bytes == 1u64 {
+        255u64
+    } else if shift_bytes == 2u64 {
+        65535u64
+    } else if shift_bytes == 3u64 {
+        16777215u64
+    } else {
+        4294967295u64
+    }
+    if last > limit {
+        return .Some(.None)
+    }
+    let ipv4: u64 = last
+    for i in 0..(n - 1u64) {
+        let shift = (3u64 - i) * 8u64
+        ipv4 = ipv4 + (nums[i] << shift)
+    }
+    .Some(.Some(ipv4.to_u32()))
+}
+
+/// Formats a packed big-endian IPv4 `u32` as `"a.b.c.d"`.
+pub fn format_ipv4(ip: u32) -> str {
+    let a = (ip >> 24u32) & 255u32
+    let b = (ip >> 16u32) & 255u32
+    let c = (ip >> 8u32) & 255u32
+    let d = ip & 255u32
+    "${a}.${b}.${c}.${d}"
+}
+
+priv fn parse_dotted_ipv4_exact(bytes: [u8], from: u64, to: u64) -> Option<u32> {
+    let parts: Vec<u32> = []
+    let p = from
+    while p <= to {
+        let s = p
+        while p < to && bytes[p] != 46u8 {
+            p = p + 1u64
+        }
+        if p == s || p - s > 3u64 {
+            return .None
+        }
+        let v: u32 = 0u32
+        for i in s..p {
+            let c = bytes[i]
+            if c < 48u8 || c > 57u8 {
+                return .None
+            }
+            v = v * 10u32 + (c - 48u8).to_u32()
+        }
+        if v > 255u32 {
+            return .None
+        }
+        parts.push(v)
+        p = p + 1u64
+    }
+    if parts.len() != 4u64 {
+        return .None
+    }
+    .Some((parts[0u64] << 24u32) | (parts[1u64] << 16u32) | (parts[2u64] << 8u32) | parts[3u64])
+}
+
+/// Parses an IPv6 address (without surrounding `[` and `]`) into 8 `u16` segments.
+pub fn parse_ipv6_segments(raw: str) -> Option<[u16; 8]> {
+    let b: [u8] = raw
+    let len = b.len()
+    if len < 2u64 {
+        return .None
+    }
+    let segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let seen_compress = false
+    let i: u64 = 0u64
+
+    if b[0u64] == 58u8 {
+        if len < 2u64 || b[1u64] != 58u8 {
+            return .None
+        }
+        seen_compress = true
+        i = 2u64
+    }
+
+    while i < len {
+        // Check for embedded IPv4 in remaining tail
+        let has_dot = false
+        let j = i
+        while j < len && b[j] != 58u8 {
+            if b[j] == 46u8 {
+                has_dot = true
+            }
+            j = j + 1u64
+        }
+        if has_dot {
+            if j != len {
+                return .None
+            }
+            let .Some(v4) = parse_dotted_ipv4_exact(b, i, len) else { return .None }
+            let hi = ((v4 >> 16u32) & 65535u32).to_u16()
+            let lo = (v4 & 65535u32).to_u16()
+            if seen_compress {
+                tail.push(hi)
+                tail.push(lo)
+            } else {
+                head.push(hi)
+                head.push(lo)
+            }
+            i = len
+            break
+        }
+
+        let group_len = j - i
+        if group_len == 0u64 || group_len > 4u64 {
+            return .None
+        }
+        let val: u32 = 0u32
+        for k in i..j {
+            let .Some(h) = hex_val(b[k]) else { return .None }
+            val = (val << 4u32) | h.to_u32()
+        }
+        if seen_compress {
+            tail.push(val.to_u16())
+        } else {
+            head.push(val.to_u16())
+        }
+
+        if j == len {
+            break
+        }
+        // b[j] == ':'
+        if j + 1u64 == len {
+            return .None
+        }
+        if b[j + 1u64] == 58u8 {
+            if seen_compress {
+                return .None
+            }
+            seen_compress = true
+            i = j + 2u64
+        } else {
+            i = j + 1u64
+        }
+    }
+
+    if seen_compress {
+        if head.len() + tail.len() >= 8u64 {
+            return .None
+        }
+        for idx in 0..head.len() {
+            segs[idx] = head[idx]
+        }
+        let tail_start = 8u64 - tail.len()
+        for idx in 0..tail.len() {
+            segs[tail_start + idx] = tail[idx]
+        }
+    } else {
+        if head.len() != 8u64 {
+            return .None
+        }
+        for idx in 0..8u64 {
+            segs[idx] = head[idx]
+        }
+    }
+    .Some(segs)
+}
+
+priv fn push_lower_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        out.push_byte(48u8)
+        return
+    }
+    let hex_digits: [u8] = "0123456789abcdef"
+    let started = false
+    for shift_i in 0..4u64 {
+        let shift = ((3u64 - shift_i) * 4u64).to_u16()
+        let nib = ((v >> shift) & 15u16).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            out.push_byte(hex_digits[nib])
+        }
+    }
+}
+
+/// Formats 8 IPv6 `u16` segments in canonical RFC 5952 bracketed form `[...]`.
+pub fn format_ipv6_bracketed(segs: [u16; 8]) -> str {
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in 0..8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = i
+            }
+            cur_len = cur_len + 1u64
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    let compress = best_len >= 2u64
+    let out = std.bytes.Bytes.with_capacity(42u64)
+    out.push_byte(91u8) // '['
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if compress && i == best_start {
+            out.push_str("::")
+            i = i + best_len
+            continue
+        }
+        if i > 0u64 && !(compress && i == best_start + best_len) {
+            out.push_byte(58u8) // ':'
+        }
+        push_lower_hex_u16(mut out, segs[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8) // ']'
+    out.to_str() ?? ""
+}
+
+/// Parses a URL into `ParsedUrl` following WHATWG rules for `http://`, `https://`, and opaque schemes.
+pub fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let trimmed = trim_c0_space(raw)
+    let b: [u8] = trimmed
+    let len = b.len()
+    if len == 0u64 || !is_ascii_alpha(b[0u64]) {
+        return .None
+    }
+    // Scan scheme up to ':'
+    let colon: u64 = len
+    for i in 1..len {
+        let c = b[i]
+        if c == 58u8 {
+            colon = i
+            break
+        }
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 43u8 || c == 45u8 || c == 46u8) {
+            return .None
+        }
+    }
+    if colon == len {
+        return .None
+    }
+
+    let scheme_buf = std.bytes.Bytes.with_capacity(colon)
+    for i in 0..colon {
+        scheme_buf.push_byte(slat_core.ascii_lower_byte(b[i]))
+    }
+    let scheme = scheme_buf.to_str() ?? ""
+    let is_http = scheme == "http" || scheme == "https"
+
+    if !is_http {
+        // Opaque or non-HTTP URL: split optional '?' and '#'
+        let rest_start = colon + 1u64
+        let q_pos = len
+        let h_pos = len
+        for i in rest_start..len {
+            let c = b[i]
+            if c == 63u8 && q_pos == len {
+                q_pos = i
+            } else if c == 35u8 {
+                h_pos = i
+                break
+            }
+        }
+        let path_end = if q_pos < h_pos { q_pos } else { h_pos }
+        let path = trimmed[rest_start..path_end].clone()
+        let query: Option<str> = if q_pos < h_pos {
+            .Some(trimmed[(q_pos + 1u64)..h_pos].clone())
+        } else {
+            .None
+        }
+        let fragment: Option<str> = if h_pos < len {
+            .Some(trimmed[(h_pos + 1u64)..len].clone())
+        } else {
+            .None
+        }
+        return .Some(ParsedUrl {
+            scheme: move scheme,
+            is_http: false,
+            userinfo: "",
+            host: .None,
+            host_str: "",
+            port: .None,
+            path: move path,
+            query: move query,
+            fragment: move fragment,
+        })
+    }
+
+    // HTTP / HTTPS must have "//"
+    if colon + 2u64 >= len || b[colon + 1u64] != 47u8 || b[colon + 2u64] != 47u8 {
+        return .None
+    }
+    let auth_start = colon + 3u64
+    let auth_end = len
+    for i in auth_start..len {
+        let c = b[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= auth_start {
+        return .None
+    }
+
+    // Check for userinfo (last '@')
+    let host_start = auth_start
+    let userinfo: str = ""
+    let at_pos: Option<u64> = .None
+    for i in auth_start..auth_end {
+        if b[i] == 64u8 {
+            at_pos = .Some(i)
+        }
+    }
+    if at_pos is .Some(ap) {
+        userinfo = trimmed[auth_start..ap].clone()
+        host_start = ap + 1u64
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+
+    // Parse host and optional port
+    let host: UrlHost = .None
+    let host_str: str = ""
+    let port_start: Option<u64> = .None
+
+    if b[host_start] == 91u8 {
+        // IPv6 literal
+        let close_bracket = auth_end
+        for i in (host_start + 1u64)..auth_end {
+            if b[i] == 93u8 {
+                close_bracket = i
+                break
+            }
+        }
+        if close_bracket == auth_end {
+            return .None
+        }
+        let inner = trimmed[(host_start + 1u64)..close_bracket].clone()
+        let .Some(segs) = parse_ipv6_segments(inner) else { return .None }
+        host_str = format_ipv6_bracketed(segs)
+        host = .Ipv6(segs[0u64], segs[1u64], segs[2u64], segs[3u64], segs[4u64], segs[5u64], segs[6u64], segs[7u64])
+        if close_bracket + 1u64 < auth_end {
+            if b[close_bracket + 1u64] != 58u8 {
+                return .None
+            }
+            port_start = .Some(close_bracket + 2u64)
+        }
+    } else {
+        let host_end = auth_end
+        for i in host_start..auth_end {
+            let c = b[i]
+            if c == 58u8 {
+                host_end = i
+                port_start = .Some(i + 1u64)
+                break
+            }
+            if c <= 32u8 || c == 91u8 || c == 93u8 || c == 64u8 {
+                return .None
+            }
+        }
+        if host_end <= host_start {
+            return .None
+        }
+        let raw_host_buf = std.bytes.Bytes.with_capacity(host_end - host_start)
+        for i in host_start..host_end {
+            raw_host_buf.push_byte(slat_core.ascii_lower_byte(b[i]))
+        }
+        let lowered_host = raw_host_buf.to_str() ?? ""
+        match try_parse_whatwg_ipv4(lowered_host) {
+            .Some(.Some(v4)) => {
+                host = .Ipv4(v4)
+                host_str = format_ipv4(v4)
+            },
+            .Some(.None) => return .None,
+            .None => {
+                host_str = lowered_host.clone()
+                host = .Domain(move lowered_host)
+            },
+        }
+    }
+
+    let port: Option<u16> = .None
+    if port_start is .Some(ps) {
+        if ps < auth_end {
+            let pv: u32 = 0u32
+            for i in ps..auth_end {
+                let c = b[i]
+                if c < 48u8 || c > 57u8 {
+                    return .None
+                }
+                pv = pv * 10u32 + (c - 48u8).to_u32()
+                if pv > 65535u32 {
+                    return .None
+                }
+            }
+            let p16 = pv.to_u16()
+            let is_default = (scheme == "http" && p16 == 80u16) || (scheme == "https" && p16 == 443u16)
+            if !is_default {
+                port = .Some(p16)
+            }
+        }
+    }
+
+    // Parse path, query, fragment
+    let q_pos = len
+    let h_pos = len
+    for i in auth_end..len {
+        let c = b[i]
+        if c == 63u8 && q_pos == len {
+            q_pos = i
+        } else if c == 35u8 {
+            h_pos = i
+            break
+        }
+    }
+    let path_end = if q_pos < h_pos { q_pos } else { h_pos }
+    let path: str = if path_end == auth_end {
+        "/"
+    } else {
+        trimmed[auth_end..path_end].clone()
+    }
+    let query: Option<str> = if q_pos < h_pos {
+        .Some(trimmed[(q_pos + 1u64)..h_pos].clone())
+    } else {
+        .None
+    }
+    let fragment: Option<str> = if h_pos < len {
+        .Some(trimmed[(h_pos + 1u64)..len].clone())
+    } else {
+        .None
+    }
+
+    .Some(ParsedUrl {
+        scheme: move scheme,
+        is_http: true,
+        userinfo: move userinfo,
+        host: move host,
+        host_str: move host_str,
+        port,
+        path: move path,
+        query: move query,
+        fragment: move fragment,
+    })
+}
+
+/// Serializes a `ParsedUrl` back to canonical URL text.
+pub fn ParsedUrl.to_str(u: ParsedUrl) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(u.scheme)
+    out.push_byte(58u8) // ':'
+    if u.is_http {
+        out.push_str("//")
+        if !u.userinfo.is_empty() {
+            out.push_str(u.userinfo)
+            out.push_byte(64u8) // '@'
+        }
+        out.push_str(u.host_str)
+        if u.port is .Some(p) {
+            out.push_byte(58u8)
+            out.push_u64(p.to_u64())
+        }
+    }
+    out.push_str(u.path)
+    if u.query is .Some(q) {
+        out.push_byte(63u8) // '?'
+        out.push_str(q)
+    }
+    if u.fragment is .Some(f) {
+        out.push_byte(35u8) // '#'
+        out.push_str(f)
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns `true` if two `ParsedUrl` values share the same tuple origin.
+/// Opaque (non-HTTP/HTTPS) origins are never equal, matching WHATWG `url::Url::origin()`.
+pub fn ParsedUrl.same_origin(a: ParsedUrl, b: ParsedUrl) -> bool {
+    if !a.is_http || !b.is_http {
+        return false
+    }
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }

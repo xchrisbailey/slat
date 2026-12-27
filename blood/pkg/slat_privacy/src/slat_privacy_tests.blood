@@ -1,0 +1,958 @@
+namespace slat_privacy
+
+// ============================================================================
+// 1. Chromium Policy tests
+// ============================================================================
+
+test "slat_privacy version matches slat_core" {
+    assert version() == slat_core.VERSION
+    assert version() == "0.1.1"
+}
+
+test "disabled features catalog has exact 34 unique entries and preserves turnstile" {
+    assert DISABLED_CHROMIUM_FEATURES.len() == 34u64
+    let unique = Set.new<str>()
+    for i in 0..34u64 {
+        let f = DISABLED_CHROMIUM_FEATURES[i]
+        assert unique.insert(f.clone())
+    }
+    assert unique.len() == 34u64
+    assert !unique.contains("PrivateStateTokens")
+
+    let joined = disable_features_switch_value()
+    let parts = joined.split(",")
+    assert parts.len() == 34u64
+    assert joined.contains("MediaRouter")
+    assert joined.contains("AIProofreadingAPI")
+}
+
+test "lockdown and cookie prefs match exact counts and values" {
+    assert LOCK_CHROME_SERVICE_PREFS.len() == 23u64
+    let unique_keys = Set.new<str>()
+    let has_net_pred = false
+    let has_webrtc = false
+    let has_signin = false
+    for i in 0..23u64 {
+        let (k, v) = LOCK_CHROME_SERVICE_PREFS[i]
+        assert unique_keys.insert(k.clone())
+        if k == "net.network_prediction_options" && v == .Int(2i32) {
+            has_net_pred = true
+        }
+        if k == "webrtc.ip_handling_policy" && v == .Str("disable_non_proxied_udp") {
+            has_webrtc = true
+        }
+        if k == "signin.allowed" && v == .Bool(false) {
+            has_signin = true
+        }
+    }
+    assert unique_keys.len() == 23u64
+    assert has_net_pred
+    assert has_webrtc
+    assert has_signin
+
+    assert THIRD_PARTY_COOKIE_PREFS.len() == 2u64
+    assert THIRD_PARTY_COOKIE_PREFS[0u64] == ("profile.cookie_controls_mode", .Int(1i32))
+    assert THIRD_PARTY_COOKIE_PREFS[1u64] == ("profile.block_third_party_cookies", .Bool(true))
+    assert SEC_GPC_HEADER == ("Sec-GPC", "1")
+}
+
+// ============================================================================
+// 2. Tracking parameter stripping & Referrer hardening tests + PBT
+// ============================================================================
+
+const TRACKING_EXACT_PARAMS: [str; 22] = [
+    "fbclid",
+    "gclid",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "igsh",
+    "si",
+    "yclid",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "vero_id",
+    "oly_enc_id",
+    "oly_anon_id",
+    "rb_clickid",
+    "s_cid",
+    "twclid",
+    "wickedid",
+]
+
+test "fast matcher covers every exact tracking param case-insensitively" {
+    for i in 0..22u64 {
+        let param = TRACKING_EXACT_PARAMS[i]
+        assert is_tracking_param(param)
+        assert is_tracking_param(slat_core.to_ascii_upper(param))
+    }
+    assert is_tracking_param("utm_source")
+    assert is_tracking_param("UTM_MEDIUM")
+    assert !is_tracking_param("utm")
+    assert !is_tracking_param("keep")
+    assert !is_tracking_param("session_id")
+}
+
+test "strips tracking params edge cases" {
+    // Query-like syntax inside a fragment must never be touched.
+    assert strip_tracking_params("https://example.com/page#section?utm_source=1") == .None
+
+    // Uppercase scheme & tracking param names.
+    assert strip_tracking_params("HTTPS://example.com/p?UTM_SOURCE=mail&keep=1&FBCLID=abc#top")
+        == .Some("HTTPS://example.com/p?keep=1#top")
+
+    // Percent-encoded tracking key falls back to decoded stripping.
+    assert strip_tracking_params("https://example.com/p?%75tm_source=mail&keep=1#sec")
+        == .Some("https://example.com/p?keep=1#sec")
+
+    // Tracking param followed by percent-encoded tracking key.
+    assert strip_tracking_params("https://example.com/p?fbclid=1&%67clid=2&keep=1")
+        == .Some("https://example.com/p?keep=1")
+
+    // Valueless functional parameter is preserved cleanly.
+    assert strip_tracking_params("https://example.com/p?keep&fbclid=1")
+        == .Some("https://example.com/p?keep")
+
+    // Missing authority before query returns None.
+    assert strip_tracking_params("http://?utm_source=1") == .None
+}
+
+test "strips tracking params preserving functional params and fragment" {
+    assert strip_tracking_params(
+        "https://example.com/path?utm_source=x&keep=1&fbclid=abc&gclid=xyz&utm_campaign=fall#sec"
+    ) == .Some("https://example.com/path?keep=1#sec")
+
+    assert strip_tracking_params("https://example.com/post?fbclid=only#top")
+        == .Some("https://example.com/post#top")
+
+    assert strip_tracking_params("https://example.com/search?q=slat&page=2") == .None
+    assert strip_tracking_params("data:text/html,hi?utm_source=1") == .None
+}
+
+test "referrer hardening preserves same origin and strips cross origin and downgrade" {
+    assert hardened_referrer(
+        "https://news.example.com/a/b",
+        "https://news.example.com/home?q=1",
+    ) == .None
+
+    assert hardened_referrer(
+        "http://insecure.example.com/",
+        "https://auth.example.com/token",
+    ) == .Some("")
+
+    assert hardened_referrer(
+        "https://cdn.example.net/app.js",
+        "https://news.example.com/private/article?secret=1",
+    ) == .Some("https://news.example.com/")
+
+    assert hardened_referrer(
+        "https://cdn.example.net/app.js",
+        "https://news.example.com/",
+    ) == .None
+
+    // IPv4, IPv6, and default port normalization
+    assert hardened_referrer(
+        "https://example.com:443/api",
+        "https://example.com/home",
+    ) == .None
+    assert hardened_referrer(
+        "https://cdn.example.net/app.js",
+        "https://[::1]:8443/secret",
+    ) == .Some("https://[::1]:8443/")
+    assert hardened_referrer(
+        "https://127.0.0.1/api",
+        "https://127.0.0.1:443/home",
+    ) == .None
+}
+
+priv fn gen_pbt_url(mut random: std.Tape) -> str {
+    let schemes: [str; 5] = ["https", "http", "HTTPS", "HTTP", "about"]
+    let hosts: [str; 6] = ["example.com", "Example.COM", "cdn.assets.net", "127.0.0.1", "[::1]", "localhost"]
+    let ports: [str; 5] = ["", ":80", ":443", ":8080", ":08080"]
+    let paths: [str; 4] = ["", "/", "/a/b?q=1#top", "/static/app.js"]
+
+    let s = schemes[random.pick(5u64)]
+    if s == "about" {
+        return "about:blank"
+    }
+    let h = hosts[random.pick(6u64)]
+    let p = ports[random.pick(5u64)]
+    let path = paths[random.pick(4u64)]
+    "${s}://${h}${p}${path}"
+}
+
+test "pbt hardened referrer fast path matches url reference" (seed: u64, mut random: std.Tape) {
+    let req = gen_pbt_url(mut random)
+    let refr = gen_pbt_url(mut random)
+    let actual = hardened_referrer(req, refr)
+    let expected = hardened_referrer_url_fallback(req, refr.trim())
+    assert actual == expected
+}
+
+priv fn gen_ascii_label(mut random: std.Tape, min_len: u64, max_len: u64) -> str {
+    let n = min_len + random.pick(max_len - min_len + 1u64)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        let ch = (97u64 + random.pick(26u64)).to_u8()
+        out.push_byte(ch)
+    }
+    out.to_str() ?? "abc"
+}
+
+test "pbt stripped url never retains utm or click ids" (seed: u64, mut random: std.Tape) {
+    let label = gen_ascii_label(mut random, 3u64, 8u64)
+    let params: [str; 6] = [
+        "utm_source=news",
+        "utm_medium=email",
+        "fbclid=1234",
+        "gclid=abcd",
+        "igshid=999",
+        "keep=yes",
+    ]
+    let qcount = 1u64 + random.pick(5u64)
+    let qbuf = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..qcount {
+        if i > 0u64 {
+            qbuf.push_byte(38u8)
+        }
+        qbuf.push_str(params[random.pick(6u64)])
+    }
+    let qstr = qbuf.to_str() ?? "keep=yes"
+    let url = "https://${label}.example/item?${qstr}#frag"
+    let resulting = strip_tracking_params(url) ?? url.clone()
+    let .Some(parsed) = parse_url(resulting) else { assert false; return }
+    assert parsed.fragment == .Some("frag")
+    if parsed.query is .Some(q) {
+        let pairs = q.split("&")
+        for pair in pairs {
+            let kv = pair.split("=")
+            if !kv.is_empty() {
+                assert !is_tracking_param(kv[0u64])
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. HTTPS-First policy tests + PBT
+// ============================================================================
+
+test "upgrades public http and falls back on tls error" {
+    let policy = HttpsFirstPolicy.new()
+    let slat = slat_core.SlatId.new(1u64)
+
+    let .Some(upgraded) = policy.upgrade_main_frame(slat, "http://example.com/path?x=1") else {
+        assert false
+        return
+    }
+    assert upgraded == "https://example.com/path?x=1"
+    assert policy.is_in_flight(slat)
+
+    // Simulate TLS/connection failure on the upgraded HTTPS URL.
+    let .Some(fallback) = policy.on_load_error(slat, upgraded) else {
+        assert false
+        return
+    }
+    assert fallback == "http://example.com/path?x=1"
+    assert !policy.is_in_flight(slat)
+    assert policy.is_fallback_host("example.com")
+    assert policy.is_fallback_host("EXAMPLE.COM.")
+
+    // Subsequent navigations to the fallback host stay on http:// for this session.
+    assert policy.upgrade_main_frame(slat_core.SlatId.new(2u64), "http://example.com/other") == .None
+}
+
+test "on load committed clears in flight without fallback" {
+    let policy = HttpsFirstPolicy.new()
+    let slat = slat_core.SlatId.new(7u64)
+
+    let .Some(upgraded) = policy.upgrade_main_frame(slat, "http://rust-lang.org") else {
+        assert false
+        return
+    }
+    assert upgraded == "https://rust-lang.org/"
+    assert policy.is_in_flight(slat)
+
+    policy.on_load_committed(slat)
+    assert !policy.is_in_flight(slat)
+    assert !policy.is_fallback_host("rust-lang.org")
+
+    // Subsequent load error after commit does not invent a fallback.
+    assert policy.on_load_error(slat, upgraded) == .None
+}
+
+test "exempts local dev and private ranges including ipv4-mapped ipv6" {
+    let policy = HttpsFirstPolicy.new()
+    let slat = slat_core.SlatId.new(3u64)
+
+    let exempt_urls: [str; 16] = [
+        "http://localhost:3000/app",
+        "http://api.localhost:8080/",
+        "http://myapp.test/login",
+        "http://127.0.0.1:9000/",
+        "http://[::1]:5173/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://172.31.255.254/",
+        "http://192.168.1.100/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]/",
+        "http://[fd12:3456:789a::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:192.168.1.5]/",
+        "https://example.com/",
+        "about:blank",
+    ]
+
+    for i in 0..16u64 {
+        let u = exempt_urls[i]
+        assert policy.upgrade_main_frame(slat, u) == .None
+    }
+    assert HttpsFirstPolicy.is_exempt_url("http://localhost:3000/app")
+    assert HttpsFirstPolicy.is_exempt_url("http://[::ffff:10.0.0.1]/")
+    assert !HttpsFirstPolicy.is_exempt_url("http://example.com/")
+    assert !HttpsFirstPolicy.is_exempt_url("http://[::ffff:8.8.8.8]/")
+
+    // Non-RFC1918 172.15.x.x / 172.32.x.x should still upgrade.
+    assert policy.upgrade_main_frame(slat, "http://172.15.0.1/") == .Some("https://172.15.0.1/")
+    assert policy.upgrade_main_frame(slat, "http://172.32.0.1/") == .Some("https://172.32.0.1/")
+}
+
+test "pbt exempt private and local hosts never upgrade" (seed: u64, mut random: std.Tape) {
+    let kind = random.pick(8u64)
+    let url: str = if kind == 0u64 {
+        let d = random.pick(256u64)
+        "http://10.0.0.${d}/"
+    } else if kind == 1u64 {
+        let b = 16u64 + random.pick(16u64)
+        "http://172.${b}.42.1/"
+    } else if kind == 2u64 {
+        let d = random.pick(256u64)
+        "http://192.168.1.${d}/"
+    } else if kind == 3u64 {
+        let d = random.pick(256u64)
+        "http://169.254.1.${d}/"
+    } else if kind == 4u64 {
+        let p = 1u64 + random.pick(9999u64)
+        "http://localhost:${p}/"
+    } else if kind == 5u64 {
+        let p = 1u64 + random.pick(9999u64)
+        "http://svc${p}.localhost/"
+    } else if kind == 6u64 {
+        let p = 1u64 + random.pick(9999u64)
+        "http://app${p}.test/"
+    } else {
+        let p = 1u64 + random.pick(9999u64)
+        "http://[::1]:${p}/"
+    }
+    let policy = HttpsFirstPolicy.new()
+    assert policy.upgrade_main_frame(slat_core.SlatId.new(1u64), url) == .None
+}
+
+test "pbt public domains upgrade and fallback round trip" (seed: u64, mut random: std.Tape) {
+    let host_label = gen_ascii_label(mut random, 3u64, 10u64)
+    let has_port = random.pick(2u64) == 1u64
+    let raw_url = if has_port {
+        let p = 1024u64 + random.pick(7977u64)
+        "http://${host_label}.example:${p}/page"
+    } else {
+        "http://${host_label}.example/page"
+    }
+
+    let policy = HttpsFirstPolicy.new()
+    let slat = slat_core.SlatId.new(42u64)
+
+    let .Some(upgraded_url) = policy.upgrade_main_frame(slat, raw_url) else {
+        assert false
+        return
+    }
+    assert upgraded_url.starts_with("https://")
+
+    let fallback = policy.on_load_error(slat, upgraded_url)
+    assert fallback == .Some(raw_url.clone())
+    assert policy.upgrade_main_frame(slat, raw_url) == .None
+}
+
+// ============================================================================
+// 4. AdBlocker & pure-Blood EasyList/uBlock Engine tests
+// ============================================================================
+
+test "resource type as_adblock_str covers all 14 variants" {
+    assert ResourceType.Document.as_adblock_str() == "document"
+    assert ResourceType.Subdocument.as_adblock_str() == "subdocument"
+    assert ResourceType.Stylesheet.as_adblock_str() == "stylesheet"
+    assert ResourceType.Script.as_adblock_str() == "script"
+    assert ResourceType.Image.as_adblock_str() == "image"
+    assert ResourceType.Font.as_adblock_str() == "font"
+    assert ResourceType.Object.as_adblock_str() == "object"
+    assert ResourceType.XmlHttpRequest.as_adblock_str() == "xhr"
+    assert ResourceType.Ping.as_adblock_str() == "ping"
+    assert ResourceType.Beacon.as_adblock_str() == "beacon"
+    assert ResourceType.CspReport.as_adblock_str() == "csp_report"
+    assert ResourceType.Media.as_adblock_str() == "media"
+    assert ResourceType.WebSocket.as_adblock_str() == "websocket"
+    assert ResourceType.Other.as_adblock_str() == "other"
+}
+
+test "blocks known ads allows first party and respects shield" {
+    let blocker = AdBlocker.with_baseline()
+
+    let ad = blocker.check_request(
+        "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+        "https://example.com/article",
+        .Script,
+        true,
+    )
+    assert ad.is_blocked()
+    assert ad is .Block { rule: .Some(_) }
+
+    let first_party = blocker.check_request(
+        "https://example.com/assets/app.js",
+        "https://example.com/article",
+        .Script,
+        true,
+    )
+    assert first_party == .Allow
+
+    // Shield disabled on this Slat allows the request.
+    let shield_off = blocker.check_request(
+        "https://www.google-analytics.com/analytics.js",
+        "https://example.com/article",
+        .Script,
+        false,
+    )
+    assert shield_off == .Allow
+
+    // Per-host shield allowlist bypasses blocking even when shield_enabled=true.
+    blocker.allow_host("example.com")
+    assert blocker.is_host_allowlisted("Example.COM")
+    let allowlisted = blocker.check_request(
+        "https://www.google-analytics.com/analytics.js",
+        "https://example.com/article",
+        .Script,
+        true,
+    )
+    assert allowlisted == .Allow
+
+    blocker.disallow_host("example.com")
+    let reblocked = blocker.check_request(
+        "https://www.google-analytics.com/analytics.js",
+        "https://example.com/article",
+        .Script,
+        true,
+    )
+    assert reblocked.is_blocked()
+
+    // set_allowlisted_hosts replaces the entire set
+    let hosts: Vec<str> = ["News.Example.ORG.", "docs.example.com"]
+    blocker.set_allowlisted_hosts(hosts.view_of())
+    assert blocker.is_host_allowlisted("news.example.org")
+    assert blocker.is_host_allowlisted("docs.example.com")
+    assert !blocker.is_host_allowlisted("example.com")
+}
+
+test "emits cosmetic css selectors and stylesheet" {
+    let rules: Vec<str> = [
+        "example.com##.sponsored-box",
+        "##[data-ad-slot]",
+        "##.ad-banner",
+        "example.com#@#[data-ad-slot]",
+        "example.com#@#.ad-banner",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    let res = blocker.url_cosmetic_resources("https://example.com/news")
+    assert res.hide_selectors.contains(".sponsored-box")
+    assert !res.hide_selectors.contains("[data-ad-slot]")
+    assert res.exceptions.contains(".ad-banner")
+    assert res.stylesheet.contains(".sponsored-box { display: none !important; }")
+
+    // Class/ID generic rule respects exception on example.com, applies elsewhere.
+    let classes: Vec<str> = ["ad-banner"]
+    let ids: Vec<str> = ["main"]
+    let example_class_hits = blocker.hidden_class_id_selectors(classes.view_of(), ids.view_of(), res.exceptions.view_of())
+    assert example_class_hits.is_empty()
+
+    let other_res = blocker.url_cosmetic_resources("https://other.org/")
+    assert other_res.hide_selectors.contains("[data-ad-slot]")
+    assert other_res.stylesheet.contains("[data-ad-slot] { display: none !important; }")
+    let other_class_hits = blocker.hidden_class_id_selectors(classes.view_of(), ids.view_of(), other_res.exceptions.view_of())
+    assert other_class_hits.len() == 1u64
+    assert other_class_hits[0u64] == ".ad-banner"
+    assert AdBlocker.format_hide_stylesheet(other_class_hits.view_of())
+        == ".ad-banner { display: none !important; }"
+
+    // Shield off returns empty cosmetic resources
+    let off = blocker.url_cosmetic_resources_for_shield("https://other.org/", false)
+    assert off.hide_selectors.is_empty()
+    assert off.stylesheet.is_empty()
+
+    blocker.allow_host("example.com")
+    let allowlisted = blocker.url_cosmetic_resources("https://example.com/news")
+    assert allowlisted.hide_selectors.is_empty()
+    assert allowlisted.stylesheet.is_empty()
+}
+
+test "network rule options third-party domain resource-types anchors wildcards match-case" {
+    let rules: Vec<str> = [
+        "||tracker.example^$$third-party",
+        "||firstonly.example^$$~third-party,script",
+        "||scoped.example^$$domain=news.co.uk|~clean.news.co.uk,image",
+        "|https://exact-prefix.example/ad/",
+        "/exact-suffix.gif|",
+        "/ads/*/banner^$$stylesheet",
+        "||case.example/TrackMe.js$$match-case",
+        "||ws.socketonly.example^$$websocket",
+        "||beacon.example^$$beacon",
+        "||ping.example^$$ping",
+        "||noimg.example^$$~image",
+        "||xhr.example^$$xhr",
+        "||subdoc.example^$$subdocument",
+        "||media.example^$$media",
+        "||font.example^$$font",
+        "||obj.example^$$object",
+        "||doc.example^$$document",
+        "||other.example^$$other",
+        "||three-p.example^$$3p",
+        "||one-p.example^$$1p",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    // $third-party allows same-site subdomain, blocks cross-site
+    assert !blocker.check_request(
+        "https://sub.tracker.example/p.js",
+        "https://www.tracker.example/home",
+        .Script,
+        true,
+    ).is_blocked()
+    assert blocker.check_request(
+        "https://sub.tracker.example/p.js",
+        "https://other.example/home",
+        .Script,
+        true,
+    ).is_blocked()
+
+    // Multi-part eTLD+1: a.co.uk vs b.co.uk are third-party
+    assert is_third_party_host("a.co.uk", "b.co.uk")
+    assert !is_third_party_host("cdn.news.co.uk", "www.news.co.uk")
+
+    // $~third-party,script (first-party scripts only)
+    assert blocker.check_request(
+        "https://firstonly.example/a.js",
+        "https://www.firstonly.example/page",
+        .Script,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://firstonly.example/a.js",
+        "https://www.firstonly.example/page",
+        .Image,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://firstonly.example/a.js",
+        "https://other.org/page",
+        .Script,
+        true,
+    ).is_blocked()
+
+    // $domain=news.co.uk|~clean.news.co.uk,image
+    assert blocker.check_request(
+        "https://scoped.example/p.png",
+        "https://www.news.co.uk/story",
+        .Image,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://scoped.example/p.png",
+        "https://clean.news.co.uk/story",
+        .Image,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://scoped.example/p.png",
+        "https://other.co.uk/story",
+        .Image,
+        true,
+    ).is_blocked()
+
+    // Left anchor `|prefix` and right anchor `suffix|`
+    assert blocker.check_request(
+        "https://exact-prefix.example/ad/1.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "http://exact-prefix.example/ad/1.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+    assert blocker.check_request(
+        "https://cdn.example/img/exact-suffix.gif",
+        "https://site.example/",
+        .Image,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://cdn.example/img/exact-suffix.gif?v=1",
+        "https://site.example/",
+        .Image,
+        true,
+    ).is_blocked()
+
+    // Wildcard `*` + separator `^` + `$stylesheet`
+    assert blocker.check_request(
+        "https://site.example/ads/v2/top/banner?size=1",
+        "https://site.example/",
+        .Stylesheet,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://site.example/ads/v2/top/banners",
+        "https://site.example/",
+        .Stylesheet,
+        true,
+    ).is_blocked()
+
+    // $match-case
+    assert blocker.check_request(
+        "https://case.example/TrackMe.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://case.example/trackme.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+
+    // $websocket, $beacon, $ping, $~image, $xhr, $subdocument, $media, $font, $object, $document, $other, $3p, $1p
+    assert blocker.check_request("wss://ws.socketonly.example/live", "https://site.example/", .WebSocket, true).is_blocked()
+    assert !blocker.check_request("wss://ws.socketonly.example/live", "https://site.example/", .Script, true).is_blocked()
+    assert blocker.check_request("https://beacon.example/log", "https://site.example/", .Beacon, true).is_blocked()
+    assert blocker.check_request("https://ping.example/p", "https://site.example/", .Ping, true).is_blocked()
+    assert !blocker.check_request("https://noimg.example/a.png", "https://site.example/", .Image, true).is_blocked()
+    assert blocker.check_request("https://noimg.example/a.js", "https://site.example/", .Script, true).is_blocked()
+    assert blocker.check_request("https://xhr.example/api", "https://site.example/", .XmlHttpRequest, true).is_blocked()
+    assert !blocker.check_request("https://xhr.example/api", "https://site.example/", .Script, true).is_blocked()
+    assert blocker.check_request("https://subdoc.example/frame", "https://site.example/", .Subdocument, true).is_blocked()
+    assert blocker.check_request("https://media.example/v.mp4", "https://site.example/", .Media, true).is_blocked()
+    assert blocker.check_request("https://font.example/f.woff2", "https://site.example/", .Font, true).is_blocked()
+    assert blocker.check_request("https://obj.example/o.swf", "https://site.example/", .Object, true).is_blocked()
+    assert blocker.check_request("https://doc.example/", "https://site.example/", .Document, true).is_blocked()
+    assert blocker.check_request("https://other.example/x", "https://site.example/", .Other, true).is_blocked()
+    assert blocker.check_request("https://three-p.example/a.js", "https://site.example/", .Script, true).is_blocked()
+    assert !blocker.check_request("https://three-p.example/a.js", "https://three-p.example/", .Script, true).is_blocked()
+    assert blocker.check_request("https://one-p.example/a.js", "https://one-p.example/", .Script, true).is_blocked()
+    assert !blocker.check_request("https://one-p.example/a.js", "https://site.example/", .Script, true).is_blocked()
+}
+
+test "exception rules important override and badfilter cancellation" {
+    let rules: Vec<str> = [
+        "||ads.example^",
+        "@@||ads.example/allowed.js$$script",
+        "||mustblock.example^$$important",
+        "@@||mustblock.example^",
+        "||cancelled.example^$$third-party,script",
+        "||cancelled.example^$$script,badfilter,third-party",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    // Normal block works; @@ exception overrides it for script
+    assert blocker.check_request("https://ads.example/bad.js", "https://site.example/", .Script, true).is_blocked()
+    assert !blocker.check_request("https://ads.example/allowed.js", "https://site.example/", .Script, true).is_blocked()
+    assert blocker.check_request("https://ads.example/allowed.js", "https://site.example/", .Image, true).is_blocked()
+
+    // $important beats @@ exception
+    assert blocker.check_request("https://mustblock.example/p.js", "https://site.example/", .Script, true).is_blocked()
+
+    // $badfilter cancels rule even with reordered options
+    assert !blocker.check_request("https://cancelled.example/a.js", "https://site.example/", .Script, true).is_blocked()
+}
+
+test "regex network rules via blood regex package" {
+    let rules: Vec<str> = [
+        "/\\/ads\\/banner-\\d+\\.js$$/$$script",
+        "/\\/Track[A-Z]{2}\\.gif/$$match-case",
+        "/[unclosed-invalid-regex/",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    assert blocker.check_request(
+        "https://cdn.example.com/ADS/Banner-42.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://cdn.example.com/ads/banner-abc.js",
+        "https://site.example/",
+        .Script,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://cdn.example.com/ads/banner-42.js",
+        "https://site.example/",
+        .Image,
+        true,
+    ).is_blocked()
+
+    assert blocker.check_request(
+        "https://cdn.example.com/TrackAB.gif",
+        "https://site.example/",
+        .Image,
+        true,
+    ).is_blocked()
+    assert !blocker.check_request(
+        "https://cdn.example.com/trackab.gif",
+        "https://site.example/",
+        .Image,
+        true,
+    ).is_blocked()
+}
+
+test "hosts file rules work inline and in hosts list files" {
+    let lists: Vec<str> = [
+        "! comment\n0.0.0.0 telemetry.vendor.invalid\n127.0.0.1 pixel.ads.invalid # inline comment\n127.0.0.1 localhost\n",
+    ]
+    let blocker = AdBlocker.from_filter_lists(lists.view_of())
+
+    assert blocker.check_request("https://telemetry.vendor.invalid/v1", "https://site.example/", .XmlHttpRequest, true).is_blocked()
+    assert blocker.check_request("https://sub.pixel.ads.invalid/p.gif", "https://site.example/", .Image, true).is_blocked()
+    assert !blocker.check_request("http://localhost:3000/app", "http://localhost:3000/", .Script, true).is_blocked()
+}
+
+test "cosmetic generichide negated domains scriptlets and procedural actions" {
+    let rules: Vec<str> = [
+        "##[data-ad-slot]",
+        "~friendly.example##.nag-banner",
+        "clean.example##.site-specific",
+        "@@||clean.example^$$generichide",
+        "app.example##+js(abort-on-property-read, ads)",
+        "app.example##div:has-text(Sponsored)",
+        "###ad-sidebar",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    // clean.example has $generichide -> suppresses generic & negated-only rules, keeps domain-specific
+    let clean = blocker.url_cosmetic_resources("https://clean.example/post")
+    assert clean.generichide
+    assert clean.hide_selectors.contains(".site-specific")
+    assert !clean.hide_selectors.contains("[data-ad-slot]")
+    assert !clean.hide_selectors.contains(".nag-banner")
+
+    // friendly.example is excluded from ~friendly.example##.nag-banner
+    let friendly = blocker.url_cosmetic_resources("https://friendly.example/")
+    assert !friendly.generichide
+    assert friendly.hide_selectors.contains("[data-ad-slot]")
+    assert !friendly.hide_selectors.contains(".nag-banner")
+
+    // other.example gets both generic and ~friendly.example
+    let other = blocker.url_cosmetic_resources("https://other.example/")
+    assert other.hide_selectors.contains("[data-ad-slot]")
+    assert other.hide_selectors.contains(".nag-banner")
+
+    // app.example gets scriptlet & procedural action
+    let app = blocker.url_cosmetic_resources("https://app.example/")
+    assert app.injected_script.contains("+js(abort-on-property-read, ads)")
+    assert app.procedural_actions.contains("div:has-text(Sponsored)")
+
+    // ID generic rule lookup
+    let empty_classes: Vec<str> = []
+    let ids: Vec<str> = ["ad-sidebar", "header"]
+    let id_hits = blocker.hidden_class_id_selectors(empty_classes.view_of(), ids.view_of(), other.exceptions.view_of())
+    assert id_hits.len() == 1u64
+    assert id_hits[0u64] == "#ad-sidebar"
+}
+
+test "loads txt lists and compiles bdat snapshots offline with magic and checksum" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-priv-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dir = tmp.path()
+        let txt_path = std.path.join(dir, "custom.txt")
+        let hosts_path = std.path.join(dir, "block-hosts.txt")
+        std.sys.write_text(
+            txt_path,
+            "||tracker.invalid^$$third-party\n/\\/promo-\\d+\\.js$$/$$script\n##[data-promo-bar]\n@@||whitelisted.invalid^$$generichide\n",
+        )?
+        std.sys.write_text(
+            hosts_path,
+            "# StevenBlack style hosts\n0.0.0.0 host-blocked.invalid\n127.0.0.1 localhost\n",
+        )?
+
+        let txt_blocker = AdBlocker.from_dir(dir)
+        assert txt_blocker.check_request(
+            "https://tracker.invalid/pixel.gif",
+            "https://site.example/",
+            .Image,
+            true,
+        ).is_blocked()
+        assert txt_blocker.check_request(
+            "https://host-blocked.invalid/x.js",
+            "https://site.example/",
+            .Script,
+            true,
+        ).is_blocked()
+
+        let bdat_path = std.path.join(dir, DEFAULT_SNAPSHOT_NAME)
+        let written = compile_snapshot(dir, bdat_path)?
+        assert written >= 20u64
+
+        // Verify binary header magic "SLATBDAT" and version 1u32
+        let raw_bytes = std.sys.Fs.read(bdat_path)?
+        assert raw_bytes.len() == written
+        assert std.bytes.eq(raw_bytes.view_of()[0..8u64], "SLATBDAT")
+        assert std.bytes.load_u32_le(raw_bytes.view_of(), 8u64) == 1u32
+
+        // Remove .txt files to prove `from_dir` loads directly from `filters.bdat`
+        std.sys.Fs.remove(txt_path)?
+        std.sys.Fs.remove(hosts_path)?
+        let bdat_blocker = AdBlocker.from_dir(dir)
+        assert bdat_blocker.check_request(
+            "https://tracker.invalid/pixel.gif",
+            "https://site.example/",
+            .Image,
+            true,
+        ).is_blocked()
+        assert bdat_blocker.check_request(
+            "https://cdn.example/promo-99.js",
+            "https://site.example/",
+            .Script,
+            true,
+        ).is_blocked()
+        assert bdat_blocker.check_request(
+            "https://host-blocked.invalid/x.js",
+            "https://site.example/",
+            .Script,
+            true,
+        ).is_blocked()
+        let cosmetic = bdat_blocker.url_cosmetic_resources("https://site.example/")
+        assert cosmetic.hide_selectors.contains("[data-promo-bar]")
+        let gh = bdat_blocker.url_cosmetic_resources("https://whitelisted.invalid/")
+        assert gh.generichide
+    }
+}
+
+test "corrupt snapshot returns error and from_dir falls back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-corrupt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dir = tmp.path()
+
+        // Empty directory -> compile_snapshot fails with NoFilterLists
+        let empty_out = std.path.join(dir, "empty.bdat")
+        let empty_res = try {
+            let _ = compile_snapshot(dir, empty_out)?
+            false
+        } catch {
+            PrivacyError.NoFilterLists(_) => true,
+            PrivacyError.Io(_) | PrivacyError.SnapshotDeserialize => false,
+        }
+        assert empty_res
+
+        // Bad magic file
+        let bad_bdat = std.path.join(dir, DEFAULT_SNAPSHOT_NAME)
+        std.sys.write_text(bad_bdat, "not a valid slat bdat file")?
+        let is_deser_err = try {
+            let _ = AdBlocker.from_snapshot_file(bad_bdat)?
+            false
+        } catch {
+            PrivacyError.SnapshotDeserialize => true,
+            PrivacyError.Io(_) | PrivacyError.NoFilterLists(_) => false,
+        }
+        assert is_deser_err
+
+        // Bit-flipped checksum fails SnapshotDeserialize
+        let good = AdBlocker.with_baseline()
+        let snap = good.serialize_snapshot()
+        assert snap.len() > 24u64
+        let corrupted = std.bytes.Bytes.with_capacity(snap.len())
+        corrupted.push_bytes(snap.view_of())
+        let flipped_vec = std.bytes.Bytes.into_vec(move corrupted)
+        let orig_b = flipped_vec[22u64]
+        std.bytes.set_byte(mut flipped_vec, 22u64, orig_b ^ 1u8)
+        let flip_err = try {
+            let _ = AdBlocker.from_snapshot_bytes(flipped_vec.view_of())?
+            false
+        } catch {
+            PrivacyError.SnapshotDeserialize => true,
+            PrivacyError.Io(_) | PrivacyError.NoFilterLists(_) => false,
+        }
+        assert flip_err
+
+        // Corrupt `.bdat` with no `.txt` falls back cleanly to baseline ruleset
+        let blocker = AdBlocker.from_dir(dir)
+        assert blocker.check_request(
+            "https://doubleclick.net/ad.js",
+            "https://example.com/",
+            .Script,
+            true,
+        ).is_blocked()
+    }
+}
+
+test "hot-path indexed check_request stays accurate across 2000+ rules" {
+    let rules = Vec.with_capacity<str>(2100u64)
+    for i in 0..1500u64 {
+        rules.push("||adnet-${i}.invalid^$$third-party")
+    }
+    for i in 0..500u64 {
+        rules.push("/telemetry_bucket_${i}/ping.js$$script")
+    }
+    rules.push("@@||adnet-777.invalid/safe.js$$script")
+    rules.push("##.promo-card")
+
+    let blocker = AdBlocker.from_rules(rules.view_of())
+
+    // Round-trip via snapshot to verify large index serialization too
+    let snap = blocker.serialize_snapshot()
+    let restored = AdBlocker.from_snapshot_bytes(snap.view_of())?
+
+    // Run 400 hot-path checks (hits, exceptions, clean misses)
+    for i in 0..100u64 {
+        let idx = i * 13u64
+        let blocked_dom = restored.check_request(
+            "https://cdn.adnet-${idx}.invalid/loader.js",
+            "https://publisher.example/article",
+            .Script,
+            true,
+        )
+        assert blocked_dom.is_blocked()
+
+        let tok_idx = i * 3u64
+        let blocked_tok = restored.check_request(
+            "https://static.publisher.example/telemetry_bucket_${tok_idx}/ping.js",
+            "https://publisher.example/article",
+            .Script,
+            true,
+        )
+        assert blocked_tok.is_blocked()
+
+        let clean = restored.check_request(
+            "https://publisher.example/assets/app-${i}.js",
+            "https://publisher.example/article",
+            .Script,
+            true,
+        )
+        assert !clean.is_blocked()
+    }
+
+    assert !restored.check_request(
+        "https://adnet-777.invalid/safe.js",
+        "https://publisher.example/article",
+        .Script,
+        true,
+    ).is_blocked()
+}

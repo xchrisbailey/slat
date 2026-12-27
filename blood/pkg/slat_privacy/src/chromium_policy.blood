@@ -1,0 +1,97 @@
+namespace slat_privacy
+
+/// Typed Chromium `RequestContext` preference value.
+@derive(Eq, Show)
+pub enum PrefValue {
+    Bool(bool),
+    Int(i32),
+    Str(str),
+}
+
+/// Exact 34 Chromium 158 features passed to `--disable-features=...`.
+///
+/// Intentionally omits `PrivateStateTokens` so Turnstile verification continues working.
+pub const DISABLED_CHROMIUM_FEATURES: [str; 34] = [
+    "MediaRouter",
+    "DialMediaRouteProvider",
+    "CastMediaRouteProvider",
+    "WebRtcHideLocalIpsWithMdns",
+    "ConnectionAllowlists",
+    "AutofillServerCommunication",
+    "NetworkTimeServiceQuerying",
+    "AimEnabled",
+    "SafeBrowsingHashPrefixRealTimeLookups",
+    "ExtensionTelemetry",
+    "PasswordLeakDetection",
+    "AutofillEnableAccountWalletStorage",
+    "BrowsingTopics",
+    "Fledge",
+    "AdInterestGroupAPI",
+    "ConversionMeasurement",
+    "SharedStorageAPI",
+    "WebPayments",
+    "ServiceWorkerPaymentApps",
+    "TranslationAPI",
+    "LanguageDetectionAPI",
+    "OptimizationHints",
+    "OptimizationHintsFetching",
+    "OnDeviceModelService",
+    "OptimizationGuideModelExecution",
+    "Translate",
+    "FencedFrames",
+    "FedCmDelegation",
+    "FedCmMultipleIdentityProviders",
+    "AIPromptAPI",
+    "AISummarizationAPI",
+    "AIWriterAPI",
+    "AIRewriterAPI",
+    "AIProofreadingAPI",
+]
+
+/// Exact 23 `RequestContext` service lockdown preferences applied on browser context init.
+pub const LOCK_CHROME_SERVICE_PREFS: [(str, PrefValue); 23] = [
+    ("safebrowsing.enabled", .Bool(false)),
+    ("safebrowsing.enhanced", .Bool(false)),
+    ("safebrowsing.scout_reporting_enabled", .Bool(false)),
+    ("safebrowsing.extended_reporting_opt_in_allowed", .Bool(false)),
+    ("signin.allowed", .Bool(false)),
+    ("credentials_enable_service", .Bool(false)),
+    ("profile.password_manager_leak_detection", .Bool(false)),
+    ("autofill.enabled", .Bool(false)),
+    ("autofill.profile_enabled", .Bool(false)),
+    ("autofill.credit_card_enabled", .Bool(false)),
+    ("payments.can_make_payment_enabled", .Bool(false)),
+    ("privacy_sandbox.apis_enabled", .Bool(false)),
+    ("privacy_sandbox.apis_enabled_v2", .Bool(false)),
+    ("privacy_sandbox.m1.topics_enabled", .Bool(false)),
+    ("privacy_sandbox.m1.fledge_enabled", .Bool(false)),
+    ("privacy_sandbox.m1.ad_measurement_enabled", .Bool(false)),
+    ("privacy_sandbox.first_party_sets_enabled", .Bool(false)),
+    ("translate.enabled", .Bool(false)),
+    ("search.suggest_enabled", .Bool(false)),
+    ("url_keyed_anonymized_data_collection.enabled", .Bool(false)),
+    ("dns_prefetching.enabled", .Bool(false)),
+    ("net.network_prediction_options", .Int(2i32)),
+    ("webrtc.ip_handling_policy", .Str("disable_non_proxied_udp")),
+]
+
+/// Third-party cookie blocking preferences applied to the shared Chromium `RequestContext`.
+pub const THIRD_PARTY_COOKIE_PREFS: [(str, PrefValue); 2] = [
+    ("profile.cookie_controls_mode", .Int(1i32)),
+    ("profile.block_third_party_cookies", .Bool(true)),
+]
+
+/// Global Privacy Control header injected at the request layer.
+pub const SEC_GPC_HEADER: (str, str) = ("Sec-GPC", "1")
+
+/// Returns the comma-separated value for Chromium's `--disable-features` switch.
+pub fn disable_features_switch_value() -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    for i in 0..34u64 {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(DISABLED_CHROMIUM_FEATURES[i])
+    }
+    out.to_str() ?? ""
+}
