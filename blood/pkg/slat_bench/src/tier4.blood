@@ -484,7 +484,7 @@ pub fn run_tier4(
                     let wait_until = std.sys.Clock.now() + 20000000000u64
                     while std.sys.Clock.now() < wait_until && done_ms.is_none() {
                         for ev in host.drain_events() {
-                            match move ev {
+                            match ev {
                                 .SlatMeta { slat_id, title, is_loading, .. } => {
                                     if slat_id == sid && title == "Slat Bench Heavy Done" && !is_loading {
                                         done_ms = .Some((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
@@ -769,7 +769,7 @@ pub fn run_tier4(
                 let wait_until = std.sys.Clock.now() + 25000000000u64
                 while std.sys.Clock.now() < wait_until && recovered_ms.is_none() {
                     for ev in host.drain_events() {
-                        match move ev {
+                        match ev {
                             .SlatCrashed { .. } => saw_crashed = true
                             .Ready { .. } => {
                                 if saw_crashed {
