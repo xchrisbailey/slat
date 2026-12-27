@@ -1,0 +1,752 @@
+namespace slat_deadbolt
+
+// --- Types & Redaction & Zeroize Tests ---
+
+test "maps daemon status to vault status" {
+    assert PROTOCOL_VERSION == 48u32
+
+    let ready = DaemonStatus {
+        pid: 4242u32,
+        version: "0.1.0",
+        protocol: PROTOCOL_VERSION,
+        initialized: true,
+        unlocked: true,
+        touch_id_ready: false,
+        quick_unlock_ready: false,
+    }
+    assert VaultStatus.from_daemon_status(ready) == .Ready
+
+    let locked_touch = DaemonStatus { unlocked: false, touch_id_ready: true, ..ready.clone() }
+    assert VaultStatus.from_daemon_status(locked_touch) == .Locked { touch_id_ready: true }
+
+    let locked_quick = DaemonStatus { unlocked: false, quick_unlock_ready: true, ..ready.clone() }
+    assert VaultStatus.from_daemon_status(locked_quick) == .Locked { touch_id_ready: true }
+
+    let locked_passphrase = DaemonStatus { unlocked: false, ..ready.clone() }
+    assert VaultStatus.from_daemon_status(locked_passphrase) == .Locked { touch_id_ready: false }
+
+    let uninitialized = DaemonStatus { initialized: false, unlocked: false, touch_id_ready: true, ..ready.clone() }
+    assert VaultStatus.from_daemon_status(uninitialized) == .Locked { touch_id_ready: false }
+
+    let mismatch = DaemonStatus { protocol: PROTOCOL_VERSION + 1u32, ..ready.clone() }
+    assert VaultStatus.from_daemon_status(mismatch) == .ProtocolMismatch {
+        expected: PROTOCOL_VERSION,
+        found: PROTOCOL_VERSION + 1u32,
+    }
+}
+
+test "fill values and generated password redact show and zeroize" {
+    let values = FillValues {
+        username: .Some("alex@example.com"),
+        password: .Some("super-secret-pw"),
+        otp: .Some("123456"),
+    }
+    let shown = "${values}"
+    assert shown.contains("alex@example.com")
+    assert !shown.contains("super-secret-pw")
+    assert !shown.contains("123456")
+    assert shown.contains("<redacted>")
+
+    values.zeroize()
+    assert values.username == .None
+    assert values.password == .None
+    assert values.otp == .None
+
+    let gen_pw = GeneratedPassword {
+        id: "gen-1",
+        password: "generated-secret",
+    }
+    let gen_shown = "${gen_pw}"
+    assert gen_shown.contains("gen-1")
+    assert !gen_shown.contains("generated-secret")
+    assert gen_shown.contains("<redacted>")
+
+    gen_pw.zeroize()
+    assert gen_pw.password.is_empty()
+
+    let secret_buf = std.bytes.Bytes.with_capacity(16u64)
+    secret_buf.push_str("top-secret")
+    zeroize_bytes(mut secret_buf)
+    assert secret_buf.is_empty()
+}
+
+test "login ref parsing validates strict 64:32 lowercase hex" {
+    let vault = format_hex_padded(0xdeadbeefu64, 64u64)
+    let item = format_hex_padded(1u64, 32u64)
+    let canonical = "${vault}:${item}"
+    let parsed = LoginRef.parse(canonical)?
+    assert parsed.vault == vault
+    assert parsed.item == item
+    assert parsed.to_canonical() == canonical
+
+    assert (try { LoginRef.parse("short:ref")? }) is .Err(.InvalidLoginRef { .. })
+    assert (try { LoginRef.parse("no-colon")? }) is .Err(.InvalidLoginRef { .. })
+    let upper_item = "0000000000000000000000000000000A"
+    assert (try { LoginRef.parse("${vault}:${upper_item}")? }) is .Err(.InvalidLoginRef { .. })
+}
+
+// --- Origin Eligibility Tests (all 14 allowed + all 28 rejected cases from Rust) ---
+
+test "allows https and local http origins" {
+    let allowed: Vec<(str, str)> = [
+        ("https://example.com", "https://example.com"),
+        ("https://GitHub.com/login", "https://github.com"),
+        ("https://app.example.com:8443", "https://app.example.com:8443"),
+        ("https://localhost:3000", "https://localhost:3000"),
+        ("https://127.0.0.1:8443", "https://127.0.0.1:8443"),
+        ("https://[::1]:8443", "https://[::1]:8443"),
+        ("http://localhost", "http://localhost"),
+        ("http://localhost:3000", "http://localhost:3000"),
+        ("http://127.0.0.1", "http://127.0.0.1"),
+        ("http://127.0.0.1:8080/callback", "http://127.0.0.1:8080"),
+        ("http://app.localhost", "http://app.localhost"),
+        ("http://sub.app.localhost:5173", "http://sub.app.localhost:5173"),
+        ("http://app.test", "http://app.test"),
+        ("http://api.app.test:4000", "http://api.app.test:4000"),
+    ]
+    assert allowed.len() == 14u64
+    for (input, expected) in allowed {
+        assert is_eligible_origin(input)
+        assert normalize_eligible_origin(input)? == expected
+    }
+}
+
+test "rejects insecure opaque and invalid origins" {
+    let rejected: Vec<str> = [
+        "",
+        "   ",
+        "null",
+        "NULL",
+        "http://example.com",
+        "http://example.com:8080",
+        "http://localhost.evil.com",
+        "http://test.example.com",
+        "http://127.0.0.1.evil.com",
+        "http://127.0.0.2",
+        "http://0.0.0.0",
+        "http://[::1]:8080",
+        "http://test",
+        "http://.test",
+        "http://.localhost",
+        "file:///etc/passwd",
+        "file://localhost/Users/test/index.html",
+        "data:text/html,<h1>hi</h1>",
+        "about:blank",
+        "javascript:alert(1)",
+        "blob:https://example.com/1234",
+        "ws://localhost:8080",
+        "ftp://example.com",
+        "https://",
+        "https://.",
+        "https://user:pass@example.com",
+        "https://exa mple.com",
+        "not a url",
+    ]
+    assert rejected.len() == 28u64
+    for input in rejected {
+        assert !is_eligible_origin(input)
+        let res = try { normalize_eligible_origin(input)? }
+        assert res == .Err(.IneligibleOrigin { origin: input.clone() })
+    }
+}
+
+// --- MockDeadboltBackend Tests ---
+
+priv fn sample_ref(n: u64) -> str {
+    let v = format_hex_padded(0xdeadbeefu64, 64u64)
+    let i = format_hex_padded(n, 32u64)
+    "${v}:${i}"
+}
+
+test "mock unlock uses biometric when touch_id_ready and app_activate otherwise" {
+    let mock = MockDeadboltBackend.new(.Locked { touch_id_ready: true })
+    defer MockDeadboltBackend.close(move mock)
+
+    assert mock.status() == .Locked { touch_id_ready: true }
+    let seq0 = mock.status_seq()
+
+    let outcome = mock.unlock()?
+    assert outcome == .Unlocked
+    assert mock.status() == .Ready
+    assert mock.status_seq() > seq0
+    assert mock.unlock_calls() == [.Biometric]
+
+    // Cancelled Touch ID keeps vault locked and returns Cancelled.
+    mock.set_status(.Locked { touch_id_ready: true })
+    mock.set_unlock_behavior(.Cancel)
+    assert (try { mock.unlock()? }) == .Err(.Cancelled)
+    assert mock.status() == .Locked { touch_id_ready: true }
+
+    // Without Touch ID ready, unlock activates Deadbolt's own window.
+    mock.set_unlock_behavior(.Succeed)
+    mock.set_status(.Locked { touch_id_ready: false })
+    let act = mock.unlock()?
+    assert act == .AppActivated { app_running: true }
+    assert mock.unlock_calls() == [.Biometric, .Biometric, .AppActivate]
+
+    // NotRunning and ProtocolMismatch surface directly.
+    mock.set_status(.NotRunning)
+    assert (try { mock.unlock()? }) == .Err(.NotRunning)
+
+    mock.set_status(.ProtocolMismatch { expected: 48u32, found: 46u32 })
+    assert (try { mock.unlock()? }) == .Err(.ProtocolMismatch { expected: 48u32, found: 46u32 })
+}
+
+test "mock end to end list fill generate check and save flows" {
+    let mock = MockDeadboltBackend.ready()
+    defer MockDeadboltBackend.close(move mock)
+
+    let ref1 = sample_ref(1u64)
+    mock.seed_login(
+        MockLogin {
+            login_ref: ref1.clone(),
+            title: "GitHub",
+            urls: ["https://github.com/login"],
+            username: .Some("octocat"),
+            password: .Some("old-password"),
+        }.with_otp("654321"),
+    )
+
+    // Origin guard enforced on MockDeadboltBackend.
+    assert (try { mock.list_logins("http://example.com")? })
+        == .Err(.IneligibleOrigin { origin: "http://example.com" })
+
+    // List & fill across subdomain.
+    let logins = mock.list_logins("https://github.com")?
+    assert logins.len() == 1u64
+    assert logins[0u64].login_ref == ref1
+    assert logins[0u64].has_password
+    assert logins[0u64].has_otp
+
+    let filled = mock.fill_login("https://gist.github.com", ref1)?
+    assert filled.username == .Some("octocat")
+    assert filled.password == .Some("old-password")
+    assert filled.otp == .Some("654321")
+
+    // Generate + keep / drop lifecycle.
+    let gen1 = mock.generate_password("https://github.com", GenerateRules {})?
+    assert mock.has_generated_candidate(gen1.id)
+    mock.keep_generated_password("https://github.com", gen1.id)?
+    assert mock.kept_generated_ids() == [gen1.id.clone()]
+
+    let gen2 = mock.generate_password("https://github.com", GenerateRules {})?
+    mock.drop_generated_password("https://github.com", gen2.id)?
+    assert !mock.has_generated_candidate(gen2.id)
+
+    // Submit check: Match, Changed, New, Ignored.
+    assert mock.check_submitted("https://github.com", .Some("octocat"), "old-password")? == .Match
+    assert mock.check_submitted("https://github.com", .Some("octocat"), gen1.password)? == .Changed { login_ref: ref1.clone() }
+    assert mock.check_submitted("https://github.com", .Some("newuser"), "pw-123")? == .New
+    assert mock.check_submitted("https://github.com", .Some("octocat"), "")? == .Ignored
+
+    // Save updated password -> Match on next check.
+    let updated = mock.save_login(SaveLoginParams {
+        origin: "https://github.com",
+        login_ref: .Some(ref1.clone()),
+        title: "GitHub",
+        url: "https://github.com/login",
+        username: "octocat",
+        password: gen1.password.clone(),
+    })?
+    assert updated.login_ref == ref1
+    assert !updated.created
+    assert mock.check_submitted("https://github.com", .Some("octocat"), gen1.password)? == .Match
+
+    // Save new login on local dev origin.
+    let created = mock.save_login(SaveLoginParams {
+        origin: "http://app.test:3000",
+        login_ref: .None,
+        title: "Local App",
+        url: "http://app.test:3000/login",
+        username: "dev",
+        password: "local-pw",
+    })?
+    assert created.created
+    let local_logins = mock.list_logins("http://app.test:3000")?
+    assert local_logins.len() == 1u64
+    assert local_logins[0u64].login_ref == created.login_ref
+}
+
+test "mock passkey create list exclude and get flows" {
+    let mock = MockDeadboltBackend.ready()
+    defer MockDeadboltBackend.close(move mock)
+
+    let created = mock.create_passkey(PasskeyCreateParams {
+        origin: "https://app.example.com",
+        rp_id: .Some("example.com"),
+        challenge: "Y2hhbGxlbmdl",
+        user_id: "dXNlci0x",
+        user_name: "octocat",
+        user_display_name: "The Octocat",
+        exclude: [],
+        verify: .Required,
+    })?
+    assert created.verified
+
+    let listed = mock.list_passkeys("https://login.example.com", .Some("example.com"))?
+    assert listed.rp_id == "example.com"
+    assert listed.passkeys.len() == 1u64
+    assert listed.passkeys[0u64].credential_id == created.credential_id
+
+    let excluded = try {
+        mock.create_passkey(PasskeyCreateParams {
+            origin: "https://app.example.com",
+            rp_id: .Some("example.com"),
+            challenge: "Y2hhbGxlbmdl",
+            user_id: "dXNlci0y",
+            user_name: "other",
+            user_display_name: "Other",
+            exclude: [created.credential_id.clone()],
+            verify: .Preferred,
+        })?
+    }
+    assert excluded == .Err(.AlreadyExists)
+
+    let assertion = mock.get_passkey(PasskeyGetParams {
+        origin: "https://app.example.com",
+        rp_id: .Some("example.com"),
+        passkey_ref: created.passkey_ref,
+        challenge: "Y2hhbGxlbmdl",
+        verify: .Required,
+    })?
+    assert assertion.credential_id == created.credential_id
+    assert assertion.user_handle == "dXNlci0x"
+    assert assertion.verified
+}
+
+// --- Live AF_UNIX v=48 Daemon Server Tests ---
+
+test "discover paths prefers DEADBOLT_HOME and macOS Application Support" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        std.sys.Env.Test.unset("DEADBOLT_HOME")
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+
+        let default_paths = DeadboltPaths.discover()
+        assert default_paths.socket == "/Users/tester/Library/Application Support/deadbolt/daemon.sock"
+
+        std.sys.Env.Test.set("DEADBOLT_HOME", "/custom/vault")
+        let custom_paths = DeadboltPaths.discover()
+        assert custom_paths.socket == "/custom/vault/daemon.sock"
+        assert custom_paths.data == "/custom/vault"
+    }
+}
+
+test "live backend reports not running when socket absent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "db-nr")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock = dir.join("daemon.sock")?
+        let backend = LiveDeadboltBackend.connect(DeadboltPaths.from_socket(sock))
+        defer LiveDeadboltBackend.close(move backend)
+
+        assert backend.status() == .NotRunning
+        assert (try { backend.list_logins("https://example.com")? }) == .Err(.NotRunning)
+    }
+}
+
+priv struct FakeDaemonState {
+    pub protocol: u32
+    pub unlocked: bool
+    pub touch_id_ready: bool
+    pub commands: Vec<str> = []
+}
+
+priv fn build_fake_status_reply(st: FakeDaemonState) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("type", "ok")
+    w.key("reply")
+    w.begin_object()
+    w.field_str("reply", "status")
+    w.field_u64("pid", std.os.current_pid().to_u64())
+    w.field_str("version", "0.1.0")
+    w.field_u64("protocol", st.protocol.to_u64())
+    w.field_bool("initialized", true)
+    w.field_bool("unlocked", st.unlocked)
+    w.field_bool("touch_id_ready", st.touch_id_ready)
+    w.field_bool("quick_unlock_ready", false)
+    w.end_object()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn handle_fake_daemon_conn(
+    fd: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<FakeDaemonState>>,
+    vault_hex: str,
+    item_hex: str,
+) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let line_res = try { read_ndjson_line(fd, mut buf)? }
+    let .Ok(.Some(line)) = line_res else { return }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = parsed else { return }
+    let v = json_u32(req, "v") ?? 0u32
+    let cmd = json_str(req, "cmd") ?? ""
+    if v != PROTOCOL_VERSION {
+        let err_line = "{\"type\":\"error\",\"code\":\"version\",\"message\":\"bad version\"}\n"
+        let b: [u8] = err_line
+        let _ = try { std.sys.Net.send(fd, b)? }
+        return
+    }
+
+    let response = std.sync.Shared.with_mutex(state) { mut st =>
+        st.commands.push(cmd.clone())
+        if cmd == "status" {
+            return build_fake_status_reply(st)
+        }
+        if cmd == "unlock-biometric" {
+            st.unlocked = true
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"done\"}}\n"
+        }
+        if cmd == "app-activate" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"activated\"}}\n"
+        }
+        if cmd == "site-logins" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-logins\",\"site\":\"example.com\",\"logins\":[{\"login\":{\"vault\":\"${vault_hex}\",\"item\":\"${item_hex}\"},\"vault\":\"Personal\",\"title\":\"Example\",\"username\":\"alice\",\"has_password\":true,\"has_otp\":true,\"urls\":[\"https://example.com\"]}]}}\n"
+        }
+        if cmd == "site-fill" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-fill\",\"values\":{\"username\":\"alice\",\"password\":\"hunter2\",\"totp\":\"123456\"}}}\n"
+        }
+        if cmd == "site-generate" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-generated\",\"password\":\"GenPass!1234567890\",\"id\":\"cand-1\"}}\n"
+        }
+        if cmd == "site-generate-keep" || cmd == "site-generate-drop" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"done\"}}\n"
+        }
+        if cmd == "site-check" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-check\",\"status\":\"update\",\"matches\":[{\"vault\":\"${vault_hex}\",\"item\":\"${item_hex}\"}]}}\n"
+        }
+        if cmd == "site-save" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-saved\",\"login\":{\"vault\":\"${vault_hex}\",\"item\":\"${item_hex}\"},\"created\":false}}\n"
+        }
+        if cmd == "passkey-list" {
+            let rp = json_str(req, "rp_id") ?? "example.com"
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"passkeys\",\"rp_id\":\"${rp}\",\"passkeys\":[{\"passkey\":{\"vault\":\"${vault_hex}\",\"item\":\"${item_hex}\"},\"vault\":\"Personal\",\"credential_id\":\"cred-1\",\"username\":\"alice\",\"created\":\"2026-12-20\"}],\"can_verify\":true,\"can_verify_passphrase\":false}}\n"
+        }
+        if cmd == "passkey-create" {
+            let is_dup = if req.get_view("exclude") is .Some(ex_arr) {
+                let found = false
+                if ex_arr.is_array() {
+                    for i in 0u64..ex_arr.len() {
+                        if ex_arr.at_view(i) is .Some(ev) {
+                            if ev.as_str() == .Some("cred-dup") {
+                                found = true
+                            }
+                        }
+                    }
+                }
+                found
+            } else {
+                false
+            }
+            if is_dup {
+                return "{\"type\":\"error\",\"code\":\"exists\",\"message\":\"passkey already excluded\"}\n"
+            }
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"passkey-created\",\"passkey\":{\"vault\":\"${vault_hex}\",\"item\":\"${item_hex}\"},\"credential_id\":\"cred-new\",\"client_data_json\":\"eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0\",\"attestation_object\":\"o2NmbXRkbm9uZQ\",\"authenticator_data\":\"AQIDBA\",\"public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\",\"verified\":true}}\n"
+        }
+        if cmd == "passkey-get" {
+            return "{\"type\":\"ok\",\"reply\":{\"reply\":\"passkey-assertion\",\"credential_id\":\"cred-1\",\"client_data_json\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0\",\"authenticator_data\":\"AQIDBA\",\"signature\":\"MEUCIQ\",\"user_handle\":\"dXNlci0x\",\"verified\":true}}\n"
+        }
+        "{\"type\":\"error\",\"code\":\"failed\",\"message\":\"unsupported\"}\n"
+    }
+    let out_bytes: [u8] = response
+    let _ = try { std.sys.Net.send(fd, out_bytes)? }
+}
+
+test "live backend detects protocol mismatch over unix socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "db-mm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock = dir.join("d.sock")?
+        let listener = std.sys.Unix.listen(sock, 8i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let state = std.sync.Shared.new_mutex(FakeDaemonState {
+            protocol: PROTOCOL_VERSION + 2u32,
+            unlocked: true,
+            touch_id_ready: false,
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        let client_sock = sock.clone()
+        let v_hex = format_hex_padded(0xaaaau64, 64u64)
+        let i_hex = format_hex_padded(0xbbbbu64, 32u64)
+
+        scope {
+            let client_task = fork {
+                let backend = LiveDeadboltBackend.connect(DeadboltPaths.from_socket(client_sock))
+                defer LiveDeadboltBackend.close(move backend)
+                assert backend.status() == .ProtocolMismatch {
+                    expected: PROTOCOL_VERSION,
+                    found: PROTOCOL_VERSION + 2u32,
+                }
+            }
+
+            let srv_res = try {
+                let conn = std.sys.Unix.accept(listener)?
+                handle_fake_daemon_conn(conn, state, v_hex, i_hex)
+                std.sys.Net.close_quiet(move conn)
+            }
+            match srv_res {
+                .Ok(()) => { std.tasks.Task.join_ok(move client_task) },
+                .Err(e) => { std.tasks.Task.cancel(move client_task); fail e },
+            }
+        }
+    }
+}
+
+priv fn signal_e2e_done(
+    move client_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_sock: str,
+) needs { std.sys.Unix, std.sys.Net } {
+    client_done.with { a => a.store(true, .Release) }
+    std.sync.Shared.release_atomic(move client_done)
+    match try { std.sys.Unix.connect(wake_sock)? } {
+        .Ok(wfd) => std.sys.Net.close_quiet(move wfd),
+        .Err(_) => {},
+    }
+}
+
+test "live backend end to end v48 unix daemon autofill and passkeys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "db-e2e")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock = dir.join("d.sock")?
+        let listener = std.sys.Unix.listen(sock, 32i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let state = std.sync.Shared.new_mutex(FakeDaemonState {
+            protocol: PROTOCOL_VERSION,
+            unlocked: false,
+            touch_id_ready: true,
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        let done_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move done_flag)
+
+        let client_sock = sock.clone()
+        let wake_sock = sock.clone()
+        let v_hex = format_hex_padded(0xaaaau64, 64u64)
+        let i_hex = format_hex_padded(0xbbbbu64, 32u64)
+        let expected_ref = "${v_hex}:${i_hex}"
+
+        scope {
+            let client_task = fork {
+                let client_state = std.sync.Shared.share(state)
+                let client_done = std.sync.Shared.share(done_flag)
+                defer std.sync.Shared.release_mutex(move client_state)
+                defer signal_e2e_done(move client_done, wake_sock)
+
+                let backend = DeadboltBackend.from_live(
+                    LiveDeadboltBackend.connect(DeadboltPaths.from_socket(client_sock))
+                )
+                defer DeadboltBackend.close(move backend)
+
+                assert backend.status() == .Locked { touch_id_ready: true }
+
+                // Unlock with touch_id_ready == true invokes unlock-biometric.
+                assert backend.unlock()? == .Unlocked
+                assert backend.status() == .Ready
+
+                // Simulate vault re-locking without Touch ID, then unlock -> app-activate.
+                std.sync.Shared.with_mutex(client_state) { mut st =>
+                    st.unlocked = false
+                    st.touch_id_ready = false
+                }
+                assert backend.unlock()? == .AppActivated { app_running: true }
+
+                // Re-unlock for autofill & passkeys.
+                std.sync.Shared.with_mutex(client_state) { mut st =>
+                    st.unlocked = true
+                    st.touch_id_ready = true
+                }
+
+                let logins = backend.list_logins("https://example.com")?
+                assert logins.len() == 1u64
+                assert logins[0u64].login_ref == expected_ref
+
+                let filled = backend.fill_login("https://example.com", expected_ref)?
+                assert filled.username == .Some("alice")
+                assert filled.password == .Some("hunter2")
+                assert filled.otp == .Some("123456")
+
+                let gen_pw = backend.generate_password("https://example.com", GenerateRules {})?
+                assert gen_pw.id == "cand-1"
+                backend.keep_generated_password("https://example.com", gen_pw.id)?
+                backend.drop_generated_password("https://example.com", gen_pw.id)?
+
+                let check = backend.check_submitted("https://example.com", .Some("alice"), "new-pw")?
+                assert check == .Changed { login_ref: expected_ref.clone() }
+
+                let saved = backend.save_login(SaveLoginParams {
+                    origin: "https://example.com",
+                    login_ref: .Some(expected_ref.clone()),
+                    title: "Example",
+                    url: "https://example.com/login",
+                    username: "alice",
+                    password: "new-pw",
+                })?
+                assert saved.login_ref == expected_ref
+                assert !saved.created
+
+                // Passkeys: list, create, duplicate error, get assertion.
+                let pk_list = backend.list_passkeys("https://example.com", .Some("example.com"))?
+                assert pk_list.rp_id == "example.com"
+                assert pk_list.can_verify
+                assert pk_list.passkeys.len() == 1u64
+
+                let pk_created = backend.create_passkey(PasskeyCreateParams {
+                    origin: "https://example.com",
+                    rp_id: .Some("example.com"),
+                    challenge: "Y2hhbGxlbmdl",
+                    user_id: "dXNlci0x",
+                    user_name: "alice",
+                    user_display_name: "Alice",
+                    exclude: [],
+                    verify: .Required,
+                })?
+                assert pk_created.credential_id == "cred-new"
+                assert pk_created.verified
+
+                let pk_dup = try {
+                    backend.create_passkey(PasskeyCreateParams {
+                        origin: "https://example.com",
+                        rp_id: .Some("example.com"),
+                        challenge: "Y2hhbGxlbmdl",
+                        user_id: "dXNlci0x",
+                        user_name: "alice",
+                        user_display_name: "Alice",
+                        exclude: ["cred-dup"],
+                        verify: .Preferred,
+                    })?
+                }
+                assert pk_dup == .Err(.AlreadyExists)
+
+                let pk_assert = backend.get_passkey(PasskeyGetParams {
+                    origin: "https://example.com",
+                    rp_id: .Some("example.com"),
+                    passkey_ref: pk_list.passkeys[0u64].passkey_ref.clone(),
+                    challenge: "Y2hhbGxlbmdl",
+                    verify: .Required,
+                })?
+                assert pk_assert.credential_id == "cred-1"
+                assert pk_assert.user_handle == "dXNlci0x"
+                assert pk_assert.verified
+            }
+
+            let srv_res = try {
+                while !(done_flag.with { a => a.load(.Acquire) }) {
+                    let conn = std.sys.Unix.accept(listener)?
+                    if (done_flag.with { a => a.load(.Acquire) }) {
+                        std.sys.Net.close_quiet(move conn)
+                        break
+                    }
+                    handle_fake_daemon_conn(conn, state, v_hex, i_hex)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            match srv_res {
+                .Ok(()) => { std.tasks.Task.join(move client_task)? },
+                .Err(e) => { std.tasks.Task.cancel(move client_task); fail e },
+            }
+        }
+
+        let cmds = std.sync.Shared.with_mutex(state) { mut st => st.commands.clone() }
+        assert vec_contains_str(cmds, "unlock-biometric")
+        assert vec_contains_str(cmds, "app-activate")
+        assert vec_contains_str(cmds, "site-logins")
+        assert vec_contains_str(cmds, "site-fill")
+        assert vec_contains_str(cmds, "site-generate")
+        assert vec_contains_str(cmds, "site-generate-keep")
+        assert vec_contains_str(cmds, "site-generate-drop")
+        assert vec_contains_str(cmds, "site-check")
+        assert vec_contains_str(cmds, "site-save")
+        assert vec_contains_str(cmds, "passkey-list")
+        assert vec_contains_str(cmds, "passkey-create")
+        assert vec_contains_str(cmds, "passkey-get")
+    }
+}
+
+test "live backend background watch stream tracks locked unlocked stopping transitions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "db-w")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock = dir.join("d.sock")?
+        let listener = std.sys.Unix.listen(sock, 16i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let state = std.sync.Shared.new_mutex(FakeDaemonState {
+            protocol: PROTOCOL_VERSION,
+            unlocked: false,
+            touch_id_ready: true,
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        let v_hex = format_hex_padded(0x1111u64, 64u64)
+        let i_hex = format_hex_padded(0x2222u64, 32u64)
+
+        let backend = LiveDeadboltBackend.spawn(DeadboltPaths.from_socket(sock))
+        defer LiveDeadboltBackend.close(move backend)
+
+        let watch_shared = backend.watch_state()
+        defer release_watch_state(move watch_shared)
+
+        scope {
+            let watch_task = fork {
+                let w = std.sync.Shared.share(watch_shared)
+                defer release_watch_state(move w)
+                run_deadbolt_watch_loop(w)
+            }
+
+            let srv_res = try {
+                // 1. Watcher connects and sends `{"v":48,"cmd":"watch","app":false}`.
+                let watch_conn = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move watch_conn)
+                let wbuf = std.bytes.Bytes.with_capacity(256u64)
+                let wline = try { read_ndjson_line(watch_conn, mut wbuf)? }
+                assert wline == .Ok(.Some("{\"v\":48,\"cmd\":\"watch\",\"app\":false}"))
+
+                // Send `watching` -> watcher probes status on a new connection -> Locked(touch_id_ready: true).
+                let watching_msg: [u8] = "{\"type\":\"change\",\"change\":\"watching\"}\n"
+                std.sys.Net.send(watch_conn, watching_msg)?
+                let probe1 = std.sys.Unix.accept(listener)?
+                handle_fake_daemon_conn(probe1, state, v_hex, i_hex)
+                std.sys.Net.close_quiet(move probe1)
+
+                assert backend.recv_status_timeout(2_000_000_000u64) == .Some(.Locked { touch_id_ready: true })
+                assert backend.status() == .Locked { touch_id_ready: true }
+
+                // 2. Daemon unlocks and streams `unlocked` -> watcher re-probes -> Ready.
+                std.sync.Shared.with_mutex(state) { mut st => st.unlocked = true }
+                let unlocked_msg: [u8] = "{\"type\":\"change\",\"change\":\"unlocked\"}\n"
+                std.sys.Net.send(watch_conn, unlocked_msg)?
+                let probe2 = std.sys.Unix.accept(listener)?
+                handle_fake_daemon_conn(probe2, state, v_hex, i_hex)
+                std.sys.Net.close_quiet(move probe2)
+
+                assert backend.recv_status_timeout(2_000_000_000u64) == .Some(.Ready)
+                assert backend.status() == .Ready
+
+                // 3. Daemon streams `stopping` -> NotRunning; stop watcher cleanly.
+                let stopping_msg: [u8] = "{\"type\":\"change\",\"change\":\"stopping\"}\n"
+                std.sys.Net.send(watch_conn, stopping_msg)?
+
+                assert backend.recv_status_timeout(2_000_000_000u64) == .Some(.NotRunning)
+                assert backend.status() == .NotRunning
+                backend.stop()
+            }
+            match srv_res {
+                .Ok(()) => { std.tasks.Task.join_ok(move watch_task) },
+                .Err(e) => { backend.stop(); std.tasks.Task.cancel(move watch_task); fail e },
+            }
+        }
+    }
+}

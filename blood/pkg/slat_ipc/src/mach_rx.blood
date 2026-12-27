@@ -1,0 +1,252 @@
+namespace slat_ipc
+
+/// Mach message ID for incoming `IOSurface` frame descriptors (`'SLAT'`).
+pub const FRAME_MSG_ID: i32 = 1397506388i32 // 0x534C_4154
+
+/// Maximum Mach bootstrap service name length (`BOOTSTRAP_MAX_NAME_LEN`).
+pub const BOOTSTRAP_MAX_NAME_LEN: u64 = 128u64
+
+/// C ABI struct matching `slat_mach_frame_t` in `native/slat_mach.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct RawMachFrame {
+    pub surface_ref: u64 = 0u64
+    pub slat_id: u64 = 0u64
+    pub frame_id: u64 = 0u64
+    pub revision: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub scale_x100: u32 = 0u32
+    pub _pad: u32 = 0u32
+}
+
+/// Thin C23 FFI bridge to macOS Mach IPC + `IOSurface` frameworks.
+pub shareable extern service SlatMachSys {
+    fn pipe_open(
+        wakeup_write_fd: i32,
+        mut out_name: [u8],
+        @ptr mut out_name_len: [u64],
+        @ptr mut out_kr: [i32],
+    ) -> u64 = "slat_mach_pipe_open"
+
+    fn pipe_close(handle: u64) = "slat_mach_pipe_close"
+    fn pipe_register_slat(handle: u64, slat_id: u64) -> i32 = "slat_mach_pipe_register_slat"
+    fn pipe_unregister_slat(handle: u64, slat_id: u64) -> i32 = "slat_mach_pipe_unregister_slat"
+    fn pipe_has_slat(handle: u64, slat_id: u64) -> i32 = "slat_mach_pipe_has_slat"
+    fn pipe_take_latest(handle: u64, slat_id: u64, mut out_frame: RawMachFrame) -> i32 = "slat_mach_pipe_take_latest"
+    fn pipe_revision(handle: u64, slat_id: u64) -> u64 = "slat_mach_pipe_revision"
+
+    fn surface_release(surface_ref: u64) = "slat_mach_surface_release"
+    fn surface_width(surface_ref: u64) -> u32 = "slat_mach_surface_width"
+    fn surface_height(surface_ref: u64) -> u32 = "slat_mach_surface_height"
+
+    fn tx_connect(service_name: [u8], @ptr mut out_kr: [i32]) -> u64 = "slat_mach_tx_connect"
+    fn tx_send_iosurface(
+        tx_handle: u64,
+        surface_ref: u64,
+        slat_id: u64,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        scale_x100: u32,
+        @ptr mut out_kr: [i32],
+    ) -> i32 = "slat_mach_tx_send_iosurface"
+    fn tx_close(tx_handle: u64) = "slat_mach_tx_close"
+
+    fn test_create_iosurface(width: i32, height: i32) -> u64 = "slat_mach_test_create_iosurface"
+}
+
+/// Errors produced by Mach port setup, bootstrap registration, or frame transmission.
+@derive(Eq, Show)
+pub enum MachPipeError {
+    ServiceNameTooLong { len: u64 },
+    InvalidServiceName,
+    MachCall { op: str, kr: i32 },
+    NullSurface,
+    IoSurfaceMachPortFailed,
+}
+
+/// Owned `+1` retained macOS `IOSurfaceRef` received from `MachSurfacePipe`.
+/// Linear so forgetting `release` is a compile-time error.
+pub linear struct ReceivedSurfaceFrame {
+    pub surface_ref: u64
+    pub slat_id: slat_core.SlatId
+    pub frame_id: u64
+    pub revision: u64
+    pub width: u32
+    pub height: u32
+    pub scale_x100: u32
+}
+
+/// Queries the actual `IOSurfaceGetWidth` of the retained surface.
+pub fn ReceivedSurfaceFrame.surface_width(f: ReceivedSurfaceFrame) -> u32 needs { SlatMachSys } {
+    SlatMachSys.surface_width(f.surface_ref)
+}
+
+/// Queries the actual `IOSurfaceGetHeight` of the retained surface.
+pub fn ReceivedSurfaceFrame.surface_height(f: ReceivedSurfaceFrame) -> u32 needs { SlatMachSys } {
+    SlatMachSys.surface_height(f.surface_ref)
+}
+
+/// Releases the retained `IOSurfaceRef` (`CFRelease`).
+pub fn ReceivedSurfaceFrame.release(move f: ReceivedSurfaceFrame) needs { SlatMachSys } {
+    match f {
+        ReceivedSurfaceFrame { surface_ref, slat_id: _, frame_id: _, revision: _, width: _, height: _, scale_x100: _ } => {
+            SlatMachSys.surface_release(surface_ref)
+        }
+    }
+}
+
+/// Zero-copy macOS Mach `IOSurface` receiver registering `dev.slat.frames.<pid>.<nonce>`
+/// and storing the latest retained `IOSurfaceRef` per registered Slat.
+pub linear struct MachSurfacePipe {
+    priv handle: u64
+    priv service_name: str
+}
+
+/// Opens a new `MachSurfacePipe` without a wakeup descriptor.
+pub fn MachSurfacePipe.open() -> MachSurfacePipe needs { SlatMachSys } fails { MachPipeError } {
+    MachSurfacePipe.open_with_wakeup(-1i32)?
+}
+
+/// Opens a new `MachSurfacePipe` with an optional non-blocking wakeup fd (`-1` to disable).
+/// When `wakeup_write_fd >= 0`, the receiver thread writes 1 byte whenever a frame arrives
+/// for a registered Slat so Blood `pkg/ui` can re-bind the `IOSurfaceRef` without polling.
+pub fn MachSurfacePipe.open_with_wakeup(wakeup_write_fd: i32) -> MachSurfacePipe needs { SlatMachSys } fails { MachPipeError } {
+    let name_buf: [u8; 128] = [0u8; 128]
+    let name_len: [u64; 1] = [0u64; 1]
+    let kr: [i32; 1] = [0i32; 1]
+    let handle = SlatMachSys.pipe_open(wakeup_write_fd, mut name_buf, mut name_len, mut kr)
+    if handle == 0u64 {
+        fail MachPipeError.MachCall { op: "slat_mach_pipe_open", kr: kr[0u64] }
+    }
+    let len = name_len[0u64]
+    let service_name = std.text.from_utf8_slice(name_buf[0u64..len]) ?? ""
+    MachSurfacePipe { handle, service_name }
+}
+
+/// Returns the Mach bootstrap service name advertised to `slat_engine` in `HostMsg.Hello`.
+pub fn MachSurfacePipe.service_name(pipe: MachSurfacePipe) -> str {
+    pipe.service_name.clone()
+}
+
+/// Registers `slat_id` so incoming frames for it are retained and made available to `take_latest`.
+pub fn MachSurfacePipe.register_slat(pipe: MachSurfacePipe, slat_id: slat_core.SlatId) -> bool needs { SlatMachSys } {
+    SlatMachSys.pipe_register_slat(pipe.handle, slat_id.raw) != 0i32
+}
+
+/// Unregisters `slat_id` and releases any unconsumed `IOSurfaceRef`.
+pub fn MachSurfacePipe.unregister_slat(pipe: MachSurfacePipe, slat_id: slat_core.SlatId) -> bool needs { SlatMachSys } {
+    SlatMachSys.pipe_unregister_slat(pipe.handle, slat_id.raw) != 0i32
+}
+
+/// Returns whether `slat_id` is currently registered.
+pub fn MachSurfacePipe.has_slat(pipe: MachSurfacePipe, slat_id: slat_core.SlatId) -> bool needs { SlatMachSys } {
+    SlatMachSys.pipe_has_slat(pipe.handle, slat_id.raw) != 0i32
+}
+
+/// Returns the monotonic frame revision counter for `slat_id` (`0` if none received).
+pub fn MachSurfacePipe.revision(pipe: MachSurfacePipe, slat_id: slat_core.SlatId) -> u64 needs { SlatMachSys } {
+    SlatMachSys.pipe_revision(pipe.handle, slat_id.raw)
+}
+
+/// Takes the latest unconsumed frame for `slat_id`, transferring `+1` `IOSurfaceRef` ownership.
+pub fn MachSurfacePipe.take_latest(pipe: MachSurfacePipe, slat_id: slat_core.SlatId) -> Option<ReceivedSurfaceFrame> needs { SlatMachSys } {
+    let raw = RawMachFrame {}
+    let got = SlatMachSys.pipe_take_latest(pipe.handle, slat_id.raw, mut raw)
+    if got == 0i32 || raw.surface_ref == 0u64 {
+        return .None
+    }
+    .Some(ReceivedSurfaceFrame {
+        surface_ref: raw.surface_ref,
+        slat_id: slat_core.SlatId.new(raw.slat_id),
+        frame_id: raw.frame_id,
+        revision: raw.revision,
+        width: raw.width,
+        height: raw.height,
+        scale_x100: raw.scale_x100,
+    })
+}
+
+/// Wakes the receiver thread, joins it cleanly, destroys the Mach port, and releases all surfaces.
+pub fn MachSurfacePipe.close(move pipe: MachSurfacePipe) needs { SlatMachSys } {
+    match pipe {
+        MachSurfacePipe { handle, service_name: _ } => {
+            SlatMachSys.pipe_close(handle)
+        }
+    }
+}
+
+/// Sender handle used by `slat_engine` (and tests) to transmit `IOSurface` frames over Mach IPC.
+pub linear struct MachSurfaceSender {
+    priv handle: u64
+}
+
+/// Looks up a registered `MachSurfacePipe` service via `bootstrap_look_up`.
+pub fn MachSurfaceSender.connect(service_name: str) -> MachSurfaceSender needs { SlatMachSys } fails { MachPipeError } {
+    let bytes: [u8] = service_name
+    if bytes.len() >= BOOTSTRAP_MAX_NAME_LEN {
+        fail MachPipeError.ServiceNameTooLong { len: bytes.len() }
+    }
+    if bytes.is_empty() {
+        fail MachPipeError.InvalidServiceName
+    }
+    for b in bytes {
+        if b == 0u8 {
+            fail MachPipeError.InvalidServiceName
+        }
+    }
+    let kr: [i32; 1] = [0i32; 1]
+    let handle = SlatMachSys.tx_connect(bytes, mut kr)
+    if handle == 0u64 {
+        fail MachPipeError.MachCall { op: "bootstrap_look_up", kr: kr[0u64] }
+    }
+    MachSurfaceSender { handle }
+}
+
+/// Returns the raw Mach send right port handle (for diagnostics/tests).
+pub fn MachSurfaceSender.raw_port(sender: MachSurfaceSender) -> u64 {
+    sender.handle
+}
+
+/// Creates a Mach port right for `surface_ref` (`IOSurfaceRef`) and transmits it with metadata.
+pub fn MachSurfaceSender.send_iosurface(
+    sender: MachSurfaceSender,
+    surface_ref: u64,
+    slat_id: slat_core.SlatId,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    scale_x100: u32,
+) needs { SlatMachSys } fails { MachPipeError } {
+    let kr: [i32; 1] = [0i32; 1]
+    let rc = SlatMachSys.tx_send_iosurface(
+        sender.handle,
+        surface_ref,
+        slat_id.raw,
+        frame_id,
+        width,
+        height,
+        scale_x100,
+        mut kr,
+    )
+    if rc == 0i32 {
+        return
+    }
+    if rc == -1i32 {
+        fail MachPipeError.NullSurface
+    }
+    if rc == -2i32 {
+        fail MachPipeError.IoSurfaceMachPortFailed
+    }
+    fail MachPipeError.MachCall { op: "mach_msg", kr: kr[0u64] }
+}
+
+/// Deallocates the sender's Mach port send right.
+pub fn MachSurfaceSender.close(move sender: MachSurfaceSender) needs { SlatMachSys } {
+    match sender {
+        MachSurfaceSender { handle } => {
+            SlatMachSys.tx_close(handle)
+        }
+    }
+}

@@ -1,0 +1,370 @@
+namespace slat_deadbolt
+
+/// Subset of Deadbolt daemon `Status` reply fields used to compute `VaultStatus`.
+@derive(Eq, Show)
+pub struct DaemonStatus {
+    pub pid: u32 = 0u32
+    pub version: str = ""
+    pub protocol: u32 = PROTOCOL_VERSION
+    pub initialized: bool = false
+    pub unlocked: bool = false
+    pub touch_id_ready: bool = false
+    pub quick_unlock_ready: bool = false
+}
+
+/// Live status of the local Deadbolt daemon and vault.
+@derive(Copy, Eq, Show)
+pub enum VaultStatus {
+    /// Daemon is running and the vault is unlocked.
+    Ready,
+    /// Daemon is running, but the vault is locked (or not yet initialized).
+    Locked {
+        /// Whether Touch ID / quick unlock can unlock without the app window.
+        touch_id_ready: bool,
+    },
+    /// No Deadbolt daemon is reachable on `daemon.sock`.
+    NotRunning,
+    /// A running daemon speaks an incompatible control protocol version.
+    ProtocolMismatch { expected: u32, found: u32 },
+}
+
+/// Maps a Deadbolt daemon `Status` reply into `VaultStatus`.
+pub fn VaultStatus.from_daemon_status(status: DaemonStatus) -> VaultStatus {
+    if status.protocol != PROTOCOL_VERSION {
+        return .ProtocolMismatch {
+            expected: PROTOCOL_VERSION,
+            found: status.protocol,
+        }
+    }
+    if status.initialized && status.unlocked {
+        .Ready
+    } else {
+        .Locked {
+            touch_id_ready: status.initialized && (status.touch_id_ready || status.quick_unlock_ready),
+        }
+    }
+}
+
+/// Outcome of an unlock attempt via `DeadboltBackend.unlock`.
+@derive(Copy, Eq, Show)
+pub enum UnlockOutcome {
+    /// The vault is now unlocked (already unlocked or unlocked via Touch ID).
+    Unlocked,
+    /// Deadbolt's own app window was asked to come forward for passphrase entry.
+    AppActivated {
+        /// `true` if Deadbolt's desktop window received the activation signal;
+        /// `false` if no app watcher was attached (`no-app`).
+        app_running: bool,
+    },
+}
+
+/// Canonical Deadbolt item reference (`<64-hex-vault>:<32-hex-item>`).
+@derive(Eq, Show)
+pub struct LoginRef {
+    pub vault: str
+    pub item: str
+}
+
+/// Parses `<64-hex-vault>:<32-hex-item>` into a `LoginRef`.
+pub fn LoginRef.parse(text: str) -> LoginRef fails { DeadboltError } {
+    let bytes: [u8] = text
+    let colon_pos: Option<u64> = for i in 0u64..bytes.len() {
+        if bytes[i] == 58u8 {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if colon_pos is .Some(pos) {
+        let vault = std.text.from_utf8_slice(bytes[0u64..pos]) ?? ""
+        let item = std.text.from_utf8_slice(bytes[(pos + 1u64)..bytes.len()]) ?? ""
+        if is_lower_hex_str(vault, 64u64) && is_lower_hex_str(item, 32u64) {
+            return LoginRef { vault, item }
+        }
+    }
+    fail DeadboltError.InvalidLoginRef { login_ref: text.clone() }
+}
+
+/// Formats this `LoginRef` as `<vault>:<item>`.
+pub fn LoginRef.to_canonical(r: LoginRef) -> str {
+    "${r.vault}:${r.item}"
+}
+
+/// Metadata summary of a login saved in Deadbolt for a site (no secret values).
+@derive(Eq, Show)
+pub struct LoginSummary {
+    /// Canonical Deadbolt login reference (`<vault_id>:<item_id>`).
+    pub login_ref: str
+    /// Display name of the vault containing this login.
+    pub vault: str
+    /// Login title.
+    pub title: str
+    /// Associated username, if any.
+    pub username: Option<str>
+    /// Whether the login has a password field.
+    pub has_password: bool
+    /// Whether the login has an OTP / 2FA secret configured.
+    pub has_otp: bool
+    /// Saved URLs matching the requested site.
+    pub urls: Vec<str>
+}
+
+/// Credentials fetched for autofill; `Show` redacts secrets and `zeroize` clears them.
+@derive(Eq)
+pub struct FillValues {
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub otp: Option<str> = .None
+}
+
+/// Clears all credential fields from `fv`.
+pub fn FillValues.zeroize(mut fv: FillValues) {
+    fv.username = .None
+    fv.password = .None
+    fv.otp = .None
+}
+
+impl std.Show for FillValues {
+    fn show(x: FillValues, mut s: str) {
+        s.push("FillValues { username: ")
+        std.Show.show(x.username, mut s)
+        s.push(", password: ")
+        if x.password is .Some(_) {
+            s.push("Some(\"<redacted>\")")
+        } else {
+            s.push("None")
+        }
+        s.push(", otp: ")
+        if x.otp is .Some(_) {
+            s.push("Some(\"<redacted>\")")
+        } else {
+            s.push("None")
+        }
+        s.push(" }")
+    }
+}
+
+/// Field constraints passed to Deadbolt's site-aware password generator.
+@derive(Eq, Show)
+pub struct GenerateRules {
+    pub rules: Option<str> = .None
+    pub min_length: Option<u64> = .None
+    pub max_length: Option<u64> = .None
+    pub allowed: Option<str> = .None
+}
+
+/// Generated password candidate from Deadbolt; `Show` redacts `password` and `zeroize` clears it.
+@derive(Eq)
+pub struct GeneratedPassword {
+    /// Candidate identifier for `keep_generated_password` / `drop_generated_password`.
+    pub id: str
+    pub password: str
+}
+
+/// Clears the generated password value from `gp`.
+pub fn GeneratedPassword.zeroize(mut gp: GeneratedPassword) {
+    gp.password = ""
+}
+
+impl std.Show for GeneratedPassword {
+    fn show(x: GeneratedPassword, mut s: str) {
+        s.push("GeneratedPassword { id: ")
+        std.Show.show(x.id, mut s)
+        s.push(", password: \"<redacted>\" }")
+    }
+}
+
+/// Overwrites every byte of a mutable `std.bytes.Bytes` buffer with zeros and clears it.
+pub fn zeroize_bytes(mut buf: std.bytes.Bytes) {
+    let n = buf.len()
+    if n > 0u64 {
+        let zeros = std.Vec.filled<u8>(n, 0u8)
+        buf.copy_from_slice(0u64, zeros.view_of(), 0u64, n)
+    }
+    buf.clear()
+}
+
+/// Comparison result for a form submission against saved Deadbolt logins.
+@derive(Eq, Show)
+pub enum SubmitCheckResult {
+    /// Matches an existing saved login with the same password.
+    Match,
+    /// No saved login exists for the submitted username/site.
+    New,
+    /// Matches an existing saved login whose password changed.
+    Changed { login_ref: str },
+    /// Submission was ignored (e.g. empty password or ignored origin).
+    Ignored,
+}
+
+/// Parameters for saving a new login or updating an existing `login_ref` (`site-save`).
+@derive(Eq)
+pub struct SaveLoginParams {
+    pub origin: str
+    pub login_ref: Option<str> = .None
+    pub title: str
+    pub url: str
+    pub username: str
+    pub password: str
+}
+
+impl std.Show for SaveLoginParams {
+    fn show(x: SaveLoginParams, mut s: str) {
+        s.push("SaveLoginParams { origin: ")
+        std.Show.show(x.origin, mut s)
+        s.push(", login_ref: ")
+        std.Show.show(x.login_ref, mut s)
+        s.push(", title: ")
+        std.Show.show(x.title, mut s)
+        s.push(", url: ")
+        std.Show.show(x.url, mut s)
+        s.push(", username: ")
+        std.Show.show(x.username, mut s)
+        s.push(", password: \"<redacted>\" }")
+    }
+}
+
+/// Result of saving or updating a login in Deadbolt.
+@derive(Eq, Show)
+pub struct SavedLogin {
+    pub login_ref: str
+    pub created: bool
+}
+
+/// WebAuthn user-verification requirement forwarded to Deadbolt.
+@derive(Copy, Eq, Hash, Show)
+pub enum PasskeyVerify {
+    Required,
+    Preferred,
+    Discouraged,
+}
+
+pub fn PasskeyVerify.from_webauthn_str(raw: Option<str>) -> PasskeyVerify {
+    match raw {
+        .Some(s) => {
+            let lowered = to_ascii_lower(s.trim())
+            if lowered == "required" {
+                .Required
+            } else if lowered == "discouraged" {
+                .Discouraged
+            } else {
+                .Preferred
+            }
+        },
+        .None => .Preferred,
+    }
+}
+
+pub fn PasskeyVerify.as_wire(v: PasskeyVerify) -> str {
+    match v {
+        .Required => "required",
+        .Preferred => "preferred",
+        .Discouraged => "discouraged",
+    }
+}
+
+/// Metadata summary of a passkey saved in Deadbolt (no private key material).
+@derive(Eq, Show)
+pub struct PasskeySummary {
+    /// Canonical Deadbolt item reference (`<vault_id>:<item_id>`).
+    pub passkey_ref: str
+    /// Display name of the vault containing this passkey.
+    pub vault: str
+    /// Base64url credential ID.
+    pub credential_id: str
+    /// Associated username, if any.
+    pub username: Option<str>
+    /// Date created (`YYYY-MM-DD`), if known.
+    pub created: Option<str>
+}
+
+/// Result of listing passkeys for an origin / RP ID (`passkey-list`).
+@derive(Eq, Show)
+pub struct PasskeyListResult {
+    pub rp_id: str
+    pub passkeys: Vec<PasskeySummary>
+    pub can_verify: bool
+    pub can_verify_passphrase: bool
+}
+
+/// Parameters for creating and storing a passkey in Deadbolt (`passkey-create`).
+@derive(Eq, Show)
+pub struct PasskeyCreateParams {
+    pub origin: str
+    pub rp_id: Option<str>
+    pub challenge: str
+    pub user_id: str
+    pub user_name: str
+    pub user_display_name: str
+    pub exclude: Vec<str>
+    pub verify: PasskeyVerify = .Preferred
+}
+
+/// Registration attestation returned by Deadbolt after `passkey-create`.
+@derive(Eq, Show)
+pub struct PasskeyCreatedResult {
+    pub passkey_ref: str
+    pub credential_id: str
+    pub client_data_json: str
+    pub attestation_object: str
+    pub authenticator_data: str
+    pub public_key: str
+    pub verified: bool
+}
+
+/// Parameters for signing a WebAuthn assertion in Deadbolt (`passkey-get`).
+@derive(Eq, Show)
+pub struct PasskeyGetParams {
+    pub origin: str
+    pub rp_id: Option<str>
+    pub passkey_ref: str
+    pub challenge: str
+    pub verify: PasskeyVerify = .Preferred
+}
+
+/// Assertion signature returned by Deadbolt after `passkey-get`.
+@derive(Eq, Show)
+pub struct PasskeyAssertionResult {
+    pub credential_id: str
+    pub client_data_json: str
+    pub authenticator_data: str
+    pub signature: str
+    pub user_handle: str
+    pub verified: bool
+}
+
+/// Errors returned by Deadbolt backend operations.
+@derive(Eq, Show)
+pub enum DeadboltError {
+    IneligibleOrigin { origin: str },
+    InvalidLoginRef { login_ref: str },
+    NotRunning,
+    Locked { touch_id_ready: bool },
+    NotInitialized,
+    ProtocolMismatch { expected: u32, found: u32 },
+    NotFound,
+    DomainMismatch,
+    AlreadyExists,
+    WeakPassword,
+    Cancelled,
+    Denied { message: str },
+    UnverifiedDaemon { message: str },
+    UnexpectedReply { expected: str },
+    Ipc { message: str },
+}
+
+/// Maps a Deadbolt wire error code (`kebab-case`) + message into `DeadboltError`.
+pub fn DeadboltError.from_daemon_error(code: str, message: str, touch_id_ready: bool) -> DeadboltError {
+    if code == "locked" { return .Locked { touch_id_ready } }
+    if code == "not-initialized" { return .NotInitialized }
+    if code == "not-found" { return .NotFound }
+    if code == "domain-mismatch" { return .DomainMismatch }
+    if code == "exists" { return .AlreadyExists }
+    if code == "version" { return .ProtocolMismatch { expected: PROTOCOL_VERSION, found: 0u32 } }
+    if code == "weak" { return .WeakPassword }
+    if code == "cancelled" { return .Cancelled }
+    if code == "denied" || code == "rate-limited" || code == "forbidden" {
+        return .Denied { message: message.clone() }
+    }
+    .Ipc { message: message.clone() }
+}

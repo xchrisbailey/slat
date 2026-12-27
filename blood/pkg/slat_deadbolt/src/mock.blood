@@ -1,0 +1,551 @@
+namespace slat_deadbolt
+
+/// A seeded login entry in `MockDeadboltBackend`.
+@derive(Eq)
+pub struct MockLogin {
+    pub login_ref: str
+    pub vault: str = "Personal"
+    pub title: str
+    pub urls: Vec<str>
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub otp: Option<str> = .None
+}
+
+pub fn MockLogin.with_otp(move login: MockLogin, otp: str) -> MockLogin {
+    MockLogin { otp: .Some(otp.clone()), ..login }
+}
+
+priv fn mock_login_summary(login: MockLogin, origin: str) -> LoginSummary {
+    let matching_urls = [u.clone() for u in login.urls if url_matches_origin(u, origin)]
+    LoginSummary {
+        login_ref: login.login_ref.clone(),
+        vault: login.vault.clone(),
+        title: login.title.clone(),
+        username: login.username.clone(),
+        has_password: login.password is .Some(_),
+        has_otp: login.otp is .Some(_),
+        urls: move matching_urls,
+    }
+}
+
+/// A seeded passkey entry in `MockDeadboltBackend`.
+@derive(Eq, Show)
+pub struct MockPasskey {
+    pub passkey_ref: str
+    pub vault: str = "Personal"
+    pub rp_id: str
+    pub credential_id: str
+    pub user_id: str = "bW9jay11c2Vy"
+    pub username: Option<str> = .None
+    pub display_name: str = "Mock User"
+    pub created: Option<str> = .Some("2026-12-20")
+}
+
+priv fn mock_passkey_summary(pk: MockPasskey) -> PasskeySummary {
+    PasskeySummary {
+        passkey_ref: pk.passkey_ref.clone(),
+        vault: pk.vault.clone(),
+        credential_id: pk.credential_id.clone(),
+        username: pk.username.clone(),
+        created: pk.created.clone(),
+    }
+}
+
+/// Controls how `MockDeadboltBackend.unlock` behaves when locked.
+@derive(Copy, Eq, Show)
+pub enum MockUnlockBehavior {
+    /// Touch ID succeeds and unlocks to `VaultStatus.Ready`; without Touch ID,
+    /// returns `UnlockOutcome.AppActivated` and stays locked until `set_status(.Ready)`.
+    Succeed,
+    /// Simulates user cancelling the Touch ID prompt (`DeadboltError.Cancelled`).
+    Cancel,
+    /// Simulates Touch ID unlocking when available, and also transitions to
+    /// `VaultStatus.Ready` when `AppActivate` runs (useful for smoke flows).
+    AutoUnlockOnAppActivate,
+}
+
+/// Recorded unlock invocation on `MockDeadboltBackend`.
+@derive(Copy, Eq, Show)
+pub enum MockUnlockCall {
+    Biometric,
+    AppActivate,
+}
+
+priv struct PendingGenerated {
+    pub id: str
+    pub origin: str
+    pub password: str
+    pub kept: bool
+}
+
+priv struct MockState {
+    pub status: VaultStatus
+    pub status_seq: u64 = 0u64
+    pub can_verify_passkeys: bool = true
+    pub logins: Vec<MockLogin> = []
+    pub passkeys: Vec<MockPasskey> = []
+    pub pending_generated: Vec<PendingGenerated> = []
+    pub ignored_origins: Vec<str> = []
+    pub unlock_behavior: MockUnlockBehavior = .Succeed
+    pub unlock_calls: Vec<MockUnlockCall> = []
+    pub next_gen_seq: u64 = 1u64
+    pub next_login_seq: u64 = 1u64
+    pub next_passkey_seq: u64 = 1u64
+}
+
+priv fn require_ready(status: VaultStatus) fails { DeadboltError } {
+    match status {
+        .Ready => {},
+        .Locked { touch_id_ready } => fail DeadboltError.Locked { touch_id_ready },
+        .NotRunning => fail DeadboltError.NotRunning,
+        .ProtocolMismatch { expected, found } => fail DeadboltError.ProtocolMismatch { expected, found },
+    }
+}
+
+priv fn mock_login_matches_origin(login: MockLogin, canonical: str) -> bool {
+    for u in login.urls {
+        if url_matches_origin(u, canonical) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_gen_seq(seq: u64) -> str {
+    let raw = "${seq}"
+    let b: [u8] = raw
+    if b.len() >= 4u64 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    let pad = 4u64 - b.len()
+    for _i in 0u64..pad {
+        out.push_byte(48u8)
+    }
+    out.push_str(raw)
+    out.to_str() ?? raw
+}
+
+priv fn truncate_ascii(s: str, max_len: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= max_len {
+        return s.clone()
+    }
+    std.text.from_utf8_slice(b[0u64..max_len]) ?? s.clone()
+}
+
+/// Deterministic in-memory Deadbolt backend for unit tests and headless `--smoke` runs.
+pub linear struct MockDeadboltBackend {
+    priv state: std.sync.Shared<std.sync.Mutex<MockState>>
+}
+
+pub fn MockDeadboltBackend.new(initial_status: VaultStatus) -> MockDeadboltBackend {
+    MockDeadboltBackend {
+        state: std.sync.Shared.new_mutex(MockState { status: initial_status }),
+    }
+}
+
+pub fn MockDeadboltBackend.ready() -> MockDeadboltBackend {
+    MockDeadboltBackend.new(.Ready)
+}
+
+pub fn MockDeadboltBackend.close(move mock: MockDeadboltBackend) {
+    match mock {
+        MockDeadboltBackend { state } => {
+            std.sync.Shared.release_mutex(move state)
+        }
+    }
+}
+
+pub fn MockDeadboltBackend.status(mock: MockDeadboltBackend) -> VaultStatus {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.status }
+}
+
+pub fn MockDeadboltBackend.status_seq(mock: MockDeadboltBackend) -> u64 {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.status_seq }
+}
+
+pub fn MockDeadboltBackend.set_status(mock: MockDeadboltBackend, status: VaultStatus) {
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        st.status = status
+        st.status_seq = st.status_seq + 1u64
+    }
+}
+
+pub fn MockDeadboltBackend.set_unlock_behavior(mock: MockDeadboltBackend, behavior: MockUnlockBehavior) {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.unlock_behavior = behavior }
+}
+
+pub fn MockDeadboltBackend.seed_login(mock: MockDeadboltBackend, move login: MockLogin) {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.logins.push(move login) }
+}
+
+pub fn MockDeadboltBackend.seed_passkey(mock: MockDeadboltBackend, move passkey: MockPasskey) {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.passkeys.push(move passkey) }
+}
+
+pub fn MockDeadboltBackend.set_can_verify(mock: MockDeadboltBackend, can_verify: bool) {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.can_verify_passkeys = can_verify }
+}
+
+pub fn MockDeadboltBackend.all_logins(mock: MockDeadboltBackend) -> Vec<MockLogin> {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.logins.clone() }
+}
+
+pub fn MockDeadboltBackend.all_passkeys(mock: MockDeadboltBackend) -> Vec<MockPasskey> {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.passkeys.clone() }
+}
+
+pub fn MockDeadboltBackend.ignore_origin(mock: MockDeadboltBackend, origin: str) fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        if !vec_contains_str(st.ignored_origins, canonical) {
+            st.ignored_origins.push(canonical.clone())
+        }
+    }
+}
+
+pub fn MockDeadboltBackend.unlock_calls(mock: MockDeadboltBackend) -> Vec<MockUnlockCall> {
+    std.sync.Shared.with_mutex(mock.state) { mut st => st.unlock_calls.clone() }
+}
+
+pub fn MockDeadboltBackend.kept_generated_ids(mock: MockDeadboltBackend) -> Vec<str> {
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        [entry.id.clone() for entry in st.pending_generated if entry.kept]
+    }
+}
+
+pub fn MockDeadboltBackend.has_generated_candidate(mock: MockDeadboltBackend, id: str) -> bool {
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        for entry in st.pending_generated {
+            if entry.id == id {
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn MockDeadboltBackend.unlock(mock: MockDeadboltBackend) -> UnlockOutcome fails { DeadboltError } {
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        match st.status {
+            .Ready => UnlockOutcome.Unlocked,
+            .NotRunning => fail DeadboltError.NotRunning,
+            .ProtocolMismatch { expected, found } => fail DeadboltError.ProtocolMismatch { expected, found },
+            .Locked { touch_id_ready: true } => {
+                st.unlock_calls.push(.Biometric)
+                match st.unlock_behavior {
+                    .Succeed | .AutoUnlockOnAppActivate => {
+                        st.status = .Ready
+                        st.status_seq = st.status_seq + 1u64
+                        UnlockOutcome.Unlocked
+                    },
+                    .Cancel => fail DeadboltError.Cancelled,
+                }
+            },
+            .Locked { touch_id_ready: false } => {
+                st.unlock_calls.push(.AppActivate)
+                if st.unlock_behavior == .AutoUnlockOnAppActivate {
+                    st.status = .Ready
+                    st.status_seq = st.status_seq + 1u64
+                }
+                UnlockOutcome.AppActivated { app_running: true }
+            },
+        }
+    }
+}
+
+pub fn MockDeadboltBackend.list_logins(mock: MockDeadboltBackend, origin: str) -> Vec<LoginSummary> fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        [mock_login_summary(login, canonical) for login in st.logins if mock_login_matches_origin(login, canonical)]
+    }
+}
+
+pub fn MockDeadboltBackend.fill_login(mock: MockDeadboltBackend, origin: str, login_ref: str) -> FillValues fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        for login in st.logins {
+            if login.login_ref == login_ref {
+                if !mock_login_matches_origin(login, canonical) {
+                    fail DeadboltError.DomainMismatch
+                }
+                return FillValues {
+                    username: login.username.clone(),
+                    password: login.password.clone(),
+                    otp: login.otp.clone(),
+                }
+            }
+        }
+        fail DeadboltError.NotFound
+    }
+}
+
+pub fn MockDeadboltBackend.generate_password(
+    mock: MockDeadboltBackend,
+    origin: str,
+    field_rules: GenerateRules,
+) -> GeneratedPassword fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        let seq = st.next_gen_seq
+        st.next_gen_seq = seq + 1u64
+        let raw_min = field_rules.min_length ?? 20u64
+        let min_len = if raw_min > 12u64 { raw_min } else { 12u64 }
+        let raw_max = field_rules.max_length ?? 64u64
+        let max_len = if raw_max > min_len { raw_max } else { min_len }
+        let clamped_low = if 20u64 > min_len { 20u64 } else { min_len }
+        let target_len = if clamped_low < max_len { clamped_low } else { max_len }
+        let seq4 = format_gen_seq(seq)
+        let raw = truncate_ascii("MockGen!${seq4}Aa9$$XxYyZz0123456789", target_len)
+        let id = "mock-gen-${seq}"
+        st.pending_generated.push(PendingGenerated {
+            id: id.clone(),
+            origin: canonical.clone(),
+            password: raw.clone(),
+            kept: false,
+        })
+        GeneratedPassword { id, password: raw }
+    }
+}
+
+pub fn MockDeadboltBackend.keep_generated_password(
+    mock: MockDeadboltBackend,
+    origin: str,
+    id: str,
+) fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        for i in 0u64..st.pending_generated.len() {
+            if st.pending_generated[i].id == id {
+                if st.pending_generated[i].origin != canonical {
+                    fail DeadboltError.DomainMismatch
+                }
+                st.pending_generated[i].kept = true
+                return
+            }
+        }
+        fail DeadboltError.NotFound
+    }
+}
+
+pub fn MockDeadboltBackend.drop_generated_password(
+    mock: MockDeadboltBackend,
+    origin: str,
+    id: str,
+) fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        for entry in st.pending_generated {
+            if entry.id == id && entry.origin != canonical {
+                fail DeadboltError.DomainMismatch
+            }
+        }
+        st.pending_generated.retain { entry => entry.id != id }
+    }
+}
+
+pub fn MockDeadboltBackend.check_submitted(
+    mock: MockDeadboltBackend,
+    origin: str,
+    username: Option<str>,
+    password: str,
+) -> SubmitCheckResult fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        if password.is_empty() || vec_contains_str(st.ignored_origins, canonical) {
+            return .Ignored
+        }
+        require_ready(st.status)?
+        let matching_indices: Vec<u64> = []
+        for i in 0u64..st.logins.len() {
+            if !mock_login_matches_origin(st.logins[i], canonical) {
+                continue
+            }
+            let user_ok = match username {
+                .Some(u) => st.logins[i].username == .Some(u.clone()),
+                .None => true,
+            }
+            if user_ok {
+                matching_indices.push(i)
+            }
+        }
+        if matching_indices.is_empty() {
+            return .New
+        }
+        for idx in matching_indices {
+            if st.logins[idx].password == .Some(password.clone()) {
+                return .Match
+            }
+        }
+        .Changed { login_ref: st.logins[matching_indices[0u64]].login_ref.clone() }
+    }
+}
+
+pub fn MockDeadboltBackend.save_login(
+    mock: MockDeadboltBackend,
+    params: SaveLoginParams,
+) -> SavedLogin fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let validated_url = validate_eligible_url(params.url)?
+    if !url_matches_origin(validated_url, canonical) {
+        fail DeadboltError.DomainMismatch
+    }
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        // Clear any matching pending generated password once saved.
+        st.pending_generated.retain { entry =>
+            entry.origin != canonical || entry.password != params.password
+        }
+
+        if params.login_ref is .Some(target_ref) {
+            for i in 0u64..st.logins.len() {
+                if st.logins[i].login_ref == target_ref {
+                    if !mock_login_matches_origin(st.logins[i], canonical) {
+                        fail DeadboltError.DomainMismatch
+                    }
+                    st.logins[i].password = .Some(params.password.clone())
+                    if !params.username.is_empty() {
+                        st.logins[i].username = .Some(params.username.clone())
+                    }
+                    if !params.title.is_empty() {
+                        st.logins[i].title = params.title.clone()
+                    }
+                    return SavedLogin {
+                        login_ref: st.logins[i].login_ref.clone(),
+                        created: false,
+                    }
+                }
+            }
+            fail DeadboltError.NotFound
+        }
+
+        let seq = st.next_login_seq
+        st.next_login_seq = seq + 1u64
+        let vault_hex = format_hex_padded(1u64, 64u64)
+        let item_hex = format_hex_padded(seq, 32u64)
+        let new_ref = "${vault_hex}:${item_hex}"
+        st.logins.push(MockLogin {
+            login_ref: new_ref.clone(),
+            vault: "Personal",
+            title: params.title.clone(),
+            urls: [validated_url.clone()],
+            username: .Some(params.username.clone()),
+            password: .Some(params.password.clone()),
+            otp: .None,
+        })
+        SavedLogin { login_ref: new_ref, created: true }
+    }
+}
+
+pub fn MockDeadboltBackend.list_passkeys(
+    mock: MockDeadboltBackend,
+    origin: str,
+    rp_id: Option<str>,
+) -> PasskeyListResult fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let rp = resolve_rp_id(canonical, rp_id)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        let passkeys = [mock_passkey_summary(pk) for pk in st.passkeys if pk.rp_id == rp]
+        PasskeyListResult {
+            rp_id: rp.clone(),
+            passkeys: move passkeys,
+            can_verify: st.can_verify_passkeys,
+            can_verify_passphrase: !st.can_verify_passkeys,
+        }
+    }
+}
+
+pub fn MockDeadboltBackend.create_passkey(
+    mock: MockDeadboltBackend,
+    params: PasskeyCreateParams,
+) -> PasskeyCreatedResult fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let rp = resolve_rp_id(canonical, params.rp_id)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        if params.verify == .Required && !st.can_verify_passkeys {
+            fail DeadboltError.Denied { message: "user verification is required" }
+        }
+        for pk in st.passkeys {
+            if pk.rp_id == rp && vec_contains_str(params.exclude, pk.credential_id) {
+                fail DeadboltError.AlreadyExists
+            }
+        }
+        let seq = st.next_passkey_seq
+        st.next_passkey_seq = seq + 1u64
+        let vault_hex = format_hex_padded(2u64, 64u64)
+        let item_hex = format_hex_padded(seq, 32u64)
+        let passkey_ref = "${vault_hex}:${item_hex}"
+        let credential_id = "bW9jay1jcmVkLXt${seq}"
+
+        st.passkeys.retain { pk => !(pk.rp_id == rp && pk.user_id == params.user_id) }
+        st.passkeys.push(MockPasskey {
+            passkey_ref: passkey_ref.clone(),
+            vault: "Personal",
+            rp_id: rp.clone(),
+            credential_id: credential_id.clone(),
+            user_id: params.user_id.clone(),
+            username: .Some(params.user_name.clone()),
+            display_name: params.user_display_name.clone(),
+            created: .Some("2026-12-20"),
+        })
+        let verified = params.verify != .Discouraged && st.can_verify_passkeys
+        PasskeyCreatedResult {
+            passkey_ref,
+            credential_id,
+            client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0",
+            attestation_object: "o2NmbXRkbm9uZQ",
+            authenticator_data: "AQIDBA",
+            public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE",
+            verified,
+        }
+    }
+}
+
+pub fn MockDeadboltBackend.get_passkey(
+    mock: MockDeadboltBackend,
+    params: PasskeyGetParams,
+) -> PasskeyAssertionResult fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let rp = resolve_rp_id(canonical, params.rp_id)?
+    std.sync.Shared.with_mutex(mock.state) { mut st =>
+        require_ready(st.status)?
+        if params.verify == .Required && !st.can_verify_passkeys {
+            fail DeadboltError.Denied { message: "user verification is required" }
+        }
+        for pk in st.passkeys {
+            if pk.passkey_ref == params.passkey_ref {
+                if pk.rp_id != rp {
+                    fail DeadboltError.DomainMismatch
+                }
+                let verified = params.verify != .Discouraged && st.can_verify_passkeys
+                return PasskeyAssertionResult {
+                    credential_id: pk.credential_id.clone(),
+                    client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+                    authenticator_data: "AQIDBA",
+                    signature: "MEUCIQ",
+                    user_handle: pk.user_id.clone(),
+                    verified,
+                }
+            }
+        }
+        fail DeadboltError.NotFound
+    }
+}
