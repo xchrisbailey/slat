@@ -465,6 +465,7 @@ struct EngineRuntime {
     policy: Arc<Mutex<RequestPolicyEngine>>,
     bridge_state: Arc<Mutex<BridgeState>>,
     canceled_downloads: Arc<Mutex<HashSet<u64>>>,
+    finished_downloads: Arc<Mutex<HashSet<u64>>>,
     profile_dir: PathBuf,
     container_contexts: HashMap<String, RequestContext>,
     filter_dir: PathBuf,
@@ -1205,6 +1206,7 @@ impl EngineRuntime {
             download_handler: SlatDownloadHandler::new(
                 Arc::clone(&self.emit),
                 Arc::clone(&self.canceled_downloads),
+                Arc::clone(&self.finished_downloads),
             ),
             context_menu_handler: SlatContextMenuHandler::new(slat_id, Arc::clone(&self.emit)),
         });
@@ -1511,6 +1513,7 @@ fn main() {
         policy,
         bridge_state: Arc::new(Mutex::new(BridgeState::default())),
         canceled_downloads: Arc::new(Mutex::new(HashSet::new())),
+        finished_downloads: Arc::new(Mutex::new(HashSet::new())),
         profile_dir,
         container_contexts: HashMap::new(),
         filter_dir: slat_privacy::default_filter_dir().unwrap_or_else(std::env::temp_dir),
