@@ -1,0 +1,1324 @@
+namespace slat_app
+
+/// Translates Blood `pkg/ui` modifier flags into `slat_core.Modifiers`.
+pub fn ui_mods_to_ipc(mods: ui.Mods) -> slat_core.Modifiers {
+    slat_core.Modifiers {
+        cmd: mods.cmd,
+        shift: mods.shift,
+        ctrl: mods.ctrl,
+        opt: mods.opt,
+    }
+}
+
+/// Translates a Slat-local pointer event into `slat_ipc.HostMsg.PointerEvent`.
+pub fn pointer_event_to_host_msg(
+    slat_id: slat_core.SlatId,
+    kind: slat_ipc.PointerEventKind,
+    x: f32,
+    y: f32,
+    button: Option<slat_ipc.MouseButton>,
+    click_count: u32,
+    mods: ui.Mods,
+) -> slat_ipc.HostMsg {
+    slat_ipc.HostMsg.PointerEvent {
+        slat_id,
+        kind,
+        x: slat_core.f32_max(x, 0.0f32),
+        y: slat_core.f32_max(y, 0.0f32),
+        button,
+        click_count,
+        modifiers: ui_mods_to_ipc(mods),
+    }
+}
+
+/// Translates a Slat-local wheel event into `slat_ipc.HostMsg.WheelEvent`.
+pub fn wheel_event_to_host_msg(
+    slat_id: slat_core.SlatId,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    mods: ui.Mods,
+) -> slat_ipc.HostMsg {
+    slat_ipc.HostMsg.WheelEvent {
+        slat_id,
+        x: slat_core.f32_max(x, 0.0f32),
+        y: slat_core.f32_max(y, 0.0f32),
+        delta_x: dx,
+        delta_y: dy,
+        modifiers: ui_mods_to_ipc(mods),
+    }
+}
+
+/// Maps a Unicode scalar (ASCII character) to its Windows virtual-key (`VK_*`) code expected by CEF.
+pub fn char_to_windows_vk(ch: u32) -> u32 {
+    if ch >= 97u32 && ch <= 122u32 {
+        return ch - 32u32
+    }
+    if (ch >= 65u32 && ch <= 90u32) || (ch >= 48u32 && ch <= 57u32) || ch == 32u32 {
+        return ch
+    }
+    match ch {
+        33u32 => 49u32,  // '!' -> '1'
+        64u32 => 50u32,  // '@' -> '2'
+        35u32 => 51u32,  // '#' -> '3'
+        36u32 => 52u32,  // '$' -> '4'
+        37u32 => 53u32,  // '%' -> '5'
+        94u32 => 54u32,  // '^' -> '6'
+        38u32 => 55u32,  // '&' -> '7'
+        42u32 => 56u32,  // '*' -> '8'
+        40u32 => 57u32,  // '(' -> '9'
+        41u32 => 48u32,  // ')' -> '0'
+        59u32 | 58u32 => 0xBAu32,  // ';' | ':'
+        61u32 | 43u32 => 0xBBu32,  // '=' | '+'
+        44u32 | 60u32 => 0xBCu32,  // ',' | '<'
+        45u32 | 95u32 => 0xBDu32,  // '-' | '_'
+        46u32 | 62u32 => 0xBEu32,  // '.' | '>'
+        47u32 | 63u32 => 0xBFu32,  // '/' | '?'
+        96u32 | 126u32 => 0xC0u32, // '`' | '~'
+        91u32 | 123u32 => 0xDBu32, // '[' | '{'
+        92u32 | 124u32 => 0xDCu32, // '\\' | '|'
+        93u32 | 125u32 => 0xDDu32, // ']' | '}'
+        39u32 | 34u32 => 0xDEu32,  // '\'' | '"'
+        _ => ch,
+    }
+}
+
+/// Maps a Unicode scalar (ASCII character) to its macOS Carbon hardware virtual-key (`kVK_*`) code.
+pub fn char_to_macos_vk(ch: u32) -> u32 {
+    let lower = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    match lower {
+        97u32 => 0u32,   // 'a'
+        115u32 => 1u32,  // 's'
+        100u32 => 2u32,  // 'd'
+        102u32 => 3u32,  // 'f'
+        104u32 => 4u32,  // 'h'
+        103u32 => 5u32,  // 'g'
+        122u32 => 6u32,  // 'z'
+        120u32 => 7u32,  // 'x'
+        99u32 => 8u32,   // 'c'
+        118u32 => 9u32,  // 'v'
+        98u32 => 11u32,  // 'b'
+        113u32 => 12u32, // 'q'
+        119u32 => 13u32, // 'w'
+        101u32 => 14u32, // 'e'
+        114u32 => 15u32, // 'r'
+        121u32 => 16u32, // 'y'
+        116u32 => 17u32, // 't'
+        49u32 | 33u32 => 18u32,  // '1' | '!'
+        50u32 | 64u32 => 19u32,  // '2' | '@'
+        51u32 | 35u32 => 20u32,  // '3' | '#'
+        52u32 | 36u32 => 21u32,  // '4' | '$'
+        54u32 | 94u32 => 22u32,  // '6' | '^'
+        53u32 | 37u32 => 23u32,  // '5' | '%'
+        61u32 | 43u32 => 24u32,  // '=' | '+'
+        57u32 | 40u32 => 25u32,  // '9' | '('
+        55u32 | 38u32 => 26u32,  // '7' | '&'
+        45u32 | 95u32 => 27u32,  // '-' | '_'
+        56u32 | 42u32 => 28u32,  // '8' | '*'
+        48u32 | 41u32 => 29u32,  // '0' | ')'
+        93u32 | 125u32 => 30u32, // ']' | '}'
+        111u32 => 31u32, // 'o'
+        117u32 => 32u32, // 'u'
+        91u32 | 123u32 => 33u32, // '[' | '{'
+        105u32 => 34u32, // 'i'
+        112u32 => 35u32, // 'p'
+        108u32 => 37u32, // 'l'
+        106u32 => 38u32, // 'j'
+        39u32 | 34u32 => 39u32,  // '\'' | '"'
+        107u32 => 40u32, // 'k'
+        59u32 | 58u32 => 41u32,  // ';' | ':'
+        92u32 | 124u32 => 42u32, // '\\' | '|'
+        44u32 | 60u32 => 43u32,  // ',' | '<'
+        47u32 | 63u32 => 44u32,  // '/' | '?'
+        110u32 => 45u32, // 'n'
+        109u32 => 46u32, // 'm'
+        46u32 | 62u32 => 47u32,  // '.' | '>'
+        32u32 => 49u32,  // ' '
+        96u32 | 126u32 => 50u32, // '`' | '~'
+        _ => 0u32,
+    }
+}
+
+/// Builds a synthetic `Escape` key event for `slat_id` (e.g. closing web modals/search bars).
+pub fn escape_key_host_msg(slat_id: slat_core.SlatId) -> slat_ipc.HostMsg {
+    slat_ipc.HostMsg.KeyEvent {
+        slat_id,
+        kind: .KeyDown,
+        key: "Escape",
+        text: .None,
+        key_code: 0x1Bu32,
+        native_key_code: 53u32,
+        modifiers: slat_core.Modifiers {},
+        is_repeat: false,
+    }
+}
+
+/// Encodes a Unicode scalar `u32` into a single-character UTF-8 `str`.
+pub fn scalar_to_str(ch: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    if ch < 0x80u32 {
+        out.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        out.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        out.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    }
+    out.to_str() ?? ""
+}
+
+/// Translates a Blood `pkg/ui` `KeyIn` + `Mods` event into a `slat_ipc.HostMsg.KeyEvent`.
+pub fn ui_key_to_host_msg(
+    slat_id: slat_core.SlatId,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    is_repeat: bool,
+) -> slat_ipc.HostMsg {
+    let (key_name, text, key_code, native_key_code): (str, Option<str>, u32, u32) = match key {
+        .Char { ch } => {
+            let s = scalar_to_str(ch)
+            let txt: Option<str> = if mods.cmd || mods.ctrl { .None } else { .Some(s.clone()) }
+            (s, txt, char_to_windows_vk(ch), char_to_macos_vk(ch))
+        }
+        .Space => {
+            let txt: Option<str> = if mods.cmd || mods.ctrl { .None } else { .Some(" ") }
+            (" ", txt, 0x20u32, 49u32)
+        }
+        .Enter => ("Enter", .Some("\r"), 0x0Du32, 36u32)
+        .Backspace => ("Backspace", .None, 0x08u32, 51u32)
+        .Delete => ("Delete", .None, 0x2Eu32, 117u32)
+        .Tab => ("Tab", .None, 0x09u32, 48u32)
+        .Escape => ("Escape", .None, 0x1Bu32, 53u32)
+        .Left => ("ArrowLeft", .None, 0x25u32, 123u32)
+        .Right => ("ArrowRight", .None, 0x27u32, 124u32)
+        .Down => ("ArrowDown", .None, 0x28u32, 125u32)
+        .Up => ("ArrowUp", .None, 0x26u32, 126u32)
+        .Home => ("Home", .None, 0x24u32, 115u32)
+        .End => ("End", .None, 0x23u32, 119u32)
+        .PageUp => ("PageUp", .None, 0x21u32, 116u32)
+        .PageDown => ("PageDown", .None, 0x22u32, 121u32)
+        .Insert => ("Insert", .None, 0x2Du32, 114u32)
+        .F { n } => {
+            let vk = if n >= 1u8 && n <= 12u8 { 0x6Fu32 + n.to_u32() } else { 0u32 }
+            ("F${n}", .None, vk, 0u32)
+        }
+        .Hotkey { .. } => ("", .None, 0u32, 0u32)
+    }
+    slat_ipc.HostMsg.KeyEvent {
+        slat_id,
+        kind: .KeyDown,
+        key: move key_name,
+        text: move text,
+        key_code,
+        native_key_code,
+        modifiers: ui_mods_to_ipc(mods),
+        is_repeat,
+    }
+}
+
+/// Translates a Blood `pkg/ui` `KeyIn` + `Mods` event into a `slat_core.KeyStroke`.
+pub fn ui_key_to_stroke(key: ui.KeyIn, mods: ui.Mods) -> slat_core.KeyStroke {
+    let key_str: str = match key {
+        .Char { ch } => scalar_to_str(ch)
+        .Space => " "
+        .Escape => "Escape"
+        .Enter => "Enter"
+        .Backspace => "Backspace"
+        .Delete => "Delete"
+        .Tab => "Tab"
+        .Left => "ArrowLeft"
+        .Right => "ArrowRight"
+        .Up => "ArrowUp"
+        .Down => "ArrowDown"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PageUp"
+        .PageDown => "PageDown"
+        .Insert => "Insert"
+        .F { n } => "F${n}"
+        .Hotkey { .. } => ""
+    }
+    slat_core.KeyStroke {
+        key: move key_str,
+        modifiers: ui_mods_to_ipc(mods),
+    }
+}
+
+/// Resolves the engine sidecar executable (`Slat Engine Blood.app` or Rust `Slat Engine.app`,
+/// with `SLAT_ENGINE_BIN` environment override for cross-interop and testing).
+pub fn locate_engine_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs, SlatMacPlatform } {
+    if std.sys.Env.var("SLAT_ENGINE_BIN") is .Some(explicit) {
+        if !explicit.is_empty() {
+            let ok: bool = try { std.sys.Fs.exists(explicit)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return .Some(explicit)
+            }
+        }
+    }
+    let candidates: Vec<str> = []
+    if SlatMacPlatform.current_exe_path() is .Some(exe) {
+        if path_parent(exe) is .Some(dir) {
+            candidates.push("${dir}/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
+            candidates.push("${dir}/../Resources/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
+            candidates.push("${dir}/Slat Engine.app/Contents/MacOS/slat-engine")
+            candidates.push("${dir}/../Resources/Slat Engine.app/Contents/MacOS/slat-engine")
+            candidates.push("${dir}/slat-engine-blood")
+            candidates.push("${dir}/slat-engine")
+        }
+    }
+    candidates.push("blood/target/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
+    candidates.push("target/Slat Engine Blood.app/Contents/MacOS/slat-engine-blood")
+    candidates.push("target/release/Slat Engine.app/Contents/MacOS/slat-engine")
+    candidates.push("target/debug/Slat Engine.app/Contents/MacOS/slat-engine")
+    candidates.push("../target/release/Slat Engine.app/Contents/MacOS/slat-engine")
+    candidates.push("../target/debug/Slat Engine.app/Contents/MacOS/slat-engine")
+    candidates.push("../../target/release/Slat Engine.app/Contents/MacOS/slat-engine")
+    candidates.push("../../target/debug/Slat Engine.app/Contents/MacOS/slat-engine")
+    for cand in candidates {
+        let ok: bool = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+/// Default profile directory `$HOME/Library/Application Support/slat/profile`.
+pub fn default_profile_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "${home}/Library/Application Support/slat/profile"
+        }
+    }
+    "/tmp/slat-profile"
+}
+
+/// Default filter list cache directory `$HOME/Library/Application Support/slat/filters`.
+pub fn default_filter_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "${home}/Library/Application Support/slat/filters"
+        }
+    }
+    "/tmp/slat-filters"
+}
+
+/// Tracked Slat metadata retained by `RealEngineHost` for crash-recovery replay.
+pub struct TrackedSlat {
+    pub slat_id: slat_core.SlatId
+    pub url: str
+    pub width_pt: f32
+    pub height_pt: f32
+    pub scale: f32
+    pub visible: bool
+    pub container_id: Option<str>
+}
+
+pub fn TrackedSlat.duplicate(s: TrackedSlat) -> TrackedSlat {
+    let cid: Option<str> = match s.container_id {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    TrackedSlat {
+        slat_id: s.slat_id,
+        url: s.url.clone(),
+        width_pt: s.width_pt,
+        height_pt: s.height_pt,
+        scale: s.scale,
+        visible: s.visible,
+        container_id: move cid,
+    }
+}
+
+/// Shared mutable state coordinating `RealEngineHost` and its background supervisor task.
+pub struct RealEngineShared {
+    pub connected: bool = false
+    pub shutting_down: bool = false
+    pub child_pid: i32 = -1i32
+    pub generation: u64 = 0u64
+    pub tracked: Vec<TrackedSlat> = []
+}
+
+priv fn RealEngineShared.upsert_slat(mut st: RealEngineShared, move entry: TrackedSlat) {
+    for i in 0u64..st.tracked.len() {
+        if st.tracked[i].slat_id == entry.slat_id {
+            st.tracked[i] = move entry
+            return
+        }
+    }
+    st.tracked.push(move entry)
+}
+
+priv fn RealEngineShared.update_url(mut st: RealEngineShared, slat_id: slat_core.SlatId, url: str) {
+    for i in 0u64..st.tracked.len() {
+        if st.tracked[i].slat_id == slat_id {
+            st.tracked[i].url = url.clone()
+            return
+        }
+    }
+}
+
+priv fn RealEngineShared.update_vis(
+    mut st: RealEngineShared,
+    slat_id: slat_core.SlatId,
+    visible: bool,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+) {
+    for i in 0u64..st.tracked.len() {
+        if st.tracked[i].slat_id == slat_id {
+            st.tracked[i].visible = visible
+            st.tracked[i].width_pt = width_pt
+            st.tracked[i].height_pt = height_pt
+            st.tracked[i].scale = scale
+            return
+        }
+    }
+}
+
+priv fn RealEngineShared.remove_slat(mut st: RealEngineShared, slat_id: slat_core.SlatId) {
+    let next: Vec<TrackedSlat> = []
+    for item in st.tracked {
+        if item.slat_id != slat_id {
+            next.push(item.duplicate())
+        }
+    }
+    st.tracked = move next
+}
+
+priv fn RealEngineShared.snapshot_sorted(st: RealEngineShared) -> Vec<TrackedSlat> {
+    let out: Vec<TrackedSlat> = []
+    for item in st.tracked {
+        out.push(item.duplicate())
+    }
+    // Insertion sort by slat_id.raw for deterministic replay order.
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && out[j - 1u64].slat_id.raw > out[j].slat_id.raw {
+            let tmp = out[j - 1u64].duplicate()
+            out[j - 1u64] = out[j].duplicate()
+            out[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Configuration passed into the background `run_engine_supervisor` task.
+pub linear struct EngineSupervisorArgs {
+    pub engine_bin: str
+    pub socket_path: str
+    pub profile_dir: str
+    pub filter_dir: str
+    pub mach_service: str
+    pub widevine_cdm_path: Option<str>
+    pub wake_write_fd: i32
+    pub shared: std.sync.Shared<std.sync.Mutex<RealEngineShared>>
+    pub out_ch: std.sync.Channel<slat_ipc.HostMsg>
+    pub in_sink: std.sync.Sink<slat_ipc.EngineMsg>
+    pub initial_listener: Option<slat_ipc.IpcListener>
+}
+
+pub fn EngineSupervisorArgs.close(move args: EngineSupervisorArgs) needs { std.sys.Net, std.sys.Fs } {
+    match args {
+        EngineSupervisorArgs {
+            engine_bin: _,
+            socket_path: _,
+            profile_dir: _,
+            filter_dir: _,
+            mach_service: _,
+            widevine_cdm_path: _,
+            wake_write_fd: _,
+            shared,
+            out_ch,
+            in_sink,
+            initial_listener,
+        } => {
+            std.sync.Shared.release_mutex(move shared)
+            std.sync.Channel.release(move out_ch)
+            std.sync.Sink.release(move in_sink)
+            match initial_listener {
+                .Some(l) => l.close(),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn spawn_sidecar_process(
+    engine_bin: str,
+    socket_path: str,
+    profile_dir: str,
+    widevine: Option<str>,
+) -> i32 needs { SlatMacSys } {
+    let bin_b: [u8] = engine_bin
+    let sock_b: [u8] = socket_path
+    let prof_b: [u8] = profile_dir
+    let wv_str = widevine ?? ""
+    let wv_b: [u8] = wv_str
+    SlatMacSys.spawn_engine(bin_b, sock_b, prof_b, wv_b)
+}
+
+priv fn sleep_ms_quiet(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false
+    }
+}
+
+/// Background crash-recovery supervisor loop driving `IpcListener`, outbound writer,
+/// inbound reader, and automatic sidecar respawn with Slat state replay.
+pub fn run_engine_supervisor(move args: EngineSupervisorArgs)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, slat_ipc.SlatIpcFdSys, SlatMacSys }
+{
+    match args {
+        EngineSupervisorArgs {
+            engine_bin,
+            socket_path,
+            profile_dir,
+            filter_dir,
+            mach_service,
+            widevine_cdm_path,
+            wake_write_fd,
+            shared,
+            out_ch,
+            in_sink,
+            initial_listener,
+        } => {
+            let listener_opt = move initial_listener
+            let backoff_ms: u64 = 50u64
+
+            while true {
+                let stop = std.sync.Shared.with_mutex(shared) { mut st => st.shutting_down }
+                if stop {
+                    break
+                }
+
+                // Ensure listener is bound.
+                listener_opt = match move listener_opt {
+                    .Some(existing) => .Some(move existing)
+                    .None => {
+                        let bound: Option<slat_ipc.IpcListener> = try {
+                            .Some(slat_ipc.IpcListener.bind(socket_path)?)
+                        } catch {
+                            slat_ipc.IpcError.Io { .. }
+                            | slat_ipc.IpcError.Protocol { .. }
+                            | slat_ipc.IpcError.LineTooLarge { .. }
+                            | slat_ipc.IpcError.TruncatedFrame => .None
+                        }
+                        move bound
+                    }
+                }
+                if listener_opt is .None {
+                    if !sleep_ms_quiet(backoff_ms) { break }
+                    backoff_ms = std.num.min(backoff_ms * 2u64, 2000u64)
+                    continue
+                }
+
+                // Accept connection from sidecar.
+                let accepted: Option<(slat_ipc.IpcReader, slat_ipc.IpcWriter)> = if listener_opt is .Some(l) {
+                    try {
+                        .Some(l.accept()?)
+                    } catch {
+                        slat_ipc.IpcError.Io { .. }
+                        | slat_ipc.IpcError.Protocol { .. }
+                        | slat_ipc.IpcError.LineTooLarge { .. }
+                        | slat_ipc.IpcError.TruncatedFrame => .None
+                    }
+                } else {
+                    .None
+                }
+                let .Some((reader, writer)) = accepted else {
+                    let stop_now = std.sync.Shared.with_mutex(shared) { mut st => st.shutting_down }
+                    if stop_now {
+                        break
+                    }
+                    if !sleep_ms_quiet(50u64) { break }
+                    continue
+                }
+
+                backoff_ms = 50u64
+                let gen = std.sync.Shared.with_mutex(shared) { mut st =>
+                    st.connected = true
+                    st.generation
+                }
+
+                // Send Hello handshake immediately.
+                let wv_copy: Option<str> = match widevine_cdm_path {
+                    .Some(w) => .Some(w.clone())
+                    .None => .None
+                }
+                let hello = slat_ipc.HostMsg.Hello {
+                    mach_service: mach_service.clone(),
+                    profile_dir: profile_dir.clone(),
+                    filter_dir: filter_dir.clone(),
+                    widevine_cdm_path: move wv_copy,
+                }
+                let hello_ok: bool = try {
+                    writer.send_host(hello)?
+                    true
+                } catch {
+                    slat_ipc.IpcError.Io { .. }
+                    | slat_ipc.IpcError.Protocol { .. }
+                    | slat_ipc.IpcError.LineTooLarge { .. }
+                    | slat_ipc.IpcError.TruncatedFrame => false
+                }
+                if !hello_ok {
+                    reader.close()
+                    writer.close()
+                    std.sync.Shared.with_mutex(shared) { mut st => st.connected = false }
+                    if !sleep_ms_quiet(50u64) { break }
+                    continue
+                }
+
+                // Replay tracked Slats after a crash respawn (generation > 0).
+                if gen > 0u64 {
+                    let snap = std.sync.Shared.with_mutex(shared) { mut st => st.snapshot_sorted() }
+                    let replay_ok = for item in snap {
+                        let cid: Option<str> = match item.container_id {
+                            .Some(c) => .Some(c.clone())
+                            .None => .None
+                        }
+                        let create_msg = slat_ipc.HostMsg.CreateSlat {
+                            slat_id: item.slat_id,
+                            url: item.url.clone(),
+                            width_pt: item.width_pt,
+                            height_pt: item.height_pt,
+                            scale: item.scale,
+                            container_id: move cid,
+                        }
+                        let vis_msg = slat_ipc.HostMsg.SetVisibility {
+                            slat_id: item.slat_id,
+                            visible: item.visible,
+                            width_pt: item.width_pt,
+                            height_pt: item.height_pt,
+                            scale: item.scale,
+                        }
+                        let sent: bool = try {
+                            writer.send_host(create_msg)?
+                            writer.send_host(vis_msg)?
+                            true
+                        } catch {
+                            slat_ipc.IpcError.Io { .. }
+                            | slat_ipc.IpcError.Protocol { .. }
+                            | slat_ipc.IpcError.LineTooLarge { .. }
+                            | slat_ipc.IpcError.TruncatedFrame => false
+                        }
+                        if !sent {
+                            break false
+                        }
+                    } else { true }
+                    if !replay_ok {
+                        reader.close()
+                        writer.close()
+                        std.sync.Shared.with_mutex(shared) { mut st => st.connected = false }
+                        if !sleep_ms_quiet(50u64) { break }
+                        continue
+                    }
+                }
+
+                SlatMacSys.wake_pipe_signal(wake_write_fd)
+
+                // Run concurrent reader (forked) and writer (current task) for this sidecar session.
+                let conn_alive = std.sync.Atomic.new<bool>(true)
+                let rd_ch = std.sync.Channel.new<slat_ipc.IpcReader>(1u64)
+                match rd_ch.try_send(move reader) {
+                    .Ok(()) => {},
+                    .Err(.Full { item }) => item.close(),
+                    .Err(.Closed { item }) => item.close(),
+                }
+
+                scope {
+                    let r_task = fork {
+                        let got_rd: Option<slat_ipc.IpcReader> = try {
+                            .Some(rd_ch.recv()?)
+                        } catch {
+                            std.sync.ChannelClosed {} => .None
+                        }
+                        match move got_rd {
+                            .Some(rd) => {
+                                while conn_alive.load(.Acquire) {
+                                    let next_opt: Option<slat_ipc.EngineMsg> = try {
+                                        rd.recv_engine()?
+                                    } catch {
+                                        slat_ipc.IpcError.Io { .. }
+                                        | slat_ipc.IpcError.Protocol { .. }
+                                        | slat_ipc.IpcError.LineTooLarge { .. }
+                                        | slat_ipc.IpcError.TruncatedFrame => .None
+                                    }
+                                    let .Some(msg) = next_opt else {
+                                        break
+                                    }
+                                    if msg is .SlatMeta { slat_id, url, .. } {
+                                        if !url.is_empty() {
+                                            std.sync.Shared.with_mutex(shared) { mut st =>
+                                                st.update_url(slat_id, url)
+                                            }
+                                        }
+                                    }
+                                    let should_wake = !(msg is .FrameAck { .. }) && !(msg is .SlatCursor { .. })
+                                    let _ = in_sink.try_send(move msg)
+                                    if should_wake {
+                                        SlatMacSys.wake_pipe_signal(wake_write_fd)
+                                    }
+                                }
+                                conn_alive.store(false, .Release)
+                                rd.close()
+                            }
+                            .None => {},
+                        }
+                    }
+
+                    while conn_alive.load(.Acquire) {
+                        match out_ch.recv_timeout(50_000_000u64) {
+                            .Ok(msg) => {
+                                let is_shutdown = msg is .Shutdown
+                                let ok: bool = try {
+                                    writer.send_host(msg)?
+                                    true
+                                } catch {
+                                    slat_ipc.IpcError.Io { .. }
+                                    | slat_ipc.IpcError.Protocol { .. }
+                                    | slat_ipc.IpcError.LineTooLarge { .. }
+                                    | slat_ipc.IpcError.TruncatedFrame => false
+                                }
+                                if !ok || is_shutdown {
+                                    if is_shutdown {
+                                        std.sync.Shared.with_mutex(shared) { mut st =>
+                                            st.shutting_down = true
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                            .Err(.Timeout) => {}
+                            .Err(.Closed) => break,
+                        }
+                    }
+                    conn_alive.store(false, .Release)
+                    let _: bool = try { writer.shutdown()?; true } catch {
+                        slat_ipc.IpcError.Io { .. }
+                        | slat_ipc.IpcError.Protocol { .. }
+                        | slat_ipc.IpcError.LineTooLarge { .. }
+                        | slat_ipc.IpcError.TruncatedFrame => false
+                    }
+                    writer.close()
+
+                    let _ = r_task.join_ok()
+                }
+                std.sync.Channel.close_drain(move rd_ch) { move r => r.close() }
+
+                let is_shutting_down = std.sync.Shared.with_mutex(shared) { mut st =>
+                    st.connected = false
+                    st.shutting_down
+                }
+                if is_shutting_down {
+                    break
+                }
+
+                // Unexpected disconnect/crash: reap previous sidecar, emit SlatCrashed, respawn.
+                let old_pid = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let p = st.child_pid
+                    st.child_pid = -1i32
+                    p
+                }
+                if old_pid > 0i32 {
+                    let _ = SlatMacSys.kill_wait_pid(old_pid)
+                }
+                let crashed_snap = std.sync.Shared.with_mutex(shared) { mut st => st.snapshot_sorted() }
+                for item in crashed_snap {
+                    let _ = in_sink.try_send(slat_ipc.EngineMsg.SlatCrashed { slat_id: item.slat_id })
+                }
+                SlatMacSys.wake_pipe_signal(wake_write_fd)
+
+                if !sleep_ms_quiet(backoff_ms) { break }
+                backoff_ms = std.num.min(backoff_ms * 2u64, 2000u64)
+
+                let stop_after = std.sync.Shared.with_mutex(shared) { mut st => st.shutting_down }
+                if stop_after {
+                    break
+                }
+
+                // Rebind listener and respawn sidecar.
+                match move listener_opt {
+                    .Some(old_l) => old_l.close(),
+                    .None => {},
+                }
+                listener_opt = try {
+                    .Some(slat_ipc.IpcListener.bind(socket_path)?)
+                } catch {
+                    slat_ipc.IpcError.Io { .. }
+                    | slat_ipc.IpcError.Protocol { .. }
+                    | slat_ipc.IpcError.LineTooLarge { .. }
+                    | slat_ipc.IpcError.TruncatedFrame => .None
+                }
+                if listener_opt is .None {
+                    break
+                }
+                let new_pid = spawn_sidecar_process(engine_bin, socket_path, profile_dir, widevine_cdm_path)
+                if new_pid <= 0i32 {
+                    break
+                }
+                let should_kill = std.sync.Shared.with_mutex(shared) { mut st =>
+                    if st.shutting_down {
+                        true
+                    } else {
+                        st.child_pid = new_pid
+                        st.generation = st.generation + 1u64
+                        false
+                    }
+                }
+                if should_kill {
+                    let _ = SlatMacSys.kill_wait_pid(new_pid)
+                    break
+                }
+            }
+
+            // Cleanup listener and channels on exit.
+            match move listener_opt {
+                .Some(l) => l.close(),
+                .None => {},
+            }
+            std.sync.Shared.release_mutex(move shared)
+            std.sync.Channel.release(move out_ch)
+            std.sync.Sink.release(move in_sink)
+        }
+    }
+}
+
+/// Production `RealEngineHost` managing `Slat Engine Blood.app` / `Slat Engine.app`,
+/// `AF_UNIX` NDJSON IPC, and zero-copy macOS `MachSurfacePipe`.
+pub linear struct RealEngineHost {
+    priv mach_pipe: slat_ipc.MachSurfacePipe
+    priv shared: std.sync.Shared<std.sync.Mutex<RealEngineShared>>
+    priv out_sink: std.sync.Sink<slat_ipc.HostMsg>
+    priv in_ch: std.sync.Channel<slat_ipc.EngineMsg>
+    priv wake_read_fd: i32
+    priv wake_write_fd: i32
+    pub socket_path: str
+    pub profile_dir: str
+    pub filter_dir: str
+}
+
+/// Errors produced when starting `RealEngineHost`.
+@derive(Eq, Show)
+pub enum EngineStartError {
+    BinaryNotFound,
+    MachPipeFailed { message: str },
+    SocketBindFailed { message: str },
+    WakePipeFailed,
+    SpawnFailed { binary: str },
+}
+
+/// Starts `RealEngineHost`, binds the IPC listener, opens `MachSurfacePipe` with wakeup fd,
+/// spawns the sidecar subprocess, and returns `(host, supervisor_args)` so the caller can
+/// fork `run_engine_supervisor(move supervisor_args)` on `std.tasks.PoolTasks`.
+pub fn RealEngineHost.start(
+    widevine_cdm_path: Option<str>,
+) -> (RealEngineHost, EngineSupervisorArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, slat_ipc.SlatMachSys, SlatMacPlatform, SlatMacSys }
+    fails { EngineStartError }
+{
+    let pid = SlatMacPlatform.getpid()
+    let socket_path = slat_ipc.default_socket_path(pid) ?? "/tmp/slat-engine-${pid}.sock"
+    let profile_dir = default_profile_dir()
+    let filter_dir = default_filter_dir()
+    let .Some(engine_bin) = locate_engine_binary() else {
+        fail EngineStartError.BinaryNotFound
+    }
+    let wv_filtered: Option<str> = match widevine_cdm_path {
+        .Some(p) => {
+            let exists: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+            if exists { .Some(p.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    RealEngineHost.start_with_config(EngineStartConfig {
+        engine_bin,
+        socket_path,
+        profile_dir,
+        filter_dir,
+        widevine_cdm_path: move wv_filtered,
+    })?
+}
+
+/// Configuration paths for launching the CEF OSR sidecar.
+pub struct EngineStartConfig {
+    pub engine_bin: str
+    pub socket_path: str
+    pub profile_dir: str
+    pub filter_dir: str
+    pub widevine_cdm_path: Option<str>
+}
+
+pub fn RealEngineHost.start_with_config(
+    config: EngineStartConfig,
+) -> (RealEngineHost, EngineSupervisorArgs)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, slat_ipc.SlatMachSys, SlatMacSys }
+    fails { EngineStartError }
+{
+    let engine_bin = config.engine_bin.clone()
+    let socket_path = config.socket_path.clone()
+    let profile_dir = config.profile_dir.clone()
+    let filter_dir = config.filter_dir.clone()
+    let widevine_cdm_path: Option<str> = match config.widevine_cdm_path {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    let fds: [i32; 2] = [-1i32, -1i32]
+    if SlatMacSys.wake_pipe_create(mut fds) == 0i32 {
+        fail EngineStartError.WakePipeFailed
+    }
+    let wake_read_fd = fds[0u64]
+    let wake_write_fd = fds[1u64]
+
+    let mach_pipe = try {
+        slat_ipc.MachSurfacePipe.open_with_wakeup(wake_write_fd)?
+    } catch {
+        e => {
+            SlatMacSys.wake_pipe_close(wake_read_fd, wake_write_fd)
+            fail EngineStartError.MachPipeFailed { message: "${e}" }
+        }
+    }
+    let mach_service = mach_pipe.service_name()
+
+    let listener = try {
+        slat_ipc.IpcListener.bind(socket_path)?
+    } catch {
+        e => {
+            mach_pipe.close()
+            SlatMacSys.wake_pipe_close(wake_read_fd, wake_write_fd)
+            fail EngineStartError.SocketBindFailed { message: "${e}" }
+        }
+    }
+
+    let child_pid = spawn_sidecar_process(engine_bin, socket_path, profile_dir, widevine_cdm_path)
+    if child_pid <= 0i32 {
+        listener.close()
+        mach_pipe.close()
+        SlatMacSys.wake_pipe_close(wake_read_fd, wake_write_fd)
+        fail EngineStartError.SpawnFailed { binary: engine_bin.clone() }
+    }
+
+    let out_ch = std.sync.Channel.unbounded<slat_ipc.HostMsg>()
+    let out_sink = out_ch.sink()
+    let in_ch = std.sync.Channel.unbounded<slat_ipc.EngineMsg>()
+    let in_sink = in_ch.sink()
+    let shared = std.sync.Shared.new_mutex(RealEngineShared { child_pid })
+    let shared_sup = std.sync.Shared.share(shared)
+    let wv_owned: Option<str> = match widevine_cdm_path {
+        .Some(w) => .Some(w.clone())
+        .None => .None
+    }
+
+    let host = RealEngineHost {
+        mach_pipe: move mach_pipe,
+        shared: move shared,
+        out_sink: move out_sink,
+        in_ch: move in_ch,
+        wake_read_fd,
+        wake_write_fd,
+        socket_path: socket_path.clone(),
+        profile_dir: profile_dir.clone(),
+        filter_dir: filter_dir.clone(),
+    }
+    let sup = EngineSupervisorArgs {
+        engine_bin: engine_bin.clone(),
+        socket_path: socket_path.clone(),
+        profile_dir: profile_dir.clone(),
+        filter_dir: filter_dir.clone(),
+        mach_service: move mach_service,
+        widevine_cdm_path: move wv_owned,
+        wake_write_fd,
+        shared: move shared_sup,
+        out_ch: move out_ch,
+        in_sink: move in_sink,
+        initial_listener: .Some(move listener),
+    }
+    (move host, move sup)
+}
+
+priv fn RealEngineHost.record_outbound(host: RealEngineHost, msg: slat_ipc.HostMsg) {
+    std.sync.Shared.with_mutex(host.shared) { mut st =>
+        match msg {
+            .CreateSlat { slat_id, url, width_pt, height_pt, scale, container_id } => {
+                let cid: Option<str> = match container_id {
+                    .Some(c) => .Some(c.clone())
+                    .None => .None
+                }
+                st.upsert_slat(TrackedSlat {
+                    slat_id,
+                    url: url.clone(),
+                    width_pt,
+                    height_pt,
+                    scale,
+                    visible: true,
+                    container_id: move cid,
+                })
+            }
+            .Navigate { slat_id, url } => st.update_url(slat_id, url)
+            .SetVisibility { slat_id, visible, width_pt, height_pt, scale } => {
+                st.update_vis(slat_id, visible, width_pt, height_pt, scale)
+            }
+            .CloseSlat { slat_id } => st.remove_slat(slat_id)
+            .Shutdown => st.shutting_down = true
+            _ => {}
+        }
+    }
+}
+
+pub fn RealEngineHost.send(host: RealEngineHost, move msg: slat_ipc.HostMsg) {
+    host.record_outbound(msg)
+    let _ = host.out_sink.try_send(move msg)
+}
+
+pub fn RealEngineHost.drain_events(host: RealEngineHost) -> Vec<slat_ipc.EngineMsg> {
+    let out: Vec<slat_ipc.EngineMsg> = []
+    while true {
+        match host.in_ch.try_recv() {
+            .Ok(ev) => out.push(move ev)
+            .Err(_) => break,
+        }
+    }
+    move out
+}
+
+pub fn RealEngineHost.register_surface(host: RealEngineHost, slat_id: slat_core.SlatId) needs { slat_ipc.SlatMachSys } {
+    let _ = host.mach_pipe.register_slat(slat_id)
+}
+
+pub fn RealEngineHost.unregister_surface(host: RealEngineHost, slat_id: slat_core.SlatId) needs { slat_ipc.SlatMachSys } {
+    let _ = host.mach_pipe.unregister_slat(slat_id)
+}
+
+pub fn RealEngineHost.take_latest_frame(
+    host: RealEngineHost,
+    slat_id: slat_core.SlatId,
+) -> Option<slat_ipc.ReceivedSurfaceFrame> needs { slat_ipc.SlatMachSys } {
+    host.mach_pipe.take_latest(slat_id)
+}
+
+pub fn RealEngineHost.surface_revision(host: RealEngineHost, slat_id: slat_core.SlatId) -> u64 needs { slat_ipc.SlatMachSys } {
+    host.mach_pipe.revision(slat_id)
+}
+
+pub fn RealEngineHost.is_connected(host: RealEngineHost) -> bool {
+    std.sync.Shared.with_mutex(host.shared) { mut st => st.connected }
+}
+
+pub fn RealEngineHost.wake_read_fd(host: RealEngineHost) -> i32 {
+    host.wake_read_fd
+}
+
+pub fn RealEngineHost.drain_wake(host: RealEngineHost) needs { SlatMacSys } {
+    SlatMacSys.wake_pipe_drain(host.wake_read_fd)
+}
+
+pub fn RealEngineHost.shutdown(host: RealEngineHost) needs { SlatMacSys } {
+    let pid = std.sync.Shared.with_mutex(host.shared) { mut st =>
+        st.shutting_down = true
+        let p = st.child_pid
+        st.child_pid = -1i32
+        p
+    }
+    let _ = host.out_sink.try_send(slat_ipc.HostMsg.Shutdown)
+    std.sync.Sink.close(host.out_sink)
+    if pid > 0i32 {
+        let _ = SlatMacSys.kill_wait_pid(pid)
+    }
+}
+
+pub fn RealEngineHost.close(move host: RealEngineHost) needs { slat_ipc.SlatMachSys, SlatMacSys } {
+    host.shutdown()
+    match host {
+        RealEngineHost {
+            mach_pipe,
+            shared,
+            out_sink,
+            in_ch,
+            wake_read_fd,
+            wake_write_fd,
+            socket_path: _,
+            profile_dir: _,
+            filter_dir: _,
+        } => {
+            mach_pipe.close()
+            SlatMacSys.wake_pipe_close(wake_read_fd, wake_write_fd)
+            std.sync.Shared.release_mutex(move shared)
+            std.sync.Sink.release(move out_sink)
+            std.sync.Channel.release(move in_ch)
+        }
+    }
+}
+
+/// Per-Slat mock hints fixture entry for `MockEngineHost`.
+pub struct MockHintEntry {
+    pub slat_id: slat_core.SlatId
+    pub hints: Vec<slat_core.HintTarget>
+}
+
+/// Deterministic in-memory `MockEngineHost` for unit tests and headless `--smoke`.
+pub struct MockEngineHost {
+    pub sent: Vec<slat_ipc.HostMsg> = []
+    pub incoming: Vec<slat_ipc.EngineMsg> = []
+    pub mock_hints: Vec<MockHintEntry> = []
+    pub registered_surfaces: Vec<slat_core.SlatId> = []
+    pub connected: bool = true
+}
+
+pub fn MockEngineHost.new() -> MockEngineHost {
+    MockEngineHost {}
+}
+
+pub fn MockEngineHost.push_event(mut mock: MockEngineHost, move msg: slat_ipc.EngineMsg) {
+    mock.incoming.push(move msg)
+}
+
+pub fn MockEngineHost.set_hints(
+    mut mock: MockEngineHost,
+    slat_id: slat_core.SlatId,
+    move hints: Vec<slat_core.HintTarget>,
+) {
+    for i in 0u64..mock.mock_hints.len() {
+        if mock.mock_hints[i].slat_id == slat_id {
+            mock.mock_hints[i].hints = move hints
+            return
+        }
+    }
+    mock.mock_hints.push(MockHintEntry { slat_id, hints: move hints })
+}
+
+priv fn clone_hint_targets(src: [slat_core.HintTarget]) -> Vec<slat_core.HintTarget> {
+    let out: Vec<slat_core.HintTarget> = []
+    for h in src {
+        out.push(slat_core.HintTarget {
+            id: h.id,
+            x: h.x,
+            y: h.y,
+            width: h.width,
+            height: h.height,
+            tag: h.tag.clone(),
+        })
+    }
+    move out
+}
+
+priv fn MockEngineHost.hints_for(mock: MockEngineHost, slat_id: slat_core.SlatId) -> Vec<slat_core.HintTarget> {
+    for entry in mock.mock_hints {
+        if entry.slat_id == slat_id {
+            return clone_hint_targets(entry.hints.view_of())
+        }
+    }
+    [
+        slat_core.HintTarget { id: 1u64, x: 32.0f32, y: 48.0f32, width: 120.0f32, height: 24.0f32, tag: "a" },
+        slat_core.HintTarget { id: 2u64, x: 180.0f32, y: 96.0f32, width: 96.0f32, height: 28.0f32, tag: "button" },
+    ]
+}
+
+priv fn mock_host_or_url(raw: str) -> str {
+    if slat_privacy.parse_url(raw) is .Some(u) {
+        if !u.host_str.is_empty() {
+            return u.host_str
+        }
+    }
+    raw.clone()
+}
+
+pub fn MockEngineHost.send(mut mock: MockEngineHost, move msg: slat_ipc.HostMsg) {
+    match msg {
+        .CreateSlat { slat_id, url, .. } => {
+            let host = mock_host_or_url(url)
+            mock.push_event(.SlatMeta {
+                slat_id,
+                url: url.clone(),
+                title: move host,
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            })
+        }
+        .Navigate { slat_id, url } => {
+            let title = mock_host_or_url(url)
+            mock.push_event(.SlatMeta {
+                slat_id,
+                url: url.clone(),
+                title: move title,
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+            })
+        }
+        .ScanHints { slat_id } => {
+            let hints = mock.hints_for(slat_id)
+            mock.push_event(.HintsScanned { slat_id, hints: move hints })
+        }
+        .ActivateHint { slat_id, target_id, new_slat } => {
+            let target_url = "https://hint-${target_id}.example.com/"
+            if new_slat {
+                mock.push_event(.SlatOpenRequested { source_slat_id: slat_id, url: move target_url })
+            } else {
+                mock.push_event(.SlatMeta {
+                    slat_id,
+                    url: move target_url,
+                    title: "Hint ${target_id}",
+                    is_loading: false,
+                    can_go_back: true,
+                    can_go_forward: false,
+                })
+            }
+        }
+        .Find { slat_id, query, .. } => {
+            let count: u32 = if query.is_empty() { 0u32 } else { 3u32 }
+            let ord: u32 = if count > 0u32 { 1u32 } else { 0u32 }
+            mock.push_event(.FindResult { slat_id, count, active_ordinal: ord })
+        }
+        .BlurActiveInput { slat_id } => {
+            mock.push_event(.SlatInputFocus { slat_id, focused: false })
+        }
+        _ => {}
+    }
+    mock.sent.push(move msg)
+}
+
+pub fn MockEngineHost.drain_events(mut mock: MockEngineHost) -> Vec<slat_ipc.EngineMsg> {
+    std.mem.take(mut mock.incoming)
+}
+
+pub fn MockEngineHost.register_surface(mut mock: MockEngineHost, slat_id: slat_core.SlatId) {
+    for id in mock.registered_surfaces {
+        if id == slat_id {
+            return
+        }
+    }
+    mock.registered_surfaces.push(slat_id)
+}
+
+pub fn MockEngineHost.unregister_surface(mut mock: MockEngineHost, slat_id: slat_core.SlatId) {
+    let next: Vec<slat_core.SlatId> = []
+    for id in mock.registered_surfaces {
+        if id != slat_id {
+            next.push(id)
+        }
+    }
+    mock.registered_surfaces = move next
+}
+
+pub fn MockEngineHost.shutdown(mut mock: MockEngineHost) {
+    mock.sent.push(slat_ipc.HostMsg.Shutdown)
+    mock.connected = false
+}
+
+/// Unified Engine backend abstraction supporting both `RealEngineHost` and `MockEngineHost`.
+pub linear struct EngineBackend {
+    priv real: Option<RealEngineHost>
+    pub mock: MockEngineHost
+}
+
+pub fn EngineBackend.from_real(move real: RealEngineHost) -> EngineBackend {
+    EngineBackend { real: .Some(move real), mock: MockEngineHost.new() }
+}
+
+pub fn EngineBackend.from_mock(move mock: MockEngineHost) -> EngineBackend {
+    EngineBackend { real: .None, mock: move mock }
+}
+
+pub fn EngineBackend.send(mut b: EngineBackend, move msg: slat_ipc.HostMsg) {
+    if b.real is .Some(real) {
+        real.send(move msg)
+        return
+    }
+    b.mock.send(move msg)
+}
+
+pub fn EngineBackend.drain_events(mut b: EngineBackend) -> Vec<slat_ipc.EngineMsg> {
+    if b.real is .Some(real) {
+        return real.drain_events()
+    }
+    b.mock.drain_events()
+}
+
+pub fn EngineBackend.register_surface(mut b: EngineBackend, slat_id: slat_core.SlatId) needs { slat_ipc.SlatMachSys } {
+    if b.real is .Some(real) {
+        real.register_surface(slat_id)
+        return
+    }
+    b.mock.register_surface(slat_id)
+}
+
+pub fn EngineBackend.unregister_surface(mut b: EngineBackend, slat_id: slat_core.SlatId) needs { slat_ipc.SlatMachSys } {
+    if b.real is .Some(real) {
+        real.unregister_surface(slat_id)
+        return
+    }
+    b.mock.unregister_surface(slat_id)
+}
+
+pub fn EngineBackend.take_latest_frame(
+    b: EngineBackend,
+    slat_id: slat_core.SlatId,
+) -> Option<slat_ipc.ReceivedSurfaceFrame> needs { slat_ipc.SlatMachSys } {
+    if b.real is .Some(real) {
+        return real.take_latest_frame(slat_id)
+    }
+    .None
+}
+
+pub fn EngineBackend.surface_revision(b: EngineBackend, slat_id: slat_core.SlatId) -> u64 needs { slat_ipc.SlatMachSys } {
+    if b.real is .Some(real) {
+        return real.surface_revision(slat_id)
+    }
+    0u64
+}
+
+pub fn EngineBackend.is_connected(b: EngineBackend) -> bool {
+    if b.real is .Some(real) {
+        return real.is_connected()
+    }
+    b.mock.connected
+}
+
+pub fn EngineBackend.wake_read_fd(b: EngineBackend) -> i32 {
+    if b.real is .Some(real) {
+        return real.wake_read_fd()
+    }
+    -1i32
+}
+
+pub fn EngineBackend.drain_wake(b: EngineBackend) needs { SlatMacSys } {
+    if b.real is .Some(real) {
+        real.drain_wake()
+    }
+}
+
+pub fn EngineBackend.shutdown(mut b: EngineBackend) needs { SlatMacSys } {
+    if b.real is .Some(real) {
+        real.shutdown()
+        return
+    }
+    b.mock.shutdown()
+}
+
+pub fn EngineBackend.close(move b: EngineBackend) needs { slat_ipc.SlatMachSys, SlatMacSys } {
+    match b {
+        EngineBackend { real, mock: _ } => {
+            match real {
+                .Some(r) => r.close(),
+                .None => {},
+            }
+        }
+    }
+}

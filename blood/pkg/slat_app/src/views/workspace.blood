@@ -1,0 +1,599 @@
+namespace slat_app
+
+/// Maps a `pkg/ui` mouse button into `slat_ipc.MouseButton`.
+priv fn ui_button_to_ipc(btn: ui.Button) -> slat_ipc.MouseButton {
+    match btn {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+/// Finds a Slat by `slat_id` in `space`, using `hint_idx` as an O(1) fast path.
+priv fn find_slat_in_space(space: slat_core.SpaceState, hint_idx: u64, slat_id: slat_core.SlatId) -> Option<u64> {
+    if hint_idx < space.slats.len() && space.slats[hint_idx].id == slat_id {
+        return .Some(hint_idx)
+    }
+    for i in 0u64..space.slats.len() {
+        if space.slats[i].id == slat_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Renders the inline Save-to-Deadbolt banner inside a Slat card when `app.save_banner` matches `sid`.
+priv fn draw_inline_save_banner(banner: SaveLoginBanner, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let banner_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let msg_st = v.style(ui.Style {
+        color: .Some(pal.fg),
+        font: pal.font_sans(11.5f32, 500.0f32),
+        text_trim: .Cap,
+    })
+    let save_st = v.style(ui.Style {
+        bg: .Some(pal.accent),
+        radius: 6.0f32,
+        pad: ui.Insets.xy(9.0f32, 3.0f32),
+    })
+    let save_txt = v.style(ui.Style {
+        color: .Some(pal.accent_fg),
+        font: pal.font_sans(11.0f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    let dismiss_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        radius: 6.0f32,
+        pad: ui.Insets.xy(7.0f32, 3.0f32),
+    })
+    let dismiss_txt = v.style(ui.Style {
+        color: .Some(pal.fg_muted),
+        font: pal.font_sans(11.0f32, 500.0f32),
+        text_trim: .Cap,
+    })
+    v.row("save-login-banner", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 34.0f32 },
+        gap: 8.0f32,
+        align: .Center,
+        style: banner_st,
+    }) { mut v =>
+        let host_lbl = url_host(banner.url)
+        let site_lbl = if !host_lbl.is_empty() { host_lbl } else { banner.origin.clone() }
+        v.text_box("msg", elide_text("Save login for ${banner.username} on ${site_lbl} to Deadbolt?", 48u64), .Fill, .Hug, msg_st)
+        v.row("save-btn", ui.Box { w: .Hug, h: .Fixed { pt: 22.0f32 }, align: .Center, justify: .Center, style: save_st }) { mut v =>
+            v.text("t", "Save", save_txt)
+        }
+        v.on_click(.ConfirmSaveLogin)
+        v.row("dismiss-btn", ui.Box { w: .Hug, h: .Fixed { pt: 22.0f32 }, align: .Center, justify: .Center, style: dismiss_st }) { mut v =>
+            v.text("t", "Not now", dismiss_txt)
+        }
+        v.on_click(.DismissSaveLogin)
+    }
+    draw_hairline_h(mut v, "save-banner-div", pal)
+}
+
+/// Renders the Strip & adaptive Tile spatial workspace canvas with zero-copy `IOSurfaceRef`
+/// viewports via `ImageId.external(slot)`, Slat headers, focus styles, 2-finger horizontal
+/// Strip panning (preserving 3-finger Spaceman swipes), Tile pagination pill, optional bottom
+/// dock, and Hint overlay.
+pub fn draw_workspace(
+    app: SlatApp,
+    pal: ThemePalette,
+    rects: [slat_core.SlatRect],
+    pagination_pill: Option<str>,
+    vw: f32,
+    vh: f32,
+    mut v: ui.View<SlatMsg>,
+) {
+    let space = app.workspace.active_space_view()
+    let title_fg = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let title_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let title_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let compact_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.0f32, 500.0f32), text_trim: .Cap })
+    let compact_accent = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_sans(11.0f32, 500.0f32), text_trim: .Cap })
+    let compact_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_sans(11.0f32, 500.0f32), text_trim: .Cap })
+    let badge_accent = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_warn = v.style(ui.Style { color: .Some(pal.warning), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_surface = v.style(ui.Style { color: .Some(pal.surface), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let hdr_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 6.0f32,
+    })
+    let hdr_text_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 6.0f32,
+        pad: ui.Insets.xy(7.0f32, 0.0f32),
+    })
+    let dev_pill_st = v.style(ui.Style {
+        bg: .Some(pal.accent_soft),
+        corners: .Capsule,
+        pad: ui.Insets.xy(5.0f32, 1.0f32),
+    })
+    let http_pill_st = v.style(ui.Style {
+        bg: .Some(pal.warning_soft),
+        corners: .Capsule,
+        pad: ui.Insets.xy(5.0f32, 1.0f32),
+    })
+    let shield_pill_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        corners: .Capsule,
+        pad: ui.Insets.xy(7.0f32, 1.0f32),
+    })
+    let canvas_st = v.style(ui.Style { clip_children: true })
+    let is_strip = space.layout_mode == .Strip
+
+    v.stack("workspace-canvas", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: canvas_st,
+    }) { mut v =>
+        let focused_rect_for_hints: Option<slat_core.SlatRect> = .None
+
+        for idx in 0u64..rects.len() {
+            let rect = rects[idx]
+            if !rect.visible {
+                continue
+            }
+            if rect.focused {
+                focused_rect_for_hints = .Some(rect)
+            }
+            let .Some(slat_idx) = find_slat_in_space(space, idx, rect.slat_id) else {
+                continue
+            }
+            let slat = space.slats[slat_idx]
+            let sid = slat.id
+
+            // Clamp card bounds into the visible canvas so partially panned Strip cards never trigger overflow lint.
+            let x0 = slat_core.f32_clamp(rect.x, 0.0f32, vw)
+            let y0 = slat_core.f32_clamp(rect.y, 0.0f32, vh)
+            let x1 = slat_core.f32_clamp(rect.x + rect.width, 0.0f32, vw)
+            let y1 = slat_core.f32_clamp(rect.y + rect.height, 0.0f32, vh)
+            let card_w = x1 - x0
+            let card_h = y1 - y0
+            if card_w < 24.0f32 || card_h < SLAT_HEADER_HEIGHT + 8.0f32 {
+                continue
+            }
+
+            let host = url_host(slat.url)
+            let is_https = slat.url.starts_with("https://")
+            let title_text = if slat.title.is_empty() { slat.url.clone() } else { slat.title.clone() }
+            let is_devtools = app.devtools_target_for(sid) is .Some(_)
+            let starred = app.is_url_bookmarked(slat.url)
+
+            let border_w: f32 = if rect.focused {
+                match pal.focus_style {
+                    .AppleRing => 2.0f32
+                    .NeonGlow => 1.5f32
+                    .AuroraRim => 1.5f32
+                    .Hairline => 1.0f32
+                    .TopStripe => 1.0f32
+                }
+            } else {
+                1.0f32
+            }
+            let sh = pal.slat_shadow(rect.focused)
+            let card_st = v.style(ui.Style {
+                bg: .Some(pal.surface),
+                border_w,
+                border: .Some(if rect.focused { pal.border_focus } else { pal.border_subtle }),
+                radius: pal.slat_radius,
+                corners: .Rounded,
+                clip_children: true,
+                shadow_blur: sh.blur,
+                shadow_dy: sh.y,
+                shadow_alpha: sh.color.a,
+            })
+            let hdr_st = v.style(ui.Style {
+                bg: .Some(if rect.focused { pal.surface } else { pal.rail_bg }),
+                clip_children: true,
+            })
+
+            let has_top_stripe = rect.focused && pal.focus_style == .TopStripe && (pal.focus_stripe_color is .Some(_))
+            let has_save_banner = if app.save_banner is .Some(b) { b.slat_id == sid } else { false }
+            let extra_chrome_h: f32 = (if has_top_stripe { 3.0f32 } else { 0.0f32 })
+                + (if has_save_banner { 35.0f32 } else { 0.0f32 })
+            let surf_w = slat_core.f32_max(card_w - border_w * 2.0f32, 1.0f32)
+            let surf_h = slat_core.f32_max(card_h - border_w * 2.0f32 - SLAT_HEADER_HEIGHT - extra_chrome_h, 1.0f32)
+
+            v.col_at("slat-pos", idx, ui.Box {
+                w: .Fill,
+                h: .Fill,
+                pad: ui.Insets { left: x0, top: y0, right: 0.0f32, bottom: 0.0f32 },
+            }) { mut v =>
+                v.col("slat-card", ui.Box {
+                    w: .Fixed { pt: card_w },
+                    h: .Fixed { pt: card_h },
+                    style: card_st,
+                }) { mut v =>
+                    if has_top_stripe {
+                        if pal.focus_stripe_color is .Some(stripe_col) {
+                            let st_bar = v.style(ui.Style { bg: .Some(stripe_col) })
+                            v.rect("focus-stripe", ui.Box { w: .Fill, h: .Fixed { pt: 3.0f32 }, style: st_bar })
+                        }
+                    }
+
+                    // Slat header bar
+                    v.col("slat-hdr-wrap", ui.Box { w: .Fill, h: .Fixed { pt: SLAT_HEADER_HEIGHT } }) { mut v =>
+                        v.row("slat-header", ui.Box {
+                            w: .Fill,
+                            h: .Fixed { pt: SLAT_HEADER_HEIGHT - 1.0f32 },
+                            gap: 7.0f32,
+                            align: .Center,
+                            pad: ui.Insets.xy(10.0f32, 0.0f32),
+                            style: hdr_st,
+                        }) { mut v =>
+                            // Protocol / DevTools indicator
+                            if is_devtools {
+                                v.row("proto-dev", ui.Box {
+                                    w: .Hug,
+                                    h: .Hug,
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: dev_pill_st,
+                                }) { mut v =>
+                                    v.text("t", "DEV", badge_accent)
+                                }
+                            } else if is_https {
+                                draw_status_dot(mut v, "proto-https", if rect.focused { pal.success } else { pal.fg_subtle }, 6.0f32)
+                            } else {
+                                v.row("proto-http", ui.Box {
+                                    w: .Hug,
+                                    h: .Hug,
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: http_pill_st,
+                                }) { mut v =>
+                                    v.text("t", "HTTP", badge_warn)
+                                }
+                            }
+
+                            // Title + host
+                            let show_host = !host.is_empty() && card_w >= 340.0f32
+                            let host_budget: u64 = if show_host { 20u64 } else { 0u64 }
+                            let host_elided = if show_host { elide_text(host, host_budget) } else { "" }
+                            let title_px = slat_core.f32_max(card_w - 230.0f32 - (if show_host { 150.0f32 } else { 0.0f32 }), 64.0f32)
+                            let title_chars = std.num.max(8u64, (title_px / 8.5f32).to_u64())
+                            v.row("title-host", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 5.0f32,
+                                align: .Center,
+                                style: v.style(ui.Style { clip_children: true }),
+                            }) { mut v =>
+                                v.text_box("title", elide_text(title_text, title_chars), .Fill, .Hug, if rect.focused { title_fg } else { title_muted })
+                                if show_host {
+                                    v.text("sep", "·", title_subtle)
+                                    v.text("host", host_elided, badge_subtle)
+                                }
+                            }
+
+                            if slat.is_loading {
+                                v.text("loading", "…", badge_accent)
+                            }
+
+                            if slat.blocked_count > 0u32 && card_w >= 360.0f32 {
+                                v.row("shield", ui.Box {
+                                    w: .Hug,
+                                    h: .Hug,
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: shield_pill_st,
+                                }) { mut v =>
+                                    v.text("b", "${slat.blocked_count} blocked", badge_muted)
+                                }
+                            }
+
+                            // Bookmark toggle
+                            v.row("bookmark", ui.Box {
+                                w: .Fixed { pt: 22.0f32 },
+                                h: .Fixed { pt: 22.0f32 },
+                                align: .Center,
+                                justify: .Center,
+                                style: hdr_btn_st,
+                            }) { mut v =>
+                                v.text("star", if starred { "★" } else { "☆" }, if starred { compact_accent } else { compact_subtle })
+                            }
+                            v.on_click(.ToggleBookmarkForSlat(sid))
+
+                            // Deadbolt Key button
+                            v.row("key", ui.Box {
+                                w: .Hug,
+                                h: .Fixed { pt: 22.0f32 },
+                                align: .Center,
+                                justify: .Center,
+                                style: hdr_text_btn_st,
+                            }) { mut v =>
+                                v.text("k", "Key", compact_muted)
+                            }
+                            v.on_click(.OpenDeadboltForSlat(sid))
+
+                            // Close Slat button
+                            v.row("close", ui.Box {
+                                w: .Fixed { pt: 22.0f32 },
+                                h: .Fixed { pt: 22.0f32 },
+                                align: .Center,
+                                justify: .Center,
+                                style: hdr_btn_st,
+                            }) { mut v =>
+                                v.text("x", "×", title_subtle)
+                            }
+                            v.on_click(.CloseSlat(sid))
+                        }
+                        v.on_click(.FocusSlat(sid))
+                        draw_hairline_h(mut v, "hdr-div", pal)
+                    }
+
+                    // Optional inline SaveLoginBanner
+                    if has_save_banner {
+                        if app.save_banner is .Some(banner) {
+                            draw_inline_save_banner(banner, pal, mut v)
+                        }
+                    }
+
+                    // Web viewport surface (`IOSurfaceRef` external texture slot or styled placeholder/crashed view)
+                    let slot_entry = app.surface_slots.lookup(sid)
+                    let live_slot: Option<ui.ExternalSlot> = if slot_entry is .Some(se) {
+                        if se.has_frame { ui.ExternalSlot.new(se.slot_raw) } else { .None }
+                    } else {
+                        .None
+                    }
+
+                    v.col("slat-surface", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        align: .Center,
+                        justify: .Center,
+                        style: v.style(ui.Style {
+                            bg: .Some(if slat.crashed { pal.well } else { pal.surface }),
+                            clip_children: true,
+                        }),
+                    }) { mut v =>
+                        if slat.crashed {
+                            let err_st = v.style(ui.Style {
+                                color: .Some(pal.danger),
+                                font: pal.font_sans(13.0f32, 500.0f32),
+                                text_trim: .Cap,
+                            })
+                            v.text("crashed", "Slat renderer crashed — reloading...", err_st)
+                        } else if live_slot is .Some(ext_slot) {
+                            v.image("iosurf", ui.Size { w: surf_w, h: surf_h }, ui.ImageId.external(ext_slot))
+                        } else {
+                            // Styled waiting-for-first-frame placeholder
+                            let ph_title = v.style(ui.Style {
+                                color: .Some(pal.fg_muted),
+                                font: pal.font_sans(13.0f32, 500.0f32),
+                                text_trim: .Cap,
+                            })
+                            v.col("placeholder", ui.Box {
+                                w: .Hug,
+                                h: .Hug,
+                                gap: 6.0f32,
+                                align: .Center,
+                            }) { mut v =>
+                                let ph_label = if !host.is_empty() { host } else { title_text }
+                                v.text("host", elide_text(ph_label, 32u64), ph_title)
+                                v.text("sub", if slat.is_loading { "Loading page…" } else { "Ready" }, badge_subtle)
+                            }
+                        }
+                    }
+                    v.on_input({ move ev =>
+                        match ev.kind {
+                            .Down { button, clicks } => .Send(.SlatPointer {
+                                slat_id: sid,
+                                kind: .Down,
+                                x: slat_core.f32_max(ev.x, 0.0f32),
+                                y: slat_core.f32_max(ev.y, 0.0f32),
+                                button: .Some(ui_button_to_ipc(button)),
+                                click_count: if clicks > 0u32 { clicks } else { 1u32 },
+                                mods: ev.mods,
+                            })
+                            .Move => .Send(.SlatPointer {
+                                slat_id: sid,
+                                kind: .Move,
+                                x: slat_core.f32_max(ev.x, 0.0f32),
+                                y: slat_core.f32_max(ev.y, 0.0f32),
+                                button: .None,
+                                click_count: 0u32,
+                                mods: ev.mods,
+                            })
+                            .Up { button } => .Send(.SlatPointer {
+                                slat_id: sid,
+                                kind: .Up,
+                                x: slat_core.f32_max(ev.x, 0.0f32),
+                                y: slat_core.f32_max(ev.y, 0.0f32),
+                                button: .Some(ui_button_to_ipc(button)),
+                                click_count: 1u32,
+                                mods: ev.mods,
+                            })
+                            .Leave => .Send(.SlatPointer {
+                                slat_id: sid,
+                                kind: .Leave,
+                                x: 0.0f32,
+                                y: 0.0f32,
+                                button: .None,
+                                click_count: 0u32,
+                                mods: ui.Mods {},
+                            })
+                            .Wheel { dx, dy, .. } => .Send(.SlatWheel {
+                                slat_id: sid,
+                                x: slat_core.f32_max(ev.x, 0.0f32),
+                                y: slat_core.f32_max(ev.y, 0.0f32),
+                                dx,
+                                dy,
+                                mods: ev.mods,
+                            })
+                            _ => .Pass
+                        }
+                    })
+                }
+            }
+        }
+
+        // Hint mode overlay over focused Slat
+        if app.input_mode == .Hint {
+            if focused_rect_for_hints is .Some(fr) {
+                draw_hint_overlay(app, pal, fr, vw, vh, mut v)
+            }
+        }
+
+        // Tile pagination pill (top-right inside workspace canvas)
+        if pagination_pill is .Some(pill_txt) {
+            let pill_st = v.style(floating_card_style(pal, 999.0f32))
+            v.row("tile-pagination-wrap", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                justify: .End,
+                align: .Start,
+                pad: ui.Insets { left: 14.0f32, top: 12.0f32, right: 14.0f32, bottom: 12.0f32 },
+            }) { mut v =>
+                v.row("tile-pagination-pill", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .Center,
+                    pad: ui.Insets.xy(10.0f32, 5.0f32),
+                    style: pill_st,
+                }) { mut v =>
+                    v.text("p", pill_txt, badge_muted)
+                }
+            }
+        }
+
+        // Optional Bottom Dock (macOS Glass StripDots / Paper Studio CommandPill)
+        if vw >= 520.0f32 && vh >= 280.0f32 && app.input_mode != .Hint {
+            match pal.bottom_dock {
+                .None => ()
+                .StripDots => {
+                    let total_dots = if space.slats.len() > 7u64 { 7u64 } else { space.slats.len() }
+                    let focused_idx: u64 = 0u64
+                    if space.focused_slat is .Some(fid) {
+                        for i in 0u64..space.slats.len() {
+                            if space.slats[i].id == fid {
+                                focused_idx = i
+                                break
+                            }
+                        }
+                    }
+                    let dock_st = v.style(floating_card_style(pal, 999.0f32))
+                    let dock_btn_st = v.style(ui.Style {
+                        hover_bg: .Some(pal.surface_hover),
+                        radius: 5.0f32,
+                        pad: ui.Insets.xy(5.0f32, 2.0f32),
+                    })
+                    v.col("bottom-dock-wrap", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        justify: .End,
+                        align: .Center,
+                        pad: ui.Insets { left: 12.0f32, top: 12.0f32, right: 12.0f32, bottom: 12.0f32 },
+                    }) { mut v =>
+                        v.row("bottom-strip-dock", ui.Box {
+                            w: .Hug,
+                            h: .Hug,
+                            gap: 8.0f32,
+                            align: .Center,
+                            pad: ui.Insets.xy(12.0f32, 5.0f32),
+                            style: dock_st,
+                        }) { mut v =>
+                            v.row("dots", ui.Box { w: .Hug, h: .Hug, gap: 4.0f32, align: .Center }) { mut v =>
+                                for i in 0u64..total_dots {
+                                    let is_act = i == focused_idx
+                                    let d_st = v.style(ui.Style {
+                                        bg: .Some(if is_act { pal.accent } else { color_alpha(pal.fg_subtle, 0.45f32) }),
+                                        corners: .Capsule,
+                                    })
+                                    v.rect("d_${i}", ui.Box {
+                                        w: .Fixed { pt: if is_act { 14.0f32 } else { 5.5f32 } },
+                                        h: .Fixed { pt: 5.5f32 },
+                                        style: d_st,
+                                    })
+                                }
+                            }
+                            draw_hairline_v(mut v, "sep", 11.0f32, pal)
+                            v.row("bottom-dock-tile-btn", ui.Box {
+                                w: .Hug,
+                                h: .Fixed { pt: 20.0f32 },
+                                align: .Center,
+                                justify: .Center,
+                                style: dock_btn_st,
+                            }) { mut v =>
+                                v.text("t", if is_strip { "Tile  t" } else { "Strip  t" }, compact_muted)
+                            }
+                            v.on_click(.ToggleLayoutMode)
+
+                            v.row("bottom-dock-hints-btn", ui.Box {
+                                w: .Hug,
+                                h: .Fixed { pt: 20.0f32 },
+                                align: .Center,
+                                justify: .Center,
+                                style: dock_btn_st,
+                            }) { mut v =>
+                                v.text("h", "Hints  f", compact_muted)
+                            }
+                            v.on_click(.EnterHintMode { new_slat: false })
+                        }
+                    }
+                }
+                .CommandPill => {
+                    let dock_st = v.style(floating_card_style(pal, 999.0f32))
+                    let cmd_chip_st = v.style(ui.Style {
+                        bg: .Some(pal.fg),
+                        radius: 5.0f32,
+                        pad: ui.Insets.xy(6.0f32, 2.0f32),
+                    })
+                    v.col("bottom-dock-wrap", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        justify: .End,
+                        align: .Center,
+                        pad: ui.Insets { left: 12.0f32, top: 12.0f32, right: 12.0f32, bottom: 12.0f32 },
+                    }) { mut v =>
+                        v.row("bottom-command-dock", ui.Box {
+                            w: .Hug,
+                            h: .Fixed { pt: 34.0f32 },
+                            gap: 9.0f32,
+                            align: .Center,
+                            pad: ui.Insets.xy(13.0f32, 0.0f32),
+                            style: dock_st,
+                        }) { mut v =>
+                            draw_status_dot(mut v, "dot", pal.accent, 7.0f32)
+                            v.text("prompt", "Search, jump, or type a URL…", compact_muted)
+                            draw_hairline_v(mut v, "sep", 14.0f32, pal)
+                            draw_kbd_pill(mut v, "k-f", "f", pal)
+                            draw_kbd_pill(mut v, "k-t", "t", pal)
+                            v.row("k-cmdk", ui.Box {
+                                w: .Hug,
+                                h: .Hug,
+                                align: .Center,
+                                justify: .Center,
+                                style: cmd_chip_st,
+                            }) { mut v =>
+                                v.text("k", "⌘K", badge_surface)
+                            }
+                        }
+                        v.on_click(.OpenOmnibar { mode: .NavigateCurrent, prefill: "" })
+                    }
+                }
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, .. } => {
+                if is_strip && dx.abs() > dy.abs() * 1.2f32 && dx.abs() > 0.5f32 && !ev.mods.opt {
+                    .Send(.PanStrip(dx))
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}

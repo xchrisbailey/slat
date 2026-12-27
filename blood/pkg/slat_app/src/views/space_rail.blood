@@ -1,0 +1,668 @@
+namespace slat_app
+
+/// Compact geometric layout icon (Strip bars vs Tile 2x2 grid).
+pub fn draw_layout_glyph(mut v: ui.View<SlatMsg>, key: str, mode: slat_core.LayoutMode, glyph_color: ui.Color) {
+    let full_st = v.style(ui.Style { bg: .Some(glyph_color), radius: 1.5f32 })
+    let mid_st = v.style(ui.Style { bg: .Some(color_alpha(glyph_color, 0.55f32)), radius: 1.5f32 })
+    let tile_full_st = v.style(ui.Style { bg: .Some(glyph_color), radius: 1.0f32 })
+    let tile_dim_st = v.style(ui.Style { bg: .Some(color_alpha(glyph_color, 0.65f32)), radius: 1.0f32 })
+    match mode {
+        .Strip => {
+            v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0f32, align: .Center }) { mut v =>
+                v.rect("s0", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 10.0f32 }, style: full_st })
+                v.rect("s1", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 10.0f32 }, style: mid_st })
+            }
+        }
+        .Tile => {
+            v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+                v.row("r0", ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+                    v.rect("c0", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 4.5f32 }, style: tile_full_st })
+                    v.rect("c1", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 4.5f32 }, style: tile_full_st })
+                }
+                v.row("r1", ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+                    v.rect("c0", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 4.5f32 }, style: tile_full_st })
+                    v.rect("c1", ui.Box { w: .Fixed { pt: 4.5f32 }, h: .Fixed { pt: 4.5f32 }, style: tile_dim_st })
+                }
+            }
+        }
+    }
+}
+
+/// Compact 3x2 Overview grid glyph.
+pub fn draw_overview_glyph(mut v: ui.View<SlatMsg>, key: str, glyph_color: ui.Color) {
+    let full_st = v.style(ui.Style { bg: .Some(glyph_color), radius: 1.0f32 })
+    let dim1_st = v.style(ui.Style { bg: .Some(color_alpha(glyph_color, 0.65f32)), radius: 1.0f32 })
+    let dim2_st = v.style(ui.Style { bg: .Some(color_alpha(glyph_color, 0.45f32)), radius: 1.0f32 })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+        v.row("r0", ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+            v.rect("c0", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: full_st })
+            v.rect("c1", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: full_st })
+            v.rect("c2", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: dim1_st })
+        }
+        v.row("r1", ui.Box { w: .Hug, h: .Hug, gap: 1.5f32 }) { mut v =>
+            v.rect("c0", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: full_st })
+            v.rect("c1", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: dim1_st })
+            v.rect("c2", ui.Box { w: .Fixed { pt: 3.5f32 }, h: .Fixed { pt: 3.5f32 }, style: dim2_st })
+        }
+    }
+}
+
+/// Formats a 2-digit zero-padded Space index (`01`, `02`, ...) for Neo-Tokyo styling.
+priv fn format_two_digit(n: u64) -> str {
+    if n < 10u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Renders the list of Space pills inside the top Space rail.
+priv fn draw_space_rail_pills(
+    app: SlatApp,
+    pal: ThemePalette,
+    segmented_spaces: bool,
+    paper_dots: bool,
+    neo_style: bool,
+    pill_active_st: ui.StyleId,
+    pill_idle_st: ui.StyleId,
+    label_fg: ui.StyleId,
+    label_muted: ui.StyleId,
+    badge_accent: ui.StyleId,
+    badge_muted: ui.StyleId,
+    badge_subtle: ui.StyleId,
+    container_bg_active: ui.StyleId,
+    container_bg_idle: ui.StyleId,
+    container_txt_active: ui.StyleId,
+    container_txt_idle: ui.StyleId,
+    mut v: ui.View<SlatMsg>,
+) {
+    for idx in 0u64..app.workspace.spaces.len() {
+        let sp = app.workspace.spaces[idx]
+        let active = sp.id == app.workspace.active_space
+        let sid = sp.id
+        let badge_num = idx + 1u64
+        let dot_color = pal.space_dot_color(idx)
+        let pill_h: f32 = if segmented_spaces { 22.0f32 } else { 24.0f32 }
+        v.row_at("space-pill", idx, ui.Box {
+            w: .Hug,
+            h: .Fixed { pt: pill_h },
+            gap: 6.0f32,
+            align: .Center,
+            justify: .Center,
+            style: if active { pill_active_st } else { pill_idle_st },
+        }) { mut v =>
+            if active {
+                if neo_style {
+                    v.text("num", format_two_digit(badge_num), badge_accent)
+                } else {
+                    draw_status_dot(mut v, "dot", dot_color, 5.5f32)
+                }
+            } else if paper_dots {
+                draw_status_dot(mut v, "dot", color_alpha(dot_color, 0.75f32), 5.5f32)
+            } else if neo_style {
+                v.text("num", format_two_digit(badge_num), badge_subtle)
+            } else if !segmented_spaces {
+                v.text("num", "${badge_num}", badge_subtle)
+            }
+
+            v.text("nm", sp.name, if active { label_fg } else { label_muted })
+
+            if sp.container.badge_label() is .Some(cid) {
+                v.row("cid", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .Center,
+                    style: if active { container_bg_active } else { container_bg_idle },
+                }) { mut v =>
+                    v.text("t", cid, if active { container_txt_active } else { container_txt_idle })
+                }
+            }
+
+            if !segmented_spaces {
+                v.text("cnt", "${sp.slats.len()}", if active { badge_muted } else { badge_subtle })
+            }
+        }
+        v.on_click(.SwitchSpace(sid))
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button: .Right, .. } => .Send(.OpenSpaceManager(.Some(sid)))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// Renders the compact top Space HUD rail (`SPACE_RAIL_HEIGHT` = 36pt) with traffic-light clearance,
+/// window-drag region, Space pills, container badges, layout/overview toggles, Vault/mode/Downloads/
+/// Update/Shield/Settings/Help triggers.
+pub fn draw_space_rail(
+    app: SlatApp,
+    pal: ThemePalette,
+    titlebar_inset: f32,
+    win_w: f32,
+    mut v: ui.View<SlatMsg>,
+) {
+    let preset = pal.preset
+    let segmented_spaces = preset == .MacOsGlass
+    let paper_dots = preset == .PaperStudio
+    let neo_style = preset == .NeoTokyo
+
+    let label_fg = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let label_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(12.0f32, 500.0f32), text_trim: .Cap })
+    let compact_fg = v.style(ui.Style { color: .Some(pal.fg), font: pal.font_sans(11.5f32, 500.0f32), text_trim: .Cap })
+    let compact_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_sans(11.5f32, 500.0f32), text_trim: .Cap })
+    let compact_accent = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_sans(11.5f32, 500.0f32), text_trim: .Cap })
+    let badge_accent = v.style(ui.Style { color: .Some(pal.accent), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_muted = v.style(ui.Style { color: .Some(pal.fg_muted), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_subtle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let badge_pill_fg = v.style(ui.Style { color: .Some(pal.pill_fg), font: pal.font_mono(10.5f32), text_trim: .Cap })
+    let container_txt_active = v.style(ui.Style { color: .Some(pal.pill_fg), font: pal.font_mono(10.0f32), text_trim: .Cap })
+    let container_txt_idle = v.style(ui.Style { color: .Some(pal.fg_subtle), font: pal.font_mono(10.0f32), text_trim: .Cap })
+
+    let pill_radius: f32 = if paper_dots { 12.0f32 } else { 7.0f32 }
+    let pill_active_st = if neo_style {
+        v.style(ui.Style {
+            bg: .Some(pal.accent_soft),
+            border_w: 1.0f32,
+            border: .Some(pal.border_focus),
+            radius: pill_radius,
+            pad: ui.Insets.xy(if segmented_spaces { 9.0f32 } else { 10.0f32 }, 0.0f32),
+            shadow_blur: if pal.glow_color is .Some(_) { 10.0f32 } else { 0.0f32 },
+            shadow_alpha: if pal.glow_color is .Some(_) { 0.35f32 } else { 0.0f32 },
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.surface),
+            border_w: 1.0f32,
+            border: .Some(pal.border_subtle),
+            radius: pill_radius,
+            pad: ui.Insets.xy(if segmented_spaces { 9.0f32 } else { 10.0f32 }, 0.0f32),
+            shadow_blur: 3.0f32,
+            shadow_dy: 1.0f32,
+            shadow_alpha: if pal.is_dark { 0.28f32 } else { 0.08f32 },
+        })
+    }
+    let pill_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: pill_radius,
+        pad: ui.Insets.xy(if segmented_spaces { 9.0f32 } else { 10.0f32 }, 0.0f32),
+    })
+    let container_bg_active = v.style(ui.Style {
+        bg: .Some(pal.accent_soft),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(5.0f32, 1.0f32),
+    })
+    let container_bg_idle = v.style(ui.Style {
+        bg: .Some(pal.well),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(5.0f32, 1.0f32),
+    })
+    let icon_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+    })
+    let icon_btn_active_st = v.style(ui.Style {
+        bg: .Some(pal.surface_active),
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+    })
+    let text_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(8.0f32, 0.0f32),
+    })
+    let text_btn_active_st = v.style(ui.Style {
+        bg: .Some(pal.surface_active),
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 7.0f32,
+        pad: ui.Insets.xy(8.0f32, 0.0f32),
+    })
+    let well_group_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 8.0f32,
+        pad: ui.Insets.all(2.0f32),
+    })
+
+    let left_pad: f32 = if titlebar_inset > 0.0f32 { titlebar_inset + 14.0f32 } else { 12.0f32 }
+    let rail_st = v.style(ui.Style {
+        bg: .Some(pal.rail_bg),
+        vibrancy: pal.shell_material is .Some(_),
+        clip_children: true,
+    })
+
+    v.col("space-rail-wrap", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_RAIL_HEIGHT } }) { mut v =>
+        v.row("space-rail", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: SPACE_RAIL_HEIGHT - 1.0f32 },
+            gap: 8.0f32,
+            align: .Center,
+            pad: ui.Insets { left: left_pad, top: 0.0f32, right: 12.0f32, bottom: 0.0f32 },
+            style: rail_st,
+        }) { mut v =>
+            // Left: Space pills + add/manage buttons + drag spacer
+            v.row("space-pills", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 4.0f32,
+                align: .Center,
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                if segmented_spaces {
+                    v.row("spaces-seg", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 2.0f32,
+                        align: .Center,
+                        style: well_group_st,
+                    }) { mut v =>
+                        draw_space_rail_pills(
+                            app, pal, segmented_spaces, paper_dots, neo_style,
+                            pill_active_st, pill_idle_st, label_fg, label_muted,
+                            badge_accent, badge_muted, badge_subtle,
+                            container_bg_active, container_bg_idle, container_txt_active, container_txt_idle,
+                            mut v,
+                        )
+                    }
+                } else {
+                    v.row("spaces-row", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 4.0f32,
+                        align: .Center,
+                    }) { mut v =>
+                        draw_space_rail_pills(
+                            app, pal, segmented_spaces, paper_dots, neo_style,
+                            pill_active_st, pill_idle_st, label_fg, label_muted,
+                            badge_accent, badge_muted, badge_subtle,
+                            container_bg_active, container_bg_idle, container_txt_active, container_txt_idle,
+                            mut v,
+                        )
+                    }
+                }
+
+                // Add Space (+)
+                v.row("space-new-btn", ui.Box {
+                    w: .Fixed { pt: 24.0f32 },
+                    h: .Fixed { pt: 24.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: icon_btn_st,
+                }) { mut v =>
+                    v.text("plus", "+", label_muted)
+                }
+                v.on_click(.OpenNewSpaceModal)
+
+                // Manage Spaces (···)
+                v.row("space-manage-btn", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 24.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if app.space_manager.open { text_btn_active_st } else { text_btn_st },
+                }) { mut v =>
+                    v.text("dots", "···", if app.space_manager.open { compact_fg } else { compact_muted })
+                }
+                v.on_click(.OpenSpaceManager(.None))
+
+                // Empty drag area in the Space rail
+                v.row("rail-drag-spacer", ui.Box { w: .Fill, h: .Fixed { pt: 24.0f32 } }) { mut _v => () }
+                v.on_input({ move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => .Send(.StartWindowDrag)
+                        _ => .Pass
+                    }
+                })
+            }
+
+            // Optional center URL/Search trigger pill on wider viewports for MacOsGlass & NeoTokyo
+            let show_center_pill = win_w >= 1040.0f32 && (preset == .MacOsGlass || preset == .NeoTokyo)
+            if show_center_pill {
+                let focused_host: str = {
+                    let act_sp = app.workspace.active_space_view()
+                    let h: str = ""
+                    if act_sp.focused_slat is .Some(fid) {
+                        for sl in act_sp.slats {
+                            if sl.id == fid {
+                                h = url_host(sl.url)
+                                break
+                            }
+                        }
+                    }
+                    h
+                }
+                let (prompt_text, shortcut_hint): (str, str) = if neo_style {
+                    ("Search or jump…", "⌘K")
+                } else if !focused_host.is_empty() {
+                    (focused_host, "⌘L")
+                } else {
+                    ("Search or enter address", "⌘L")
+                }
+                let center_st = v.style(ui.Style {
+                    bg: .Some(if neo_style { pal.well } else { color_alpha(pal.surface, 0.86f32) }),
+                    hover_bg: .Some(pal.surface_hover),
+                    pressed_bg: .Some(pal.surface_press),
+                    border_w: 1.0f32,
+                    border: .Some(pal.border_subtle),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(10.0f32, 0.0f32),
+                })
+                v.row("rail-search-trigger", ui.Box {
+                    w: .Fixed { pt: 210.0f32 },
+                    h: .Fixed { pt: 24.0f32 },
+                    gap: 6.0f32,
+                    align: .Center,
+                    style: center_st,
+                }) { mut v =>
+                    v.text_box("prompt", elide_text(prompt_text, 20u64), .Fill, .Hug, compact_muted)
+                    v.text("hk", shortcut_hint, badge_subtle)
+                }
+                v.on_click(.OpenOmnibar {
+                    mode: if neo_style { .SpaceSwitcher } else { .NavigateCurrent },
+                    prefill: "",
+                })
+            }
+
+            // Right utility cluster
+            v.row("right-pills", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 4.0f32,
+                align: .Center,
+            }) { mut v =>
+                if app.status_notice is .Some(notice) {
+                    v.row("status-notice", ui.Box {
+                        w: .Hug,
+                        max_w: if show_center_pill { 150.0f32 } else { 220.0f32 },
+                        h: .Hug,
+                        align: .Center,
+                        pad: ui.Insets.xy(6.0f32, 0.0f32),
+                        style: v.style(ui.Style { clip_children: true }),
+                    }) { mut v =>
+                        v.text("n", elide_text(notice, 18u64), compact_muted)
+                    }
+                }
+
+                let show_downloads = !app.downloads.is_empty() || !app.download_history.is_empty() || app.downloads_open
+                if show_downloads {
+                    let active_dl = for d in app.downloads {
+                        if !d.done {
+                            break true
+                        }
+                    } else { false }
+                    v.row("downloads-pill", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 24.0f32 },
+                        gap: 5.0f32,
+                        align: .Center,
+                        justify: .Center,
+                        style: if app.downloads_open { text_btn_active_st } else { text_btn_st },
+                    }) { mut v =>
+                        if active_dl {
+                            draw_status_dot(mut v, "dot", pal.accent, 6.0f32)
+                        }
+                        v.text("lbl", "Downloads", if app.downloads_open || active_dl { compact_fg } else { compact_muted })
+                    }
+                    v.on_click(.ToggleDownloads)
+                }
+
+                // Update pill
+                let update_info: Option<(str, bool)> = match app.update_state {
+                    .Available(r) => .Some(("↑ v${r.version}", true))
+                    .Downloading { progress_pct, .. } => match progress_pct {
+                        .Some(pct) => .Some(("Updating ${pct}%", false))
+                        .None => .Some(("Updating…", false))
+                    }
+                    .Verifying { .. } => .Some(("Verifying…", false))
+                    .Installing { .. } => .Some(("Restarting…", false))
+                    _ => .None
+                }
+                if update_info is .Some((ulabel, is_avail)) {
+                    let upd_st = if is_avail {
+                        v.style(ui.Style {
+                            bg: .Some(pal.accent_soft),
+                            hover_bg: .Some(pal.surface_hover),
+                            border_w: 1.0f32,
+                            border: .Some(pal.border_focus),
+                            radius: 7.0f32,
+                            pad: ui.Insets.xy(8.0f32, 0.0f32),
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(pal.surface),
+                            border_w: 1.0f32,
+                            border: .Some(pal.border_subtle),
+                            radius: 7.0f32,
+                            pad: ui.Insets.xy(8.0f32, 0.0f32),
+                        })
+                    }
+                    v.row("update-pill", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 24.0f32 },
+                        gap: 5.0f32,
+                        align: .Center,
+                        justify: .Center,
+                        style: upd_st,
+                    }) { mut v =>
+                        draw_status_dot(mut v, "dot", pal.accent, 6.0f32)
+                        v.text("lbl", ulabel, if is_avail { compact_accent } else { compact_muted })
+                    }
+                    v.on_click(.OpenSettingsTab(.General))
+                }
+
+                // Space blocked shield counter on wider viewports for select presets
+                let space_blocked: u64 = 0u64
+                for sl in app.workspace.active_space_view().slats {
+                    space_blocked = space_blocked + sl.blocked_count.to_u64()
+                }
+                if space_blocked > 0u64
+                    && win_w >= 860.0f32
+                    && (preset == .NeoTokyo || preset == .PaperStudio || preset == .MacOsGlass)
+                {
+                    let shield_st = v.style(ui.Style {
+                        bg: .Some(pal.pill_bg),
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(8.0f32, 0.0f32),
+                    })
+                    v.row("rail-shield-pill", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 22.0f32 },
+                        gap: 4.0f32,
+                        align: .Center,
+                        justify: .Center,
+                        style: shield_st,
+                    }) { mut v =>
+                        draw_status_dot(mut v, "dot", pal.success, 5.5f32)
+                        v.text("cnt", "${space_blocked} blocked", badge_pill_fg)
+                    }
+                }
+
+                // Layout mode toggle (Strip / Tile)
+                let layout_mode = app.workspace.active_space_view().layout_mode
+                let layout_label = match layout_mode {
+                    .Strip => "Strip"
+                    .Tile => "Tile"
+                }
+                if paper_dots {
+                    let rocker_st = v.style(ui.Style {
+                        bg: .Some(pal.well),
+                        border_w: 1.0f32,
+                        border: .Some(pal.border_subtle),
+                        corners: .Capsule,
+                        pad: ui.Insets.all(2.0f32),
+                    })
+                    let seg_on = v.style(ui.Style {
+                        bg: .Some(pal.surface),
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(7.0f32, 0.0f32),
+                    })
+                    let seg_off = v.style(ui.Style {
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(7.0f32, 0.0f32),
+                    })
+                    v.row("layout-mode-pill", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 24.0f32 },
+                        gap: 2.0f32,
+                        align: .Center,
+                        style: rocker_st,
+                    }) { mut v =>
+                        v.row("seg-strip", ui.Box {
+                            w: .Hug,
+                            h: .Fixed { pt: 20.0f32 },
+                            align: .Center,
+                            justify: .Center,
+                            style: if layout_mode == .Strip { seg_on } else { seg_off },
+                        }) { mut v =>
+                            v.text("t", "Strip", if layout_mode == .Strip { compact_fg } else { compact_muted })
+                        }
+                        v.row("seg-tile", ui.Box {
+                            w: .Hug,
+                            h: .Fixed { pt: 20.0f32 },
+                            align: .Center,
+                            justify: .Center,
+                            style: if layout_mode == .Tile { seg_on } else { seg_off },
+                        }) { mut v =>
+                            v.text("t", "Tile", if layout_mode == .Tile { compact_fg } else { compact_muted })
+                        }
+                    }
+                    v.on_click(.ToggleLayoutMode)
+                } else {
+                    let lay_st = if neo_style || segmented_spaces {
+                        v.style(ui.Style {
+                            bg: .Some(pal.well),
+                            hover_bg: .Some(pal.surface_hover),
+                            pressed_bg: .Some(pal.surface_press),
+                            border_w: 1.0f32,
+                            border: .Some(pal.border_subtle),
+                            radius: 7.0f32,
+                            pad: ui.Insets.xy(8.0f32, 0.0f32),
+                        })
+                    } else {
+                        text_btn_st
+                    }
+                    v.row("layout-mode-pill", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 24.0f32 },
+                        gap: 5.0f32,
+                        align: .Center,
+                        justify: .Center,
+                        style: lay_st,
+                    }) { mut v =>
+                        draw_layout_glyph(mut v, "glyph", layout_mode, if neo_style { pal.accent } else { pal.fg_muted })
+                        v.text("lbl", layout_label, compact_fg)
+                    }
+                    v.on_click(.ToggleLayoutMode)
+                }
+
+                // Overview button
+                v.row("overview-pill", ui.Box {
+                    w: .Fixed { pt: 26.0f32 },
+                    h: .Fixed { pt: 24.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if app.overview.open { icon_btn_active_st } else { icon_btn_st },
+                }) { mut v =>
+                    draw_overview_glyph(mut v, "glyph", if app.overview.open { pal.fg } else { pal.fg_muted })
+                }
+                v.on_click(.ToggleOverview)
+
+                // Vault status pill
+                let (vault_text, vault_color): (str, ui.Color) = match app.vault_status {
+                    .Ready => ("Vault", pal.success)
+                    .Locked { touch_id_ready } => if touch_id_ready { ("Touch ID", pal.warning) } else { ("Locked", pal.warning) }
+                    .NotRunning => ("Offline", pal.fg_subtle)
+                    .ProtocolMismatch { .. } => ("Mismatch", pal.danger)
+                }
+                let vault_st = if paper_dots {
+                    v.style(ui.Style {
+                        bg: .Some(pal.surface),
+                        hover_bg: .Some(pal.surface_hover),
+                        pressed_bg: .Some(pal.surface_press),
+                        border_w: 1.0f32,
+                        border: .Some(pal.border_subtle),
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(8.0f32, 0.0f32),
+                    })
+                } else {
+                    text_btn_st
+                }
+                v.row("vault-status-pill", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 24.0f32 },
+                    gap: 5.0f32,
+                    align: .Center,
+                    justify: .Center,
+                    style: vault_st,
+                }) { mut v =>
+                    draw_status_dot(mut v, "dot", vault_color, 6.0f32)
+                    v.text("lbl", vault_text, compact_muted)
+                }
+                v.on_click(.OpenDeadboltPicker)
+
+                // Input mode badge
+                let (mode_bg, mode_color): (ui.Color, ui.Color) = match app.input_mode {
+                    .Normal => (pal.mode_normal_bg, pal.mode_normal_fg)
+                    .PassThrough => (pal.warning_soft, pal.warning)
+                    .Hint => (pal.accent_soft, pal.accent)
+                    .Overview => (pal.accent_soft, pal.accent)
+                    .WebInput => (pal.pill_bg, pal.success)
+                    _ => (pal.pill_bg, pal.pill_fg)
+                }
+                let mode_pill_st = v.style(ui.Style {
+                    bg: .Some(mode_bg),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(if pal.friendly_labels { 9.0f32 } else { 7.0f32 }, 0.0f32),
+                })
+                let mode_txt_st = v.style(ui.Style {
+                    color: .Some(mode_color),
+                    font: if pal.friendly_labels { pal.font_sans(11.5f32, 500.0f32) } else { pal.font_mono(10.0f32) },
+                    text_trim: .Cap,
+                })
+                v.row("input-mode-pill", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 22.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: mode_pill_st,
+                }) { mut v =>
+                    v.text("m", mode_label(app.input_mode, pal), mode_txt_st)
+                }
+
+                draw_hairline_v(mut v, "rail-sep", 14.0f32, pal)
+
+                // Settings button
+                v.row("settings-pill", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 24.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if app.settings.open { text_btn_active_st } else { text_btn_st },
+                }) { mut v =>
+                    v.text("lbl", "Settings", if app.settings.open { compact_fg } else { compact_muted })
+                }
+                v.on_click(.ToggleSettings)
+
+                // Help button
+                v.row("help-pill", ui.Box {
+                    w: .Fixed { pt: 24.0f32 },
+                    h: .Fixed { pt: 24.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if app.help_open { icon_btn_active_st } else { icon_btn_st },
+                }) { mut v =>
+                    v.text("q", "?", if app.help_open { compact_fg } else { compact_muted })
+                }
+                v.on_click(.ToggleHelp)
+            }
+        }
+        draw_hairline_h(mut v, "rail-bottom-div", pal)
+    }
+}

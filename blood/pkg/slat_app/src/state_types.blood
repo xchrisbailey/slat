@@ -1,0 +1,742 @@
+namespace slat_app
+
+/// Top HUD Space rail height in logical points.
+pub const SPACE_RAIL_HEIGHT: f32 = 36.0f32
+/// Left collapsible Space sidebar width when expanded, in logical points.
+pub const SIDEBAR_WIDTH_EXPANDED: f32 = 212.0f32
+/// Left collapsible Space sidebar width when collapsed, in logical points.
+pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 54.0f32
+/// Per-Slat header bar height in logical points.
+pub const SLAT_HEADER_HEIGHT: f32 = 30.0f32
+/// Horizontal/tile gap between Slats in logical points.
+pub const WORKSPACE_GAP: f32 = 6.0f32
+/// Gap between Space Overview grid cards in logical points.
+pub const OVERVIEW_GAP: f32 = 12.0f32
+/// Maximum external texture slots (`1..=64`, matching `ui.MAX_EXTERNAL`).
+pub const MAX_SURFACE_SLOTS: u32 = 64u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OmnibarMode {
+    NavigateCurrent,
+    NavigateNewSlat,
+    SpaceSwitcher,
+}
+
+pub struct OmnibarState {
+    pub open: bool = false
+    pub mode: OmnibarMode = .NavigateCurrent
+    pub query: str = ""
+    pub bookmark_hits: Vec<slat_core.BookmarkRecord> = []
+    pub history_hits: Vec<slat_core.HistoryHit> = []
+    pub selected: u64 = 0u64
+}
+
+pub struct FindBarState {
+    pub open: bool = false
+    pub query: str = ""
+    pub count: u32 = 0u32
+    pub active_ordinal: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct LoginFormContext {
+    pub slat_id: slat_core.SlatId
+    pub frame_id: str
+    pub origin: str
+    pub has_username: bool
+    pub has_password: bool
+    pub is_new_password: bool
+}
+
+pub struct DeadboltPickerState {
+    pub open: bool = false
+    pub slat_id: Option<slat_core.SlatId> = .None
+    pub frame_id: str = ""
+    pub origin: str = ""
+    pub logins: Vec<slat_deadbolt.LoginSummary> = []
+    pub selected: u64 = 0u64
+    pub loading: bool = false
+    pub error: Option<str> = .None
+    pub generated_preview: Option<(str, str)> = .None
+}
+
+@derive(Eq, Show)
+pub struct SaveLoginBanner {
+    pub slat_id: slat_core.SlatId
+    pub origin: str
+    pub url: str
+    pub title: str
+    pub username: str
+    pub password: str
+    pub existing_login_ref: Option<str>
+}
+
+pub enum PasskeyPromptKind {
+    Create {
+        user_id: str,
+        user_name: str,
+        user_display_name: str,
+        exclude: Vec<str>,
+    },
+    Get {
+        allow: Option<Vec<Option<str>>>,
+        passkeys: Vec<slat_deadbolt.PasskeySummary>,
+    },
+}
+
+pub struct PasskeyPromptState {
+    pub open: bool = false
+    pub slat_id: Option<slat_core.SlatId> = .None
+    pub request_id: u64 = 0u64
+    pub origin: str = ""
+    pub rp_id: Option<str> = .None
+    pub effective_rp_id: str = ""
+    pub challenge: str = ""
+    pub verify: slat_deadbolt.PasskeyVerify = .Preferred
+    pub selected: u64 = 0u64
+    pub loading: bool = false
+    pub busy: bool = false
+    pub can_verify: bool = true
+    pub error: Option<str> = .None
+    pub kind: PasskeyPromptKind = .Get { allow: .None, passkeys: [] }
+}
+
+pub struct PendingConditionalPasskey {
+    pub slat_id: slat_core.SlatId
+    pub request_id: u64
+    pub origin: str
+    pub rp_id: Option<str>
+    pub effective_rp_id: str
+    pub challenge: str
+    pub allow: Option<Vec<Option<str>>>
+    pub verify: slat_deadbolt.PasskeyVerify
+    pub passkeys: Vec<slat_deadbolt.PasskeySummary>
+    pub loaded: bool
+}
+
+pub enum DeadboltUiEvent {
+    StatusChanged(slat_deadbolt.VaultStatus),
+    Unlocked(Result<slat_deadbolt.UnlockOutcome, slat_deadbolt.DeadboltError>),
+    LoginsLoaded {
+        origin: str,
+        result: Result<Vec<slat_deadbolt.LoginSummary>, slat_deadbolt.DeadboltError>,
+    },
+    FillReady {
+        slat_id: slat_core.SlatId,
+        frame_id: str,
+        copy_otp_only: bool,
+        result: Result<slat_deadbolt.FillValues, slat_deadbolt.DeadboltError>,
+    },
+    PasswordGenerated {
+        slat_id: slat_core.SlatId,
+        frame_id: str,
+        result: Result<slat_deadbolt.GeneratedPassword, slat_deadbolt.DeadboltError>,
+    },
+    SubmitChecked {
+        banner: Option<SaveLoginBanner>,
+    },
+    Saved(Result<slat_deadbolt.SavedLogin, slat_deadbolt.DeadboltError>),
+    PasskeysListed {
+        request_id: u64,
+        conditional: bool,
+        slat_id: slat_core.SlatId,
+        result: Result<slat_deadbolt.PasskeyListResult, slat_deadbolt.DeadboltError>,
+    },
+    PasskeyCreated {
+        slat_id: slat_core.SlatId,
+        request_id: u64,
+        result: Result<slat_deadbolt.PasskeyCreatedResult, slat_deadbolt.DeadboltError>,
+    },
+    PasskeyAssertion {
+        slat_id: slat_core.SlatId,
+        request_id: u64,
+        conditional: bool,
+        result: Result<slat_deadbolt.PasskeyAssertionResult, slat_deadbolt.DeadboltError>,
+    },
+}
+
+@derive(Eq, Show)
+pub struct DownloadToast {
+    pub download_id: u64
+    pub filename: str
+    pub url: str
+    pub received_bytes: u64
+    pub total_bytes: Option<u64>
+    pub done: bool
+    pub success: bool
+    pub path: Option<str>
+    pub error: Option<str>
+}
+
+/// State for the zoomed-out Space Overview floating grid.
+pub struct OverviewState {
+    pub open: bool = false
+    pub session: Option<slat_core.OverviewHintSession> = .None
+    pub selected_index: u64 = 0u64
+}
+
+pub fn OverviewState.close(mut ov: OverviewState) {
+    ov.open = false
+    ov.session = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LibraryTab {
+    Bookmarks,
+    History,
+}
+
+pub struct LibraryPanelState {
+    pub open: bool = false
+    pub tab: LibraryTab = .Bookmarks
+    pub query: str = ""
+    pub selected_folder: Option<str> = .None
+    pub feedback: Option<str> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Keybindings,
+    Privacy,
+    Deadbolt,
+}
+
+pub const SETTINGS_TAB_ALL: [SettingsTab; 5] = [
+    .General,
+    .Appearance,
+    .Keybindings,
+    .Privacy,
+    .Deadbolt,
+]
+
+pub fn SettingsTab.label(t: SettingsTab) -> str {
+    match t {
+        .General => "General",
+        .Appearance => "Appearance",
+        .Keybindings => "Keybindings",
+        .Privacy => "Privacy",
+        .Deadbolt => "Deadbolt",
+    }
+}
+
+pub struct SettingsPanelState {
+    pub open: bool = false
+    pub tab: SettingsTab = .General
+    pub search_engine_input: str = ""
+    pub new_slat_url_input: str = ""
+    pub widevine_path_input: str = ""
+    pub recording_action: Option<str> = .None
+    pub feedback: Option<str> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SpaceManagerMode {
+    Manage,
+    Create,
+}
+
+pub struct SpaceManagerState {
+    pub open: bool = false
+    pub mode: SpaceManagerMode = .Manage
+    pub selected_space: Option<slat_core.SpaceId> = .None
+    pub name_input: str = ""
+    pub container_isolated: bool = false
+    pub container_input: str = ""
+    pub new_name_input: str = ""
+    pub new_container_isolated: bool = false
+    pub new_container_input: str = ""
+    pub confirm_delete: bool = false
+    pub feedback: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum ContextMenuAction {
+    OpenLinkNewSlat(str),
+    CopyText(str),
+    OpenImageNewSlat(str),
+    CopyImageUrl(str),
+    Edit(slat_ipc.EditCommand),
+    SearchSelection(str),
+    AutofillDeadbolt,
+    GoBack,
+    GoForward,
+    Reload,
+    CopyPageUrl(str),
+    InspectElement { x: i32, y: i32 },
+}
+
+pub fn ContextMenuAction.duplicate(a: ContextMenuAction) -> ContextMenuAction {
+    match a {
+        .OpenLinkNewSlat(s) => .OpenLinkNewSlat(s.clone())
+        .CopyText(s) => .CopyText(s.clone())
+        .OpenImageNewSlat(s) => .OpenImageNewSlat(s.clone())
+        .CopyImageUrl(s) => .CopyImageUrl(s.clone())
+        .Edit(c) => .Edit(c)
+        .SearchSelection(s) => .SearchSelection(s.clone())
+        .AutofillDeadbolt => .AutofillDeadbolt
+        .GoBack => .GoBack
+        .GoForward => .GoForward
+        .Reload => .Reload
+        .CopyPageUrl(s) => .CopyPageUrl(s.clone())
+        .InspectElement { x, y } => .InspectElement { x, y }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContextMenuItem {
+    pub key: str
+    pub label: str
+    pub shortcut: Option<str>
+    pub action: ContextMenuAction
+}
+
+pub fn ContextMenuItem.duplicate(item: ContextMenuItem) -> ContextMenuItem {
+    let sc: Option<str> = match item.shortcut {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    ContextMenuItem {
+        key: item.key.clone(),
+        label: item.label.clone(),
+        shortcut: move sc,
+        action: item.action.duplicate(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum ContextMenuEntry {
+    Item(ContextMenuItem),
+    Separator,
+}
+
+pub struct ContextMenuState {
+    pub open: bool = false
+    pub slat_id: Option<slat_core.SlatId> = .None
+    pub anchor_x: f32 = 0.0f32
+    pub anchor_y: f32 = 0.0f32
+    pub entries: Vec<ContextMenuEntry> = []
+    pub selected: u64 = 0u64
+}
+
+priv fn push_ctx_section(mut out: Vec<ContextMenuEntry>, move items: Vec<ContextMenuItem>) {
+    if items.is_empty() {
+        return
+    }
+    if !out.is_empty() {
+        out.push(.Separator)
+    }
+    for item in move items {
+        out.push(.Item(move item))
+    }
+}
+
+priv fn truncate_ctx_preview(raw: str, max_bytes: u64) -> str {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if b.len() <= max_bytes {
+        return trimmed
+    }
+    let end = max_bytes
+    while end > 0u64 && (b[end] & 0xC0u8) == 0x80u8 {
+        end = end - 1u64
+    }
+    let prefix = std.text.from_utf8_slice(b[0u64..end]) ?? ""
+    "${prefix}…"
+}
+
+/// Builds context menu sections for a CEF right-click context snapshot.
+pub fn build_context_menu_entries(
+    ctx: slat_ipc.ContextMenuContext,
+    page_fallback_url: Option<str>,
+) -> Vec<ContextMenuEntry> {
+    let out: Vec<ContextMenuEntry> = []
+
+    if ctx.link_url is .Some(raw_link) {
+        let link = raw_link.trim()
+        if !link.is_empty() {
+            push_ctx_section(mut out, [
+                ContextMenuItem {
+                    key: "open-link",
+                    label: "Open Link in New Slat",
+                    shortcut: .None,
+                    action: .OpenLinkNewSlat(link.clone()),
+                },
+                ContextMenuItem {
+                    key: "copy-link",
+                    label: "Copy Link Address",
+                    shortcut: .None,
+                    action: .CopyText(link),
+                },
+            ])
+        }
+    }
+
+    if ctx.has_image {
+        if ctx.src_url is .Some(raw_src) {
+            let src = raw_src.trim()
+            if !src.is_empty() {
+                push_ctx_section(mut out, [
+                    ContextMenuItem {
+                        key: "open-image",
+                        label: "Open Image in New Slat",
+                        shortcut: .None,
+                        action: .OpenImageNewSlat(src.clone()),
+                    },
+                    ContextMenuItem {
+                        key: "copy-image",
+                        label: "Copy Image Address",
+                        shortcut: .None,
+                        action: .CopyImageUrl(src),
+                    },
+                ])
+            }
+        }
+    }
+
+    let edit_items: Vec<ContextMenuItem> = []
+    if ctx.selection_text is .Some(raw_sel) {
+        let sel = raw_sel.trim()
+        if !sel.is_empty() {
+            edit_items.push(ContextMenuItem {
+                key: "copy-selection",
+                label: "Copy",
+                shortcut: .Some("⌘C"),
+                action: .CopyText(sel.clone()),
+            })
+            let preview = truncate_ctx_preview(sel, 24u64)
+            edit_items.push(ContextMenuItem {
+                key: "search-selection",
+                label: "Search \"${preview}\"",
+                shortcut: .None,
+                action: .SearchSelection(sel),
+            })
+        }
+    }
+    if ctx.is_editable {
+        edit_items.push(ContextMenuItem {
+            key: "cut",
+            label: "Cut",
+            shortcut: .Some("⌘X"),
+            action: .Edit(.Cut),
+        })
+        edit_items.push(ContextMenuItem {
+            key: "paste",
+            label: "Paste",
+            shortcut: .Some("⌘V"),
+            action: .Edit(.Paste),
+        })
+        edit_items.push(ContextMenuItem {
+            key: "select-all",
+            label: "Select All",
+            shortcut: .Some("⌘A"),
+            action: .Edit(.SelectAll),
+        })
+        edit_items.push(ContextMenuItem {
+            key: "deadbolt-fill",
+            label: "Autofill with Deadbolt",
+            shortcut: .Some("⌘⇧P"),
+            action: .AutofillDeadbolt,
+        })
+    }
+    push_ctx_section(mut out, move edit_items)
+
+    let nav_items: Vec<ContextMenuItem> = []
+    if ctx.can_go_back {
+        nav_items.push(ContextMenuItem {
+            key: "back",
+            label: "Back",
+            shortcut: .Some("⌘["),
+            action: .GoBack,
+        })
+    }
+    if ctx.can_go_forward {
+        nav_items.push(ContextMenuItem {
+            key: "forward",
+            label: "Forward",
+            shortcut: .Some("⌘]"),
+            action: .GoForward,
+        })
+    }
+    nav_items.push(ContextMenuItem {
+        key: "reload",
+        label: "Reload",
+        shortcut: .Some("⌘R"),
+        action: .Reload,
+    })
+    let page_url_opt: Option<str> = match ctx.page_url {
+        .Some(u) => {
+            let t = u.trim()
+            if !t.is_empty() { .Some(t) } else { .None }
+        }
+        .None => .None
+    }
+    let resolved_page: Option<str> = match page_url_opt {
+        .Some(u) => .Some(u)
+        .None => match page_fallback_url {
+            .Some(f) => {
+                let t = f.trim()
+                if !t.is_empty() { .Some(t) } else { .None }
+            }
+            .None => .None
+        }
+    }
+    if resolved_page is .Some(pu) {
+        nav_items.push(ContextMenuItem {
+            key: "copy-page-url",
+            label: "Copy Page URL",
+            shortcut: .Some("yy"),
+            action: .CopyPageUrl(pu),
+        })
+    }
+    push_ctx_section(mut out, move nav_items)
+
+    push_ctx_section(mut out, [
+        ContextMenuItem {
+            key: "inspect-element",
+            label: "Inspect Element",
+            shortcut: .Some("⌘⌥I"),
+            action: .InspectElement { x: ctx.x.to_i32(), y: ctx.y.to_i32() },
+        },
+    ])
+
+    move out
+}
+
+/// Counts actionable (non-separator) entries in a context menu.
+pub fn context_menu_actionable_count(entries: [ContextMenuEntry]) -> u64 {
+    let n: u64 = 0u64
+    for e in entries {
+        if e is .Item(_) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Returns a cloned copy of the `index`-th actionable `ContextMenuItem`, if in bounds.
+pub fn context_menu_nth_actionable(entries: [ContextMenuEntry], index: u64) -> Option<ContextMenuItem> {
+    let cur: u64 = 0u64
+    for e in entries {
+        if e is .Item(item) {
+            if cur == index {
+                return .Some(item.duplicate())
+            }
+            cur = cur + 1u64
+        }
+    }
+    .None
+}
+
+/// Metadata for an available Slat update (populated by Phase 6 `updater.blood`).
+@derive(Eq, Show)
+pub struct UpdateRelease {
+    pub version: str
+    pub html_url: str
+    pub asset_url: str
+}
+
+/// Auto-updater UI status (wired to `updater.blood` in Phase 6).
+@derive(Eq, Show)
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { checked_at_epoch: i64 },
+    Available(UpdateRelease),
+    Downloading { version: str, progress_pct: Option<u8> },
+    Verifying { version: str },
+    Installing { version: str },
+    Error(str),
+}
+
+/// Per-Slat binding to one of Blood `pkg/ui`'s external texture slots (`1..=64`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceSlotEntry {
+    pub slat_id: slat_core.SlatId
+    pub slot_raw: u32
+    pub bound_revision: u64
+    pub has_frame: bool
+    pub frame_w: u32
+    pub frame_h: u32
+}
+
+/// Manages `slat_core.SlatId` -> `ui.ExternalSlot` (`1..=64`) assignments so `Window.bind_external`
+/// and `ImageId.external(slot)` can display zero-copy `IOSurfaceRef` frames without rebuilding UI
+/// on every frame swap.
+pub struct SurfaceSlotTable {
+    pub entries: Vec<SurfaceSlotEntry> = []
+}
+
+pub fn SurfaceSlotTable.new() -> SurfaceSlotTable {
+    SurfaceSlotTable {}
+}
+
+pub fn SurfaceSlotTable.lookup(table: SurfaceSlotTable, slat_id: slat_core.SlatId) -> Option<SurfaceSlotEntry> {
+    for e in table.entries {
+        if e.slat_id == slat_id {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+pub fn SurfaceSlotTable.slot_for(table: SurfaceSlotTable, slat_id: slat_core.SlatId) -> Option<ui.ExternalSlot> {
+    if table.lookup(slat_id) is .Some(e) {
+        return ui.ExternalSlot.new(e.slot_raw)
+    }
+    .None
+}
+
+pub fn SurfaceSlotTable.has_frame(table: SurfaceSlotTable, slat_id: slat_core.SlatId) -> bool {
+    if table.lookup(slat_id) is .Some(e) {
+        return e.has_frame
+    }
+    false
+}
+
+/// Allocates or returns the existing `ui.ExternalSlot` (`1..=64`) for `slat_id`.
+pub fn SurfaceSlotTable.ensure_slot(mut table: SurfaceSlotTable, slat_id: slat_core.SlatId) -> Option<ui.ExternalSlot> {
+    for e in table.entries {
+        if e.slat_id == slat_id {
+            return ui.ExternalSlot.new(e.slot_raw)
+        }
+    }
+    for cand in 1u32..(MAX_SURFACE_SLOTS + 1u32) {
+        let used = for e in table.entries {
+            if e.slot_raw == cand {
+                break true
+            }
+        } else { false }
+        if !used {
+            table.entries.push(SurfaceSlotEntry {
+                slat_id,
+                slot_raw: cand,
+                bound_revision: 0u64,
+                has_frame: false,
+                frame_w: 0u32,
+                frame_h: 0u32,
+            })
+            return ui.ExternalSlot.new(cand)
+        }
+    }
+    .None
+}
+
+/// Marks a slot as having received a frame at `revision` (`w x h`).
+/// Returns `true` ONLY when this is the first frame (transitioning from placeholder to live surface).
+pub fn SurfaceSlotTable.record_frame(
+    mut table: SurfaceSlotTable,
+    slat_id: slat_core.SlatId,
+    revision: u64,
+    w: u32,
+    h: u32,
+) -> bool {
+    for i in 0u64..table.entries.len() {
+        if table.entries[i].slat_id == slat_id {
+            let first = !table.entries[i].has_frame
+            table.entries[i].bound_revision = revision
+            table.entries[i].has_frame = true
+            table.entries[i].frame_w = w
+            table.entries[i].frame_h = h
+            return first
+        }
+    }
+    false
+}
+
+/// Releases the slot held by `slat_id` and returns the freed `ui.ExternalSlot` (if any).
+pub fn SurfaceSlotTable.remove(mut table: SurfaceSlotTable, slat_id: slat_core.SlatId) -> Option<ui.ExternalSlot> {
+    let freed: Option<ui.ExternalSlot> = .None
+    let next: Vec<SurfaceSlotEntry> = []
+    for e in table.entries {
+        if e.slat_id == slat_id {
+            freed = ui.ExternalSlot.new(e.slot_raw)
+        } else {
+            next.push(e)
+        }
+    }
+    table.entries = move next
+    freed
+}
+
+/// Cached visibility key per Slat to suppress redundant `HostMsg.SetVisibility` messages.
+@derive(Copy, Eq)
+pub struct VisibilityCacheEntry {
+    pub slat_id: slat_core.SlatId
+    pub visible: bool
+    pub width_u32: u32
+    pub height_u32: u32
+}
+
+/// Mapping from a target Slat to its paired ephemeral DevTools Slat.
+@derive(Copy, Eq)
+pub struct DevToolsPair {
+    pub target_id: slat_core.SlatId
+    pub devtools_id: slat_core.SlatId
+}
+
+/// Declarative UI action messages emitted by Blood `pkg/ui` views and reduced by `SlatApp.reduce_msg`.
+pub enum SlatMsg {
+    Noop,
+    // Space rail & sidebar
+    SwitchSpace(slat_core.SpaceId),
+    OpenSpaceManager(Option<slat_core.SpaceId>),
+    OpenNewSpaceModal,
+    ToggleLayoutMode,
+    ToggleOverview,
+    OpenDeadboltPicker,
+    ToggleSettings,
+    OpenSettingsTab(SettingsTab),
+    ToggleHelp,
+    ToggleDownloads,
+    ToggleSidebarCollapsed,
+    NewSlat,
+    StartWindowDrag,
+    // Workspace / Slats
+    FocusSlat(slat_core.SlatId),
+    CloseSlat(slat_core.SlatId),
+    ToggleBookmarkForSlat(slat_core.SlatId),
+    OpenDeadboltForSlat(slat_core.SlatId),
+    EnterHintMode { new_slat: bool },
+    SlatPointer {
+        slat_id: slat_core.SlatId,
+        kind: slat_ipc.PointerEventKind,
+        x: f32,
+        y: f32,
+        button: Option<slat_ipc.MouseButton>,
+        click_count: u32,
+        mods: ui.Mods,
+    },
+    SlatWheel {
+        slat_id: slat_core.SlatId,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        mods: ui.Mods,
+    },
+    PanStrip(f32),
+    // Omnibar
+    OpenOmnibar { mode: OmnibarMode, prefill: str },
+    CloseOmnibar,
+    OmnibarQueryChanged(str),
+    OmnibarMoveNext,
+    OmnibarMovePrev,
+    OmnibarSubmit,
+    OmnibarSelectIndex(u64),
+    OmnibarSetChipAll,
+    OmnibarSetChipSpaces,
+    OmnibarSetChipCommands,
+    // Find bar
+    FindQueryChanged(str),
+    FindNext,
+    FindPrev,
+    CloseFind,
+    // Save banner
+    ConfirmSaveLogin,
+    DismissSaveLogin,
+    // Global key dispatch
+    KeyPressed { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool },
+    QuitRequested,
+}

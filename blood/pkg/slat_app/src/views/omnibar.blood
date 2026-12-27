@@ -1,0 +1,439 @@
+namespace slat_app
+
+/// One ranked entry displayed inside the floating Omnibar results list.
+@derive(Eq, Show)
+pub enum OmnibarEntry {
+    Bookmark { title: str, url: str, folder: str },
+    History { url: str, title: str },
+    Space { id: slat_core.SpaceId, name: str, count: u64 },
+    Slat { id: slat_core.SlatId, title: str, url: str },
+    CommandHint { cmd: str, desc: str },
+}
+
+pub fn OmnibarEntry.duplicate(e: OmnibarEntry) -> OmnibarEntry {
+    match e {
+        .Bookmark { title, url, folder } => .Bookmark { title: title.clone(), url: url.clone(), folder: folder.clone() }
+        .History { url, title } => .History { url: url.clone(), title: title.clone() }
+        .Space { id, name, count } => .Space { id, name: name.clone(), count }
+        .Slat { id, title, url } => .Slat { id, title: title.clone(), url: url.clone() }
+        .CommandHint { cmd, desc } => .CommandHint { cmd: cmd.clone(), desc: desc.clone() }
+    }
+}
+
+/// Stable `ui.Id` for focusing the Omnibar text input when opened.
+pub fn omnibar_field_id() -> ui.Id {
+    ui.key("root").child("omnibar-backdrop").child("omnibar-dialog").child("omnibar-input")
+}
+
+/// Lowercases an ASCII/UTF-8 string for case-insensitive substring matching.
+priv fn omnibar_to_lower(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Returns the prefix before the first `<` character in a command template (e.g. `":space new <name>"` -> `":space new "`).
+priv fn command_prefix_before_angle(cmd: str) -> str {
+    let bytes: [u8] = cmd
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 60u8 {
+            return std.text.from_utf8_slice(bytes[0u64..i]) ?? cmd.clone()
+        }
+    }
+    cmd.clone()
+}
+
+/// Builds the up-to-10 ranked Omnibar entries for the current query and mode.
+pub fn build_omnibar_entries(app: SlatApp) -> Vec<OmnibarEntry> {
+    let q = app.omnibar.query.trim()
+    let q_lower = omnibar_to_lower(q)
+    let out: Vec<OmnibarEntry> = []
+
+    if q.starts_with(":") {
+        let cmds: [(str, str); 21] = [
+            (":space new <name>", "Create a new Space"),
+            (":space rename <name>", "Rename active Space"),
+            (":space delete", "Delete active Space"),
+            (":space container <shared|name>", "Set Space cookie container"),
+            (":spaces", "Open Space management panel"),
+            (":tile", "Switch active Space to Tile mode"),
+            (":strip", "Switch active Space to Strip mode"),
+            (":overview", "Zoom out Space Overview grid"),
+            (":shield", "Toggle adblock shield for current site"),
+            (":update-filters", "Reload local filter lists"),
+            (":theme <classic|neo-tokyo|macos|studio|aurora|light|dark|system>", "Switch UI theme preset or light/dark mode"),
+            (":rail <top|left>", "Switch Space rail between Top and Left sidebar"),
+            (":sidebar", "Collapse or expand Left Space sidebar"),
+            (":downloads", "Open Downloads manager"),
+            (":devtools", "Toggle DevTools for focused Slat"),
+            (":bookmark [folder]", "Toggle or save bookmark for focused page"),
+            (":bookmarks", "Open Bookmarks manager"),
+            (":history", "Open browsing History manager"),
+            (":settings", "Open Slat settings panel"),
+            (":update", "Check for or install Slat updates"),
+            (":help", "Show keybinding cheatsheet"),
+        ]
+        for i in 0u64..21u64 {
+            let (cmd, desc) = cmds[i]
+            if q_lower == ":" || cmd.contains(q_lower) {
+                out.push(.CommandHint { cmd: cmd.clone(), desc: desc.clone() })
+            }
+        }
+        return move out
+    }
+
+    if app.omnibar.mode == .SpaceSwitcher || q_lower.is_empty() {
+        for sp in app.workspace.spaces {
+            if q_lower.is_empty() || omnibar_to_lower(sp.name).contains(q_lower) {
+                out.push(.Space {
+                    id: sp.id,
+                    name: sp.name.clone(),
+                    count: sp.slats.len(),
+                })
+            }
+        }
+    }
+
+    if !q_lower.is_empty() {
+        for sp in app.workspace.spaces {
+            for sl in sp.slats {
+                if omnibar_to_lower(sl.title).contains(q_lower)
+                    || omnibar_to_lower(sl.url).contains(q_lower)
+                {
+                    out.push(.Slat {
+                        id: sl.id,
+                        title: sl.title.clone(),
+                        url: sl.url.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    for bm in app.omnibar.bookmark_hits {
+        out.push(.Bookmark {
+            title: bm.title.clone(),
+            url: bm.url.clone(),
+            folder: bm.folder.clone(),
+        })
+    }
+
+    for hit in app.omnibar.history_hits {
+        let dup = for bm in app.omnibar.bookmark_hits {
+            if bm.url == hit.url {
+                break true
+            }
+        } else { false }
+        if !dup {
+            out.push(.History {
+                url: hit.url.clone(),
+                title: hit.title.clone(),
+            })
+        }
+    }
+
+    if out.len() > 10u64 {
+        let trimmed: Vec<OmnibarEntry> = Vec.with_capacity<OmnibarEntry>(10u64)
+        for i in 0u64..10u64 {
+            trimmed.push(out[i].duplicate())
+        }
+        return move trimmed
+    }
+    move out
+}
+
+/// Executes the currently selected entry in the Omnibar (or falls back to submitting raw query).
+pub fn SlatApp.execute_selected_omnibar_entry(
+    mut app: SlatApp,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, SlatMacSys } {
+    let entries = build_omnibar_entries(app)
+    if app.omnibar.selected < entries.len() {
+        let entry = entries[app.omnibar.selected].duplicate()
+        match move entry {
+            .Bookmark { url, .. } => {
+                app.submit_omnibar(url)
+                return
+            }
+            .History { url, .. } => {
+                app.submit_omnibar(url)
+                return
+            }
+            .Space { id, .. } => {
+                app.omnibar.open = false
+                app.input_mode = .Normal
+                app.switch_space_id(id)
+                return
+            }
+            .Slat { id, .. } => {
+                app.omnibar.open = false
+                app.input_mode = .Normal
+                app.focus_slat(id)
+                return
+            }
+            .CommandHint { cmd, .. } => {
+                let raw = app.omnibar.query.trim()
+                if raw.contains(" ") || !cmd.contains("<") {
+                    let target = if raw.len() > 1u64 { raw } else { cmd }
+                    app.submit_omnibar(target)
+                } else {
+                    app.omnibar.query = command_prefix_before_angle(cmd)
+                }
+                return
+            }
+        }
+    }
+    let raw = app.omnibar.query.clone()
+    app.submit_omnibar(raw)
+}
+
+/// Renders the floating Omnibar modal (`Cmd+L`, `o`, `O`, `Cmd+K`).
+pub fn draw_omnibar(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let no_mods = ui.Mods {}
+    let ctrl = ui.Mods { ctrl: true }
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(pal.scrim),
+        overlay: true,
+        blocks_input: true,
+    })
+    let dialog_st = v.style(modal_card_style(pal))
+    let field_font = pal.font_sans(14.5f32, 450.0f32)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        color: .Some(pal.fg),
+        font: field_font,
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 9.0f32,
+        pad: ui.Insets.xy(12.0f32, 8.0f32),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(pal.fg),
+        font: pal.font_sans(13.0f32, 500.0f32),
+        text_trim: .Cap,
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.fg_subtle),
+        font: pal.font_mono(11.0f32),
+        text_trim: .Cap,
+    })
+    let tag_sel_st = v.style(ui.Style {
+        bg: .Some(pal.pill_bg),
+        radius: 10.0f32,
+        pad: ui.Insets.xy(6.0f32, 2.0f32),
+    })
+    let tag_idle_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        radius: 10.0f32,
+        pad: ui.Insets.xy(6.0f32, 2.0f32),
+    })
+    let tag_txt_sel = v.style(ui.Style {
+        color: .Some(pal.pill_fg),
+        font: pal.font_sans(10.0f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    let tag_txt_idle = v.style(ui.Style {
+        color: .Some(pal.fg_subtle),
+        font: pal.font_sans(10.0f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    let chip_active_st = v.style(ui.Style {
+        bg: .Some(pal.pill_bg),
+        hover_bg: .Some(pal.surface_hover),
+        radius: 12.0f32,
+        pad: ui.Insets.xy(8.0f32, 4.0f32),
+    })
+    let chip_idle_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        hover_bg: .Some(pal.surface_hover),
+        radius: 12.0f32,
+        pad: ui.Insets.xy(8.0f32, 4.0f32),
+    })
+    let chip_txt_active = v.style(ui.Style {
+        color: .Some(pal.pill_fg),
+        font: pal.font_sans(10.5f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    let chip_txt_idle = v.style(ui.Style {
+        color: .Some(pal.fg_muted),
+        font: pal.font_sans(10.5f32, 600.0f32),
+        text_trim: .Cap,
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(pal.surface_active),
+        hover_bg: .Some(pal.surface_active),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+    let row_idle_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 8.0f32,
+        pad: ui.Insets.xy(10.0f32, 6.0f32),
+    })
+
+    let placeholder = match app.omnibar.mode {
+        .NavigateCurrent => "Enter URL, search, or :command..."
+        .NavigateNewSlat => "Open URL or search in new Slat..."
+        .SpaceSwitcher => "Switch Space, Slat, or run :command..."
+    }
+    let entries = build_omnibar_entries(app)
+    let has_entries = !entries.is_empty()
+    let selected = if entries.is_empty() {
+        0u64
+    } else if app.omnibar.selected >= entries.len() {
+        entries.len() - 1u64
+    } else {
+        app.omnibar.selected
+    }
+    let q_is_cmd = app.omnibar.query.trim().starts_with(":")
+
+    v.col("omnibar-backdrop", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        pad: ui.Insets { left: 16.0f32, top: 72.0f32, right: 16.0f32, bottom: 16.0f32 },
+        style: backdrop_st,
+    }) { mut v =>
+        v.key(.Escape, no_mods, .CloseOmnibar)
+        v.key(.Down, no_mods, .OmnibarMoveNext)
+        v.key(.Up, no_mods, .OmnibarMovePrev)
+        v.key(.Enter, no_mods, .OmnibarSubmit)
+
+        v.col("omnibar-dialog", ui.Box {
+            w: .Fixed { pt: 580.0f32 },
+            max_w: 580.0f32,
+            h: .Hug,
+            max_h: 440.0f32,
+            gap: 8.0f32,
+            pad: ui.Insets.all(12.0f32),
+            style: dialog_st,
+        }) { mut v =>
+            v.field(
+                "omnibar-input",
+                placeholder,
+                app.omnibar.query,
+                ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed { pt: 38.0f32 },
+                    font: .Some(field_font),
+                    style: input_st,
+                },
+                { move next => SlatMsg.OmnibarQueryChanged(move next) },
+            )
+            v.on_key(.Escape, no_mods, .CloseOmnibar)
+            v.on_key(.Down, no_mods, .OmnibarMoveNext)
+            v.on_key(.Up, no_mods, .OmnibarMovePrev)
+            v.on_key(.Char { ch: 110u32 }, ctrl, .OmnibarMoveNext)
+            v.on_key(.Char { ch: 112u32 }, ctrl, .OmnibarMovePrev)
+            v.on_key(.Enter, no_mods, .OmnibarSubmit)
+
+            // Mode quick-filter chips row
+            v.row("omnibar-mode-chips", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 6.0f32,
+                align: .Center,
+            }) { mut v =>
+                let is_all = !q_is_cmd && app.omnibar.mode != .SpaceSwitcher
+                let is_spaces = !q_is_cmd && app.omnibar.mode == .SpaceSwitcher
+
+                v.row("chip-all", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 22.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if is_all { chip_active_st } else { chip_idle_st },
+                }) { mut v =>
+                    v.text("lbl", "All", if is_all { chip_txt_active } else { chip_txt_idle })
+                }
+                v.on_click(.OmnibarSetChipAll)
+
+                v.row("chip-spaces", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 22.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if is_spaces { chip_active_st } else { chip_idle_st },
+                }) { mut v =>
+                    v.text("lbl", "Spaces & Slats", if is_spaces { chip_txt_active } else { chip_txt_idle })
+                }
+                v.on_click(.OmnibarSetChipSpaces)
+
+                v.row("chip-commands", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 22.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: if q_is_cmd { chip_active_st } else { chip_idle_st },
+                }) { mut v =>
+                    v.text("lbl", "Commands", if q_is_cmd { chip_txt_active } else { chip_txt_idle })
+                }
+                v.on_click(.OmnibarSetChipCommands)
+
+                v.spacer("chips-grow", .Fill, .Fixed { pt: 1.0f32 })
+                draw_kbd_pill(mut v, "kbd-ret", "↵", pal)
+                draw_kbd_pill(mut v, "kbd-esc", "esc", pal)
+            }
+
+            if has_entries {
+                draw_hairline_h(mut v, "omnibar-div", pal)
+                v.scroll("omnibar-list", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    max_h: 280.0f32,
+                    gap: 2.0f32,
+                }) { mut v =>
+                    for i in 0u64..entries.len() {
+                        let is_sel = i == selected
+                        let (kind_tag, primary, secondary): (str, str, str) = match entries[i] {
+                            .Bookmark { title, url, folder } => {
+                                let sec = if folder.is_empty() { url.clone() } else { "${folder} · ${url}" }
+                                ("Bookmark", title.clone(), sec)
+                            }
+                            .History { url, title } => ("History", title.clone(), url.clone())
+                            .Space { name, count, .. } => ("Space", name.clone(), "${count} slats")
+                            .Slat { title, url, .. } => ("Slat", title.clone(), url.clone())
+                            .CommandHint { cmd, desc } => ("Cmd", cmd.clone(), desc.clone())
+                        }
+                        v.row_ix(i, ui.Box {
+                            w: .Fill,
+                            h: .Fixed { pt: 32.0f32 },
+                            gap: 8.0f32,
+                            align: .Center,
+                            style: if is_sel { row_sel_st } else { row_idle_st },
+                        }) { mut v =>
+                            v.row("tag", ui.Box {
+                                w: .Hug,
+                                h: .Hug,
+                                align: .Center,
+                                justify: .Center,
+                                style: if is_sel { tag_sel_st } else { tag_idle_st },
+                            }) { mut v =>
+                                v.text("t", kind_tag, if is_sel { tag_txt_sel } else { tag_txt_idle })
+                            }
+                            v.text_box("pri", elide_text(primary, 32u64), .Fill, .Hug, body_st)
+                            v.col("sec-wrap", ui.Box {
+                                w: .Hug,
+                                max_w: 200.0f32,
+                                h: .Hug,
+                                style: v.style(ui.Style { clip_children: true }),
+                            }) { mut v =>
+                                v.text("sec", elide_text(secondary, 26u64), sub_st)
+                            }
+                        }
+                        v.on_click(.OmnibarSelectIndex(i))
+                    }
+                }
+            }
+        }
+    }
+}

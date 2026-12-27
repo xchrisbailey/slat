@@ -1,0 +1,981 @@
+namespace slat_app
+
+priv const DEG_TO_RAD: f64 = 0.017453292519943295
+
+/// Visual focus indicator treatment for the active Slat card.
+@derive(Copy, Eq, Hash, Show)
+pub enum FocusStyle {
+    /// Subtle 1pt accent hairline (Classic).
+    Hairline,
+    /// Luminous 1.5pt rim with outer plasma glow shadow (Neo-Tokyo).
+    NeonGlow,
+    /// Calm 2pt system-accent focus ring with soft ambient lift (macOS Glass).
+    AppleRing,
+    /// Signature 3pt warm terracotta top accent bar (Paper Studio).
+    TopStripe,
+    /// Luminous frosted glass rim with ambient shadow (Spatial Aurora).
+    AuroraRim,
+}
+
+/// Optional floating bottom bar rendered inside the workspace canvas.
+@derive(Copy, Eq, Hash, Show)
+pub enum BottomDockStyle {
+    /// No floating bottom dock (Classic, Neo-Tokyo, Spatial Aurora).
+    None,
+    /// Whisper-quiet Strip pagination dots & shortcut hints (macOS Glass).
+    StripDots,
+    /// Tactile floating bottom command & URL trigger pill (Paper Studio).
+    CommandPill,
+}
+
+/// Native macOS behind-window vibrancy / Liquid Glass surface treatment.
+@derive(Copy, Eq, Hash, Show)
+pub enum SystemMaterial {
+    Glass,
+    Sidebar,
+}
+
+/// Drop shadow parameters mirroring Rune's `Shadow` for `ui.Style` elevation mapping.
+@derive(Copy, Eq)
+pub struct ShadowSpec {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub blur: f32 = 0.0
+    pub spread: f32 = 0.0
+    pub color: ui.Color = ui.Color.clear()
+    pub inset: bool = false
+}
+
+/// Key for caching resolved `ThemePalette` across frames (zero per-frame OKLCH recomputation).
+@derive(Copy, Eq, Hash)
+pub struct ThemeCacheKey {
+    pub preset: slat_core.ThemePreset
+    pub mode: slat_core.ThemeMode
+    pub accent: slat_core.AccentColor
+    pub font_size: slat_core.UiFontSize
+    pub corner_radius: slat_core.CornerRadius
+    pub system_dark: bool
+}
+
+/// Single-slot cached `ThemePalette` lookup owned by `SlatApp` or render loops.
+pub struct ThemePaletteCache {
+    pub key: Option<ThemeCacheKey> = .None
+    pub palette: Option<ThemePalette> = .None
+}
+
+pub fn ThemePaletteCache.new() -> ThemePaletteCache {
+    ThemePaletteCache {}
+}
+
+pub fn ThemePaletteCache.resolve(
+    mut cache: ThemePaletteCache,
+    preset: slat_core.ThemePreset,
+    mode: slat_core.ThemeMode,
+    accent: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    corner_radius: slat_core.CornerRadius,
+    system_dark: bool,
+) -> ThemePalette {
+    let want = ThemeCacheKey {
+        preset,
+        mode,
+        accent,
+        font_size,
+        corner_radius,
+        system_dark,
+    }
+    if cache.key is .Some(prev) {
+        if prev == want {
+            if cache.palette is .Some(pal) {
+                return pal.clone()
+            }
+        }
+    }
+    let pal = ThemePalette.for_appearance(preset, mode, accent, font_size, corner_radius, system_dark)
+    cache.key = .Some(want)
+    cache.palette = .Some(pal.clone())
+    pal
+}
+
+/// Clamps a float to `[0.0, 1.0]` with non-finite values mapped to `0.0`.
+@inline
+priv fn clamp01_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    v
+}
+
+/// Converts OKLCH `(l, c, h_deg)` + alpha `a` into linear sRGB `ui.Color`, matching
+/// `pkg/color`'s Oklab inverse matrix and clamping out-of-gamut linear channels to `[0.0, 1.0]`.
+@inline
+pub fn oklcha(l: f32, c: f32, h_deg: f32, a: f32) -> ui.Color {
+    let lf = l.to_f64()
+    let cf = if c < 0.0f32 { 0.0 } else { c.to_f64() }
+    let hr = h_deg.to_f64() * DEG_TO_RAD
+    let oa = cf * std.f64.cos(hr)
+    let ob = cf * std.f64.sin(hr)
+
+    let l_ = lf + 0.3963377774 * oa + 0.2158037573 * ob
+    let m_ = lf - 0.1055613458 * oa - 0.0638541728 * ob
+    let s_ = lf - 0.0894841775 * oa - 1.2914855480 * ob
+
+    let x = l_ * l_ * l_
+    let y = m_ * m_ * m_
+    let z = s_ * s_ * s_
+
+    let r = clamp01_f64(4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z).to_f32()
+    let g = clamp01_f64(-1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z).to_f32()
+    let b = clamp01_f64(-0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z).to_f32()
+    let alpha = clamp01_f64(a.to_f64()).to_f32()
+    ui.Color { r, g, b, a: alpha }
+}
+
+/// Converts opaque OKLCH `(l, c, h_deg)` into linear sRGB `ui.Color`.
+@inline
+pub fn oklch(l: f32, c: f32, h_deg: f32) -> ui.Color {
+    oklcha(l, c, h_deg, 1.0f32)
+}
+
+/// Parses a CSS `oklch(...)` string via `pkg/color` (`color.parse_oklch` + `color.from_rgba_u32`)
+/// into linear sRGB `ui.Color`.
+pub fn parse_oklch_ui(css: str) -> Option<ui.Color> {
+    let bytes: [u8] = css
+    let packed = color.parse_oklch(bytes)?
+    let rgba = color.from_rgba_u32(packed)
+    .Some(ui.Color { r: rgba.r, g: rgba.g, b: rgba.b, a: rgba.a })
+}
+
+/// Semantic OKLCH color, shadow, material, & typography palette for Slat's native chrome.
+@derive(Eq)
+pub struct ThemePalette {
+    pub preset: slat_core.ThemePreset
+    pub is_dark: bool
+    pub font_scale: f32
+    pub slat_radius: f32
+    pub focus_style: FocusStyle
+    pub bottom_dock: BottomDockStyle
+    pub friendly_labels: bool
+    pub backdrop_saturate: f32
+    pub shell_material: Option<SystemMaterial>
+    pub sidebar_material: Option<SystemMaterial>
+    pub shell_gradient: Option<(ui.Color, ui.Color)>
+    pub glow_color: Option<ui.Color>
+    pub focus_stripe_color: Option<ui.Color>
+    pub bg: ui.Color
+    pub rail_bg: ui.Color
+    pub surface: ui.Color
+    pub surface_glass: ui.Color
+    pub card_bg: ui.Color
+    pub surface_hover: ui.Color
+    pub surface_active: ui.Color
+    pub surface_press: ui.Color
+    pub well: ui.Color
+    pub border: ui.Color
+    pub border_subtle: ui.Color
+    pub border_elevated: ui.Color
+    pub border_focus: ui.Color
+    pub highlight: ui.Color
+    pub scrim: ui.Color
+    pub fg: ui.Color
+    pub fg_muted: ui.Color
+    pub fg_subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_fg: ui.Color
+    pub accent_soft: ui.Color
+    pub pill_bg: ui.Color
+    pub pill_fg: ui.Color
+    pub mode_normal_bg: ui.Color
+    pub mode_normal_fg: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
+    pub warning_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub hint_bg: ui.Color
+    pub hint_fg: ui.Color
+    pub hint_border: ui.Color
+    pub hint_matched: ui.Color
+    pub hint_glow: Option<ui.Color>
+}
+
+priv fn accent_oklch(accent: slat_core.AccentColor, dark: bool) -> (f32, f32, f32) {
+    match accent {
+        .Blue => if dark { (0.72f32, 0.13f32, 248.0f32) } else { (0.52f32, 0.14f32, 248.0f32) }
+        .Indigo => if dark { (0.72f32, 0.15f32, 275.0f32) } else { (0.50f32, 0.16f32, 275.0f32) }
+        .Emerald => if dark { (0.72f32, 0.14f32, 155.0f32) } else { (0.50f32, 0.13f32, 155.0f32) }
+        .Amber => if dark { (0.78f32, 0.14f32, 72.0f32) } else { (0.58f32, 0.15f32, 68.0f32) }
+        .Rose => if dark { (0.72f32, 0.17f32, 12.0f32) } else { (0.53f32, 0.18f32, 12.0f32) }
+        .Graphite => if dark { (0.78f32, 0.012f32, 255.0f32) } else { (0.38f32, 0.012f32, 255.0f32) }
+    }
+}
+
+priv fn preset_accent_oklch(
+    preset: slat_core.ThemePreset,
+    accent: slat_core.AccentColor,
+    dark: bool,
+) -> (f32, f32, f32) {
+    match preset {
+        .NeoTokyo => {
+            if accent == .Blue {
+                return if dark { (0.83f32, 0.15f32, 202.0f32) } else { (0.54f32, 0.14f32, 205.0f32) }
+            }
+            accent_oklch(accent, dark)
+        }
+        .MacOsGlass => {
+            if accent == .Blue {
+                return if dark { (0.70f32, 0.17f32, 254.0f32) } else { (0.58f32, 0.19f32, 255.0f32) }
+            }
+            accent_oklch(accent, dark)
+        }
+        .PaperStudio => {
+            if accent == .Amber {
+                return if dark { (0.71f32, 0.16f32, 38.0f32) } else { (0.58f32, 0.17f32, 36.0f32) }
+            }
+            accent_oklch(accent, dark)
+        }
+        .SpatialAurora => {
+            if accent == .Indigo {
+                return if dark { (0.74f32, 0.16f32, 286.0f32) } else { (0.52f32, 0.17f32, 282.0f32) }
+            }
+            accent_oklch(accent, dark)
+        }
+        .Classic => accent_oklch(accent, dark),
+    }
+}
+
+/// Scales a base point size by `palette.font_scale` and selects the matching `ui.Font` face.
+pub fn ThemePalette.font_sans(p: ThemePalette, base_size: f32, weight: f32) -> ui.Font {
+    let face: u8 = if weight >= 680.0f32 {
+        ui.FACE_BOLD
+    } else if weight >= 580.0f32 {
+        ui.FACE_SEMIBOLD
+    } else if weight >= 480.0f32 {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.sized(base_size * p.font_scale, face)
+}
+
+/// Scales a base point size by `palette.font_scale` using monospace face.
+pub fn ThemePalette.font_mono(p: ThemePalette, base_size: f32) -> ui.Font {
+    ui.Font.sized(base_size * p.font_scale, ui.FACE_MONO)
+}
+
+/// Scales a heading size (`600` weight) by `palette.font_scale`.
+pub fn ThemePalette.title_font(p: ThemePalette, base_size: f32) -> ui.Font {
+    ui.Font.sized(base_size * p.font_scale, ui.FACE_SEMIBOLD)
+}
+
+/// Dual-tone swatch preview colors for the Settings -> Appearance theme preset picker.
+pub fn ThemePalette.preset_swatch(preset: slat_core.ThemePreset) -> (ui.Color, ui.Color) {
+    match preset {
+        .Classic => (oklch(0.18f32, 0.008f32, 256.0f32), oklch(0.72f32, 0.13f32, 248.0f32))
+        .NeoTokyo => (oklch(0.14f32, 0.025f32, 258.0f32), oklch(0.83f32, 0.15f32, 202.0f32))
+        .MacOsGlass => (oklch(0.95f32, 0.012f32, 248.0f32), oklch(0.58f32, 0.19f32, 255.0f32))
+        .PaperStudio => (oklch(0.94f32, 0.016f32, 80.0f32), oklch(0.58f32, 0.17f32, 36.0f32))
+        .SpatialAurora => (oklch(0.25f32, 0.075f32, 294.0f32), oklch(0.70f32, 0.17f32, 344.0f32))
+    }
+}
+
+/// Accent swatch preview color for the Settings -> Appearance accent picker.
+pub fn ThemePalette.accent_swatch(accent: slat_core.AccentColor, dark: bool) -> ui.Color {
+    let (l, c, h) = accent_oklch(accent, dark)
+    oklch(l, c, h)
+}
+
+/// Per-Space indicator dot color for presets with color-coded Spaces.
+pub fn ThemePalette.space_dot_color(p: ThemePalette, space_idx: u64) -> ui.Color {
+    let m = space_idx % 4u64
+    match p.preset {
+        .PaperStudio => {
+            if m == 0u64 { oklch(0.58f32, 0.17f32, 36.0f32) }
+            else if m == 1u64 { oklch(0.56f32, 0.10f32, 158.0f32) }
+            else if m == 2u64 { oklch(0.68f32, 0.14f32, 78.0f32) }
+            else { oklch(0.52f32, 0.10f32, 245.0f32) }
+        }
+        .NeoTokyo => {
+            if m == 0u64 { oklch(0.83f32, 0.15f32, 202.0f32) }
+            else if m == 1u64 { oklch(0.68f32, 0.21f32, 355.0f32) }
+            else if m == 2u64 { oklch(0.81f32, 0.16f32, 78.0f32) }
+            else { oklch(0.74f32, 0.15f32, 160.0f32) }
+        }
+        .SpatialAurora => {
+            if m == 0u64 { oklch(0.73f32, 0.17f32, 340.0f32) }
+            else if m == 1u64 { oklch(0.74f32, 0.14f32, 210.0f32) }
+            else if m == 2u64 { oklch(0.78f32, 0.15f32, 65.0f32) }
+            else { oklch(0.74f32, 0.16f32, 286.0f32) }
+        }
+        .Classic | .MacOsGlass => p.accent,
+    }
+}
+
+/// Atmospheric window gradient for Space-adaptive aurora and cyber-noir backdrops.
+pub fn ThemePalette.shell_gradient_for_space(p: ThemePalette, space_idx: u64) -> Option<(ui.Color, ui.Color)> {
+    if p.preset == .SpatialAurora {
+        let m = space_idx % 3u64
+        if p.is_dark {
+            if m == 0u64 {
+                return .Some((oklch(0.21f32, 0.065f32, 286.0f32), oklch(0.24f32, 0.072f32, 336.0f32)))
+            } else if m == 1u64 {
+                return .Some((oklch(0.20f32, 0.055f32, 232.0f32), oklch(0.23f32, 0.062f32, 188.0f32)))
+            } else {
+                return .Some((oklch(0.22f32, 0.062f32, 315.0f32), oklch(0.25f32, 0.070f32, 28.0f32)))
+            }
+        } else {
+            if m == 0u64 {
+                return .Some((oklch(0.92f32, 0.028f32, 282.0f32), oklch(0.93f32, 0.032f32, 342.0f32)))
+            } else if m == 1u64 {
+                return .Some((oklch(0.92f32, 0.025f32, 226.0f32), oklch(0.94f32, 0.028f32, 178.0f32)))
+            } else {
+                return .Some((oklch(0.93f32, 0.026f32, 325.0f32), oklch(0.94f32, 0.032f32, 52.0f32)))
+            }
+        }
+    }
+    p.shell_gradient
+}
+
+pub fn ThemePalette.modal_shadow_alpha(p: ThemePalette) -> f32 {
+    if p.is_dark { 0.50f32 } else { 0.16f32 }
+}
+
+pub fn ThemePalette.floating_shadow_alpha(p: ThemePalette) -> f32 {
+    if p.is_dark { 0.42f32 } else { 0.13f32 }
+}
+
+pub fn ThemePalette.slat_shadow(p: ThemePalette, focused: bool) -> ShadowSpec {
+    if focused && p.focus_style == .NeonGlow {
+        if p.glow_color is .Some(glow) {
+            return ShadowSpec { x: 0.0f32, y: 0.0f32, blur: 24.0f32, spread: 0.0f32, color: glow, inset: false }
+        }
+    }
+    let shadow_hue: f32 = if p.preset == .PaperStudio { 68.0f32 } else { 258.0f32 }
+    let alpha: f32 = if p.is_dark {
+        if focused { 0.40f32 } else { 0.18f32 }
+    } else {
+        if focused { 0.12f32 } else { 0.05f32 }
+    }
+    if focused {
+        ShadowSpec {
+            x: 0.0f32,
+            y: 6.0f32,
+            blur: 20.0f32,
+            spread: -1.0f32,
+            color: oklcha(0.05f32, 0.012f32, shadow_hue, alpha),
+            inset: false,
+        }
+    } else {
+        ShadowSpec {
+            x: 0.0f32,
+            y: 1.0f32,
+            blur: 5.0f32,
+            spread: 0.0f32,
+            color: oklcha(0.05f32, 0.012f32, shadow_hue, alpha),
+            inset: false,
+        }
+    }
+}
+
+pub fn ThemePalette.light() -> ThemePalette {
+    ThemePalette.classic(false, .Blue, .Regular, .Rounded)
+}
+
+pub fn ThemePalette.dark() -> ThemePalette {
+    ThemePalette.classic(true, .Blue, .Regular, .Rounded)
+}
+
+pub fn ThemePalette.for_mode(mode: slat_core.ThemeMode, system_dark: bool) -> ThemePalette {
+    ThemePalette.for_appearance(.Classic, mode, .Blue, .Regular, .Rounded, system_dark)
+}
+
+pub fn ThemePalette.for_appearance(
+    preset: slat_core.ThemePreset,
+    mode: slat_core.ThemeMode,
+    accent: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    corner_radius: slat_core.CornerRadius,
+    system_dark: bool,
+) -> ThemePalette {
+    let dark = preset.resolve_dark(mode, system_dark)
+    match preset {
+        .Classic => ThemePalette.classic(dark, accent, font_size, corner_radius)
+        .NeoTokyo => ThemePalette.neo_tokyo(dark, accent, font_size, corner_radius)
+        .MacOsGlass => ThemePalette.macos_glass(dark, accent, font_size, corner_radius)
+        .PaperStudio => ThemePalette.paper_studio(dark, accent, font_size, corner_radius)
+        .SpatialAurora => ThemePalette.spatial_aurora(dark, accent, font_size, corner_radius)
+    }
+}
+
+priv fn ThemePalette.classic(
+    dark: bool,
+    accent_choice: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    radius: slat_core.CornerRadius,
+) -> ThemePalette {
+    let (l, c, h) = preset_accent_oklch(.Classic, accent_choice, dark)
+    let accent = oklch(l, c, h)
+    if dark {
+        ThemePalette {
+            preset: .Classic,
+            is_dark: true,
+            font_scale: font_size.scale(),
+            slat_radius: radius.pts(),
+            focus_style: .Hairline,
+            bottom_dock: .None,
+            friendly_labels: false,
+            backdrop_saturate: 1.1f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .None,
+            bg: oklch(0.135f32, 0.006f32, 256.0f32),
+            rail_bg: oklch(0.155f32, 0.007f32, 256.0f32),
+            surface: oklch(0.205f32, 0.008f32, 256.0f32),
+            surface_glass: oklcha(0.185f32, 0.008f32, 258.0f32, 0.86f32),
+            card_bg: oklcha(0.155f32, 0.007f32, 258.0f32, 0.65f32),
+            surface_hover: oklcha(0.95f32, 0.005f32, 255.0f32, 0.07f32),
+            surface_active: oklcha(l, slat_core.f32_min(c * 0.45f32, 0.06f32), h, 0.18f32),
+            surface_press: oklcha(0.95f32, 0.005f32, 255.0f32, 0.12f32),
+            well: oklch(0.125f32, 0.006f32, 256.0f32),
+            border: oklcha(0.95f32, 0.005f32, 255.0f32, 0.12f32),
+            border_subtle: oklcha(0.95f32, 0.005f32, 255.0f32, 0.08f32),
+            border_elevated: oklcha(0.96f32, 0.004f32, 255.0f32, 0.16f32),
+            border_focus: oklcha(l, c, h, 0.68f32),
+            highlight: oklcha(1.0f32, 0.0f32, 0.0f32, 0.09f32),
+            scrim: oklcha(0.04f32, 0.01f32, 258.0f32, 0.48f32),
+            fg: oklch(0.935f32, 0.005f32, 250.0f32),
+            fg_muted: oklch(0.72f32, 0.008f32, 255.0f32),
+            fg_subtle: oklch(0.56f32, 0.008f32, 255.0f32),
+            accent,
+            accent_fg: oklch(0.14f32, 0.008f32, 255.0f32),
+            accent_soft: oklcha(l, c, h, 0.18f32),
+            pill_bg: oklcha(l, c, h, 0.18f32),
+            pill_fg: oklch(slat_core.f32_min(l + 0.11f32, 0.88f32), slat_core.f32_max(c * 0.85f32, 0.01f32), h),
+            mode_normal_bg: ui.Color.clear(),
+            mode_normal_fg: oklch(0.56f32, 0.008f32, 255.0f32),
+            success: oklch(0.70f32, 0.14f32, 150.0f32),
+            warning: oklch(0.78f32, 0.14f32, 75.0f32),
+            warning_soft: oklcha(0.72f32, 0.14f32, 75.0f32, 0.20f32),
+            danger: oklch(0.70f32, 0.17f32, 25.0f32),
+            danger_soft: oklcha(0.65f32, 0.16f32, 25.0f32, 0.18f32),
+            hint_bg: oklch(0.85f32, 0.17f32, 88.0f32),
+            hint_fg: oklch(0.15f32, 0.02f32, 85.0f32),
+            hint_border: oklch(0.15f32, 0.02f32, 85.0f32),
+            hint_matched: oklch(0.52f32, 0.08f32, 88.0f32),
+            hint_glow: .None,
+        }
+    } else {
+        ThemePalette {
+            preset: .Classic,
+            is_dark: false,
+            font_scale: font_size.scale(),
+            slat_radius: radius.pts(),
+            focus_style: .Hairline,
+            bottom_dock: .None,
+            friendly_labels: false,
+            backdrop_saturate: 1.1f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .None,
+            bg: oklch(0.955f32, 0.005f32, 252.0f32),
+            rail_bg: oklch(0.945f32, 0.006f32, 252.0f32),
+            surface: oklch(0.992f32, 0.002f32, 252.0f32),
+            surface_glass: oklcha(0.985f32, 0.003f32, 255.0f32, 0.88f32),
+            card_bg: oklcha(0.955f32, 0.004f32, 255.0f32, 0.65f32),
+            surface_hover: oklcha(0.20f32, 0.008f32, 255.0f32, 0.06f32),
+            surface_active: oklcha(l, slat_core.f32_min(c * 0.45f32, 0.06f32), h, 0.14f32),
+            surface_press: oklcha(0.20f32, 0.008f32, 255.0f32, 0.11f32),
+            well: oklch(0.932f32, 0.006f32, 252.0f32),
+            border: oklcha(0.20f32, 0.008f32, 255.0f32, 0.12f32),
+            border_subtle: oklcha(0.20f32, 0.008f32, 255.0f32, 0.08f32),
+            border_elevated: oklcha(0.20f32, 0.008f32, 255.0f32, 0.14f32),
+            border_focus: oklcha(l, c, h, 0.65f32),
+            highlight: oklcha(1.0f32, 0.0f32, 0.0f32, 0.72f32),
+            scrim: oklcha(0.10f32, 0.01f32, 258.0f32, 0.24f32),
+            fg: oklch(0.19f32, 0.010f32, 255.0f32),
+            fg_muted: oklch(0.44f32, 0.010f32, 255.0f32),
+            fg_subtle: oklch(0.57f32, 0.009f32, 255.0f32),
+            accent,
+            accent_fg: oklch(0.985f32, 0.003f32, 250.0f32),
+            accent_soft: oklcha(l, c, h, 0.14f32),
+            pill_bg: oklcha(l, c, h, 0.12f32),
+            pill_fg: oklch(slat_core.f32_max(l - 0.10f32, 0.28f32), c, h),
+            mode_normal_bg: ui.Color.clear(),
+            mode_normal_fg: oklch(0.57f32, 0.009f32, 255.0f32),
+            success: oklch(0.52f32, 0.14f32, 150.0f32),
+            warning: oklch(0.58f32, 0.15f32, 72.0f32),
+            warning_soft: oklcha(0.76f32, 0.14f32, 76.0f32, 0.22f32),
+            danger: oklch(0.54f32, 0.19f32, 25.0f32),
+            danger_soft: oklcha(0.54f32, 0.18f32, 25.0f32, 0.14f32),
+            hint_bg: oklch(0.84f32, 0.17f32, 88.0f32),
+            hint_fg: oklch(0.18f32, 0.02f32, 85.0f32),
+            hint_border: oklch(0.18f32, 0.02f32, 85.0f32),
+            hint_matched: oklch(0.55f32, 0.10f32, 88.0f32),
+            hint_glow: .None,
+        }
+    }
+}
+
+priv fn ThemePalette.neo_tokyo(
+    dark: bool,
+    accent_choice: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    radius: slat_core.CornerRadius,
+) -> ThemePalette {
+    let (l, c, h) = preset_accent_oklch(.NeoTokyo, accent_choice, dark)
+    let accent = oklch(l, c, h)
+    if dark {
+        ThemePalette {
+            preset: .NeoTokyo,
+            is_dark: true,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 10.0f32),
+            focus_style: .NeonGlow,
+            bottom_dock: .None,
+            friendly_labels: false,
+            backdrop_saturate: 1.45f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .Some((oklch(0.115f32, 0.022f32, 262.0f32), oklch(0.135f32, 0.028f32, 286.0f32))),
+            glow_color: .Some(oklcha(l, c, h, 0.34f32)),
+            focus_stripe_color: .None,
+            bg: oklch(0.115f32, 0.022f32, 262.0f32),
+            rail_bg: oklch(0.145f32, 0.024f32, 260.0f32),
+            surface: oklch(0.175f32, 0.022f32, 258.0f32),
+            surface_glass: oklcha(0.155f32, 0.026f32, 262.0f32, 0.90f32),
+            card_bg: oklcha(0.150f32, 0.022f32, 260.0f32, 0.78f32),
+            surface_hover: oklcha(l, c * 0.7f32, h, 0.10f32),
+            surface_active: oklcha(l, c * 0.85f32, h, 0.18f32),
+            surface_press: oklcha(l, c * 0.85f32, h, 0.24f32),
+            well: oklch(0.105f32, 0.020f32, 262.0f32),
+            border: oklcha(0.84f32, 0.06f32, 212.0f32, 0.18f32),
+            border_subtle: oklcha(0.84f32, 0.04f32, 224.0f32, 0.11f32),
+            border_elevated: oklcha(l, c, h, 0.36f32),
+            border_focus: oklcha(l, c, h, 0.88f32),
+            highlight: oklcha(0.92f32, 0.06f32, 206.0f32, 0.14f32),
+            scrim: oklcha(0.04f32, 0.02f32, 268.0f32, 0.56f32),
+            fg: oklch(0.945f32, 0.012f32, 226.0f32),
+            fg_muted: oklch(0.73f32, 0.024f32, 238.0f32),
+            fg_subtle: oklch(0.55f32, 0.024f32, 244.0f32),
+            accent,
+            accent_fg: oklch(0.12f32, 0.02f32, 256.0f32),
+            accent_soft: oklcha(l, c, h, 0.18f32),
+            pill_bg: oklcha(l, c, h, 0.16f32),
+            pill_fg: oklch(0.86f32, 0.13f32, h),
+            mode_normal_bg: oklcha(0.66f32, 0.21f32, 355.0f32, 0.20f32),
+            mode_normal_fg: oklch(0.78f32, 0.17f32, 355.0f32),
+            success: oklch(0.78f32, 0.15f32, 165.0f32),
+            warning: oklch(0.81f32, 0.16f32, 78.0f32),
+            warning_soft: oklcha(0.81f32, 0.16f32, 78.0f32, 0.22f32),
+            danger: oklch(0.68f32, 0.21f32, 355.0f32),
+            danger_soft: oklcha(0.68f32, 0.21f32, 355.0f32, 0.20f32),
+            hint_bg: oklch(0.81f32, 0.16f32, 78.0f32),
+            hint_fg: oklch(0.13f32, 0.02f32, 260.0f32),
+            hint_border: oklch(0.93f32, 0.10f32, 86.0f32),
+            hint_matched: oklch(0.48f32, 0.10f32, 62.0f32),
+            hint_glow: .Some(oklcha(0.81f32, 0.16f32, 78.0f32, 0.55f32)),
+        }
+    } else {
+        ThemePalette {
+            preset: .NeoTokyo,
+            is_dark: false,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 10.0f32),
+            focus_style: .NeonGlow,
+            bottom_dock: .None,
+            friendly_labels: false,
+            backdrop_saturate: 1.35f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .Some((oklch(0.95f32, 0.014f32, 224.0f32), oklch(0.94f32, 0.018f32, 274.0f32))),
+            glow_color: .Some(oklcha(l, c, h, 0.26f32)),
+            focus_stripe_color: .None,
+            bg: oklch(0.945f32, 0.014f32, 230.0f32),
+            rail_bg: oklch(0.965f32, 0.012f32, 226.0f32),
+            surface: oklch(0.992f32, 0.006f32, 224.0f32),
+            surface_glass: oklcha(0.985f32, 0.010f32, 228.0f32, 0.90f32),
+            card_bg: oklcha(0.955f32, 0.012f32, 232.0f32, 0.78f32),
+            surface_hover: oklcha(l, c * 0.7f32, h, 0.08f32),
+            surface_active: oklcha(l, c * 0.85f32, h, 0.16f32),
+            surface_press: oklcha(l, c * 0.85f32, h, 0.22f32),
+            well: oklch(0.915f32, 0.014f32, 234.0f32),
+            border: oklcha(0.28f32, 0.04f32, 240.0f32, 0.16f32),
+            border_subtle: oklcha(0.28f32, 0.03f32, 240.0f32, 0.10f32),
+            border_elevated: oklcha(l, c, h, 0.34f32),
+            border_focus: oklcha(l, c, h, 0.85f32),
+            highlight: oklcha(1.0f32, 0.0f32, 0.0f32, 0.78f32),
+            scrim: oklcha(0.10f32, 0.02f32, 260.0f32, 0.26f32),
+            fg: oklch(0.18f32, 0.022f32, 250.0f32),
+            fg_muted: oklch(0.42f32, 0.024f32, 244.0f32),
+            fg_subtle: oklch(0.56f32, 0.022f32, 240.0f32),
+            accent,
+            accent_fg: oklch(0.99f32, 0.004f32, 220.0f32),
+            accent_soft: oklcha(l, c, h, 0.15f32),
+            pill_bg: oklcha(l, c, h, 0.13f32),
+            pill_fg: oklch(slat_core.f32_max(l - 0.12f32, 0.26f32), c, h),
+            mode_normal_bg: oklcha(0.56f32, 0.20f32, 355.0f32, 0.14f32),
+            mode_normal_fg: oklch(0.50f32, 0.20f32, 355.0f32),
+            success: oklch(0.52f32, 0.14f32, 165.0f32),
+            warning: oklch(0.58f32, 0.16f32, 74.0f32),
+            warning_soft: oklcha(0.76f32, 0.16f32, 76.0f32, 0.24f32),
+            danger: oklch(0.54f32, 0.20f32, 355.0f32),
+            danger_soft: oklcha(0.54f32, 0.20f32, 355.0f32, 0.15f32),
+            hint_bg: oklch(0.82f32, 0.16f32, 78.0f32),
+            hint_fg: oklch(0.15f32, 0.02f32, 255.0f32),
+            hint_border: oklch(0.46f32, 0.12f32, 62.0f32),
+            hint_matched: oklch(0.54f32, 0.10f32, 62.0f32),
+            hint_glow: .Some(oklcha(0.81f32, 0.16f32, 78.0f32, 0.35f32)),
+        }
+    }
+}
+
+priv fn ThemePalette.macos_glass(
+    dark: bool,
+    accent_choice: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    radius: slat_core.CornerRadius,
+) -> ThemePalette {
+    let (l, c, h) = preset_accent_oklch(.MacOsGlass, accent_choice, dark)
+    let accent = oklch(l, c, h)
+    if dark {
+        ThemePalette {
+            preset: .MacOsGlass,
+            is_dark: true,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 12.0f32),
+            focus_style: .AppleRing,
+            bottom_dock: .StripDots,
+            friendly_labels: true,
+            backdrop_saturate: 1.65f32,
+            shell_material: .Some(.Glass),
+            sidebar_material: .Some(.Sidebar),
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .None,
+            bg: oklcha(0.16f32, 0.012f32, 255.0f32, 0.78f32),
+            rail_bg: oklcha(0.19f32, 0.012f32, 255.0f32, 0.72f32),
+            surface: oklch(0.215f32, 0.010f32, 256.0f32),
+            surface_glass: oklcha(0.20f32, 0.012f32, 256.0f32, 0.76f32),
+            card_bg: oklcha(0.23f32, 0.010f32, 256.0f32, 0.62f32),
+            surface_hover: oklcha(0.98f32, 0.004f32, 255.0f32, 0.09f32),
+            surface_active: oklcha(l, c * 0.65f32, h, 0.22f32),
+            surface_press: oklcha(0.98f32, 0.004f32, 255.0f32, 0.15f32),
+            well: oklcha(0.12f32, 0.010f32, 256.0f32, 0.64f32),
+            border: oklcha(0.98f32, 0.004f32, 255.0f32, 0.16f32),
+            border_subtle: oklcha(0.98f32, 0.004f32, 255.0f32, 0.11f32),
+            border_elevated: oklcha(0.99f32, 0.004f32, 255.0f32, 0.22f32),
+            border_focus: oklcha(l, c, h, 0.78f32),
+            highlight: oklcha(1.0f32, 0.0f32, 0.0f32, 0.14f32),
+            scrim: oklcha(0.05f32, 0.01f32, 258.0f32, 0.40f32),
+            fg: oklch(0.96f32, 0.004f32, 250.0f32),
+            fg_muted: oklch(0.76f32, 0.008f32, 255.0f32),
+            fg_subtle: oklch(0.60f32, 0.008f32, 255.0f32),
+            accent,
+            accent_fg: oklch(0.99f32, 0.003f32, 250.0f32),
+            accent_soft: oklcha(l, c, h, 0.20f32),
+            pill_bg: oklcha(l, c, h, 0.18f32),
+            pill_fg: oklch(slat_core.f32_min(l + 0.12f32, 0.90f32), c * 0.85f32, h),
+            mode_normal_bg: oklcha(l, c, h, 0.16f32),
+            mode_normal_fg: oklch(slat_core.f32_min(l + 0.10f32, 0.88f32), c * 0.85f32, h),
+            success: oklch(0.72f32, 0.15f32, 148.0f32),
+            warning: oklch(0.79f32, 0.15f32, 74.0f32),
+            warning_soft: oklcha(0.75f32, 0.15f32, 74.0f32, 0.22f32),
+            danger: oklch(0.68f32, 0.19f32, 25.0f32),
+            danger_soft: oklcha(0.65f32, 0.18f32, 25.0f32, 0.20f32),
+            hint_bg: accent,
+            hint_fg: oklch(0.99f32, 0.003f32, 250.0f32),
+            hint_border: oklcha(1.0f32, 0.0f32, 0.0f32, 0.72f32),
+            hint_matched: oklcha(0.98f32, 0.01f32, 250.0f32, 0.55f32),
+            hint_glow: .None,
+        }
+    } else {
+        ThemePalette {
+            preset: .MacOsGlass,
+            is_dark: false,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 12.0f32),
+            focus_style: .AppleRing,
+            bottom_dock: .StripDots,
+            friendly_labels: true,
+            backdrop_saturate: 1.75f32,
+            shell_material: .Some(.Glass),
+            sidebar_material: .Some(.Sidebar),
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .None,
+            bg: oklcha(0.955f32, 0.010f32, 248.0f32, 0.72f32),
+            rail_bg: oklcha(0.985f32, 0.005f32, 248.0f32, 0.76f32),
+            surface: oklch(0.996f32, 0.002f32, 248.0f32),
+            surface_glass: oklcha(0.992f32, 0.004f32, 248.0f32, 0.82f32),
+            card_bg: oklcha(0.978f32, 0.006f32, 250.0f32, 0.74f32),
+            surface_hover: oklcha(0.18f32, 0.010f32, 255.0f32, 0.06f32),
+            surface_active: oklcha(l, c * 0.55f32, h, 0.14f32),
+            surface_press: oklcha(0.18f32, 0.010f32, 255.0f32, 0.11f32),
+            well: oklcha(0.22f32, 0.010f32, 255.0f32, 0.065f32),
+            border: oklcha(0.18f32, 0.010f32, 255.0f32, 0.12f32),
+            border_subtle: oklcha(0.18f32, 0.010f32, 255.0f32, 0.08f32),
+            border_elevated: oklcha(1.0f32, 0.0f32, 0.0f32, 0.82f32),
+            border_focus: oklcha(l, c, h, 0.72f32),
+            highlight: oklcha(1.0f32, 0.0f32, 0.0f32, 0.85f32),
+            scrim: oklcha(0.12f32, 0.015f32, 258.0f32, 0.18f32),
+            fg: oklch(0.18f32, 0.010f32, 255.0f32),
+            fg_muted: oklch(0.43f32, 0.012f32, 254.0f32),
+            fg_subtle: oklch(0.56f32, 0.010f32, 252.0f32),
+            accent,
+            accent_fg: oklch(0.99f32, 0.003f32, 250.0f32),
+            accent_soft: oklcha(l, c, h, 0.13f32),
+            pill_bg: oklcha(l, c, h, 0.11f32),
+            pill_fg: oklch(slat_core.f32_max(l - 0.08f32, 0.28f32), c, h),
+            mode_normal_bg: oklcha(l, c, h, 0.11f32),
+            mode_normal_fg: accent,
+            success: oklch(0.54f32, 0.15f32, 148.0f32),
+            warning: oklch(0.60f32, 0.16f32, 70.0f32),
+            warning_soft: oklcha(0.78f32, 0.15f32, 74.0f32, 0.22f32),
+            danger: oklch(0.55f32, 0.20f32, 25.0f32),
+            danger_soft: oklcha(0.55f32, 0.19f32, 25.0f32, 0.14f32),
+            hint_bg: accent,
+            hint_fg: oklch(0.99f32, 0.003f32, 250.0f32),
+            hint_border: oklcha(1.0f32, 0.0f32, 0.0f32, 0.88f32),
+            hint_matched: oklcha(0.98f32, 0.01f32, 250.0f32, 0.55f32),
+            hint_glow: .None,
+        }
+    }
+}
+
+priv fn ThemePalette.paper_studio(
+    dark: bool,
+    accent_choice: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    radius: slat_core.CornerRadius,
+) -> ThemePalette {
+    let (l, c, h) = preset_accent_oklch(.PaperStudio, accent_choice, dark)
+    let accent = oklch(l, c, h)
+    if dark {
+        ThemePalette {
+            preset: .PaperStudio,
+            is_dark: true,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 11.0f32),
+            focus_style: .TopStripe,
+            bottom_dock: .CommandPill,
+            friendly_labels: true,
+            backdrop_saturate: 1.15f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .Some(accent),
+            bg: oklch(0.175f32, 0.012f32, 68.0f32),
+            rail_bg: oklch(0.200f32, 0.014f32, 70.0f32),
+            surface: oklch(0.235f32, 0.013f32, 72.0f32),
+            surface_glass: oklcha(0.220f32, 0.014f32, 70.0f32, 0.94f32),
+            card_bg: oklcha(0.205f32, 0.013f32, 70.0f32, 0.82f32),
+            surface_hover: oklcha(0.94f32, 0.015f32, 78.0f32, 0.07f32),
+            surface_active: oklcha(l, c * 0.55f32, h, 0.22f32),
+            surface_press: oklcha(0.94f32, 0.015f32, 78.0f32, 0.12f32),
+            well: oklch(0.155f32, 0.011f32, 68.0f32),
+            border: oklcha(0.88f32, 0.020f32, 76.0f32, 0.15f32),
+            border_subtle: oklcha(0.88f32, 0.018f32, 76.0f32, 0.10f32),
+            border_elevated: oklcha(0.90f32, 0.020f32, 76.0f32, 0.20f32),
+            border_focus: oklcha(l, c * 0.8f32, h, 0.65f32),
+            highlight: oklcha(0.96f32, 0.014f32, 80.0f32, 0.09f32),
+            scrim: oklcha(0.08f32, 0.012f32, 64.0f32, 0.48f32),
+            fg: oklch(0.935f32, 0.014f32, 80.0f32),
+            fg_muted: oklch(0.74f32, 0.018f32, 76.0f32),
+            fg_subtle: oklch(0.58f32, 0.016f32, 72.0f32),
+            accent,
+            accent_fg: oklch(0.985f32, 0.008f32, 82.0f32),
+            accent_soft: oklcha(l, c, h, 0.20f32),
+            pill_bg: oklcha(0.56f32, 0.10f32, 158.0f32, 0.22f32),
+            pill_fg: oklch(0.76f32, 0.10f32, 158.0f32),
+            mode_normal_bg: oklcha(0.92f32, 0.015f32, 78.0f32, 0.08f32),
+            mode_normal_fg: oklch(0.74f32, 0.018f32, 76.0f32),
+            success: oklch(0.68f32, 0.11f32, 158.0f32),
+            warning: oklch(0.76f32, 0.14f32, 78.0f32),
+            warning_soft: oklcha(0.74f32, 0.14f32, 78.0f32, 0.22f32),
+            danger: oklch(0.66f32, 0.17f32, 30.0f32),
+            danger_soft: oklcha(0.64f32, 0.16f32, 30.0f32, 0.20f32),
+            hint_bg: accent,
+            hint_fg: oklch(0.985f32, 0.008f32, 82.0f32),
+            hint_border: oklch(slat_core.f32_max(l - 0.14f32, 0.25f32), c, h),
+            hint_matched: oklcha(0.98f32, 0.01f32, 82.0f32, 0.55f32),
+            hint_glow: .None,
+        }
+    } else {
+        ThemePalette {
+            preset: .PaperStudio,
+            is_dark: false,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 11.0f32),
+            focus_style: .TopStripe,
+            bottom_dock: .CommandPill,
+            friendly_labels: true,
+            backdrop_saturate: 1.15f32,
+            shell_material: .None,
+            sidebar_material: .None,
+            shell_gradient: .None,
+            glow_color: .None,
+            focus_stripe_color: .Some(accent),
+            bg: oklch(0.942f32, 0.015f32, 80.0f32),
+            rail_bg: oklch(0.922f32, 0.017f32, 79.0f32),
+            surface: oklch(0.986f32, 0.008f32, 82.0f32),
+            surface_glass: oklcha(0.986f32, 0.009f32, 82.0f32, 0.95f32),
+            card_bg: oklcha(0.958f32, 0.013f32, 80.0f32, 0.85f32),
+            surface_hover: oklcha(0.30f32, 0.016f32, 72.0f32, 0.06f32),
+            surface_active: oklcha(l, c * 0.45f32, h, 0.14f32),
+            surface_press: oklcha(0.30f32, 0.016f32, 72.0f32, 0.11f32),
+            well: oklch(0.896f32, 0.018f32, 78.0f32),
+            border: oklch(0.845f32, 0.020f32, 76.0f32),
+            border_subtle: oklch(0.875f32, 0.017f32, 78.0f32),
+            border_elevated: oklch(0.825f32, 0.020f32, 75.0f32),
+            border_focus: oklcha(l, c * 0.72f32, h, 0.58f32),
+            highlight: oklcha(1.0f32, 0.004f32, 84.0f32, 0.78f32),
+            scrim: oklcha(0.22f32, 0.016f32, 68.0f32, 0.24f32),
+            fg: oklch(0.24f32, 0.014f32, 70.0f32),
+            fg_muted: oklch(0.47f32, 0.016f32, 72.0f32),
+            fg_subtle: oklch(0.58f32, 0.015f32, 74.0f32),
+            accent,
+            accent_fg: oklch(0.986f32, 0.008f32, 82.0f32),
+            accent_soft: oklcha(l, c, h, 0.14f32),
+            pill_bg: oklcha(0.56f32, 0.10f32, 158.0f32, 0.16f32),
+            pill_fg: oklch(0.44f32, 0.09f32, 158.0f32),
+            mode_normal_bg: oklch(0.986f32, 0.008f32, 82.0f32),
+            mode_normal_fg: oklch(0.47f32, 0.016f32, 72.0f32),
+            success: oklch(0.54f32, 0.10f32, 158.0f32),
+            warning: oklch(0.64f32, 0.14f32, 78.0f32),
+            warning_soft: oklcha(0.76f32, 0.14f32, 78.0f32, 0.22f32),
+            danger: oklch(0.54f32, 0.18f32, 28.0f32),
+            danger_soft: oklcha(0.54f32, 0.18f32, 28.0f32, 0.14f32),
+            hint_bg: accent,
+            hint_fg: oklch(0.986f32, 0.008f32, 82.0f32),
+            hint_border: oklch(slat_core.f32_max(l - 0.12f32, 0.24f32), c, h),
+            hint_matched: oklcha(0.98f32, 0.01f32, 82.0f32, 0.55f32),
+            hint_glow: .None,
+        }
+    }
+}
+
+priv fn ThemePalette.spatial_aurora(
+    dark: bool,
+    accent_choice: slat_core.AccentColor,
+    font_size: slat_core.UiFontSize,
+    radius: slat_core.CornerRadius,
+) -> ThemePalette {
+    let (l, c, h) = preset_accent_oklch(.SpatialAurora, accent_choice, dark)
+    let accent = oklch(l, c, h)
+    if dark {
+        ThemePalette {
+            preset: .SpatialAurora,
+            is_dark: true,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 13.0f32),
+            focus_style: .AuroraRim,
+            bottom_dock: .None,
+            friendly_labels: true,
+            backdrop_saturate: 1.7f32,
+            shell_material: .None,
+            sidebar_material: .Some(.Sidebar),
+            shell_gradient: .Some((oklch(0.21f32, 0.065f32, 286.0f32), oklch(0.24f32, 0.072f32, 336.0f32))),
+            glow_color: .Some(oklcha(0.78f32, 0.15f32, 326.0f32, 0.28f32)),
+            focus_stripe_color: .None,
+            bg: oklch(0.20f32, 0.060f32, 294.0f32),
+            rail_bg: oklcha(0.17f32, 0.055f32, 292.0f32, 0.72f32),
+            surface: oklch(0.21f32, 0.032f32, 286.0f32),
+            surface_glass: oklcha(0.22f32, 0.055f32, 296.0f32, 0.80f32),
+            card_bg: oklcha(0.26f32, 0.048f32, 296.0f32, 0.58f32),
+            surface_hover: oklcha(0.98f32, 0.010f32, 300.0f32, 0.10f32),
+            surface_active: oklcha(0.98f32, 0.015f32, 310.0f32, 0.18f32),
+            surface_press: oklcha(0.98f32, 0.015f32, 310.0f32, 0.24f32),
+            well: oklcha(0.11f32, 0.040f32, 292.0f32, 0.52f32),
+            border: oklcha(0.98f32, 0.012f32, 310.0f32, 0.20f32),
+            border_subtle: oklcha(0.98f32, 0.012f32, 310.0f32, 0.13f32),
+            border_elevated: oklcha(0.98f32, 0.016f32, 316.0f32, 0.28f32),
+            border_focus: oklcha(0.97f32, 0.025f32, 320.0f32, 0.62f32),
+            highlight: oklcha(1.0f32, 0.010f32, 320.0f32, 0.18f32),
+            scrim: oklcha(0.08f32, 0.035f32, 292.0f32, 0.48f32),
+            fg: oklch(0.965f32, 0.008f32, 300.0f32),
+            fg_muted: oklch(0.80f32, 0.020f32, 304.0f32),
+            fg_subtle: oklch(0.64f32, 0.024f32, 304.0f32),
+            accent,
+            accent_fg: oklch(0.16f32, 0.04f32, 294.0f32),
+            accent_soft: oklcha(l, c, h, 0.24f32),
+            pill_bg: oklcha(0.98f32, 0.015f32, 310.0f32, 0.15f32),
+            pill_fg: oklch(0.94f32, 0.020f32, 312.0f32),
+            mode_normal_bg: oklcha(0.98f32, 0.012f32, 310.0f32, 0.12f32),
+            mode_normal_fg: oklch(0.90f32, 0.020f32, 310.0f32),
+            success: oklch(0.78f32, 0.14f32, 162.0f32),
+            warning: oklch(0.81f32, 0.14f32, 72.0f32),
+            warning_soft: oklcha(0.80f32, 0.14f32, 72.0f32, 0.24f32),
+            danger: oklch(0.72f32, 0.18f32, 12.0f32),
+            danger_soft: oklcha(0.70f32, 0.17f32, 12.0f32, 0.22f32),
+            hint_bg: oklch(0.96f32, 0.014f32, 310.0f32),
+            hint_fg: oklch(0.22f32, 0.06f32, 292.0f32),
+            hint_border: oklch(0.80f32, 0.14f32, 326.0f32),
+            hint_matched: oklch(0.56f32, 0.10f32, 300.0f32),
+            hint_glow: .Some(oklcha(0.80f32, 0.16f32, 326.0f32, 0.40f32)),
+        }
+    } else {
+        ThemePalette {
+            preset: .SpatialAurora,
+            is_dark: false,
+            font_scale: font_size.scale(),
+            slat_radius: slat_core.f32_max(radius.pts(), 13.0f32),
+            focus_style: .AuroraRim,
+            bottom_dock: .None,
+            friendly_labels: true,
+            backdrop_saturate: 1.65f32,
+            shell_material: .None,
+            sidebar_material: .Some(.Sidebar),
+            shell_gradient: .Some((oklch(0.92f32, 0.028f32, 282.0f32), oklch(0.93f32, 0.032f32, 342.0f32))),
+            glow_color: .Some(oklcha(l, c, h, 0.22f32)),
+            focus_stripe_color: .None,
+            bg: oklch(0.925f32, 0.026f32, 298.0f32),
+            rail_bg: oklcha(0.965f32, 0.020f32, 300.0f32, 0.72f32),
+            surface: oklch(0.992f32, 0.006f32, 296.0f32),
+            surface_glass: oklcha(0.985f32, 0.014f32, 300.0f32, 0.84f32),
+            card_bg: oklcha(0.965f32, 0.018f32, 300.0f32, 0.72f32),
+            surface_hover: oklcha(0.24f32, 0.05f32, 292.0f32, 0.07f32),
+            surface_active: oklcha(l, c * 0.60f32, h, 0.16f32),
+            surface_press: oklcha(0.24f32, 0.05f32, 292.0f32, 0.12f32),
+            well: oklcha(0.24f32, 0.045f32, 294.0f32, 0.075f32),
+            border: oklcha(0.28f32, 0.050f32, 294.0f32, 0.14f32),
+            border_subtle: oklcha(0.28f32, 0.045f32, 294.0f32, 0.09f32),
+            border_elevated: oklcha(1.0f32, 0.008f32, 310.0f32, 0.84f32),
+            border_focus: oklcha(l, c, h, 0.74f32),
+            highlight: oklcha(1.0f32, 0.008f32, 310.0f32, 0.84f32),
+            scrim: oklcha(0.16f32, 0.040f32, 292.0f32, 0.22f32),
+            fg: oklch(0.20f32, 0.032f32, 290.0f32),
+            fg_muted: oklch(0.44f32, 0.035f32, 294.0f32),
+            fg_subtle: oklch(0.56f32, 0.030f32, 296.0f32),
+            accent,
+            accent_fg: oklch(0.99f32, 0.005f32, 296.0f32),
+            accent_soft: oklcha(l, c, h, 0.15f32),
+            pill_bg: oklcha(l, c, h, 0.12f32),
+            pill_fg: oklch(slat_core.f32_max(l - 0.10f32, 0.26f32), c, h),
+            mode_normal_bg: oklcha(l, c, h, 0.12f32),
+            mode_normal_fg: accent,
+            success: oklch(0.52f32, 0.14f32, 162.0f32),
+            warning: oklch(0.60f32, 0.15f32, 72.0f32),
+            warning_soft: oklcha(0.76f32, 0.15f32, 74.0f32, 0.22f32),
+            danger: oklch(0.54f32, 0.19f32, 12.0f32),
+            danger_soft: oklcha(0.54f32, 0.18f32, 12.0f32, 0.14f32),
+            hint_bg: accent,
+            hint_fg: oklch(0.99f32, 0.005f32, 296.0f32),
+            hint_border: oklcha(1.0f32, 0.0f32, 0.0f32, 0.86f32),
+            hint_matched: oklcha(0.98f32, 0.01f32, 296.0f32, 0.55f32),
+            hint_glow: .None,
+        }
+    }
+}
+
+/// Resolves the `ui.tokens.Theme` (Light vs Dark) for native window chrome.
+pub fn ui_theme_of(mode: slat_core.ThemeMode, preset: slat_core.ThemePreset, system_dark: bool) -> ui.tokens.Theme {
+    if preset.resolve_dark(mode, system_dark) {
+        ui.tokens.Theme.Dark
+    } else {
+        ui.tokens.Theme.Light
+    }
+}

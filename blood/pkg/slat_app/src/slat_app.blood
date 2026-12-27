@@ -1,13 +1,535 @@
 namespace slat_app
 
-pub fn main() -> u8 {
-    let _ = slat_core.VERSION
-    let _ = slat_deadbolt.PROTOCOL_VERSION
+/// Custom `ui.Window.watch_fd` event kind fired when the CEF engine IPC or Mach IOSurface pipe signals wakeup.
+pub const EV_ENGINE_WAKE: u32 = 0x4101u32
+
+/// Default initial window dimensions in logical points.
+pub const INITIAL_WINDOW_W: f32 = 1360.0f32
+pub const INITIAL_WINDOW_H: f32 = 860.0f32
+
+/// Traffic-light clearance inset on macOS unified transparent titlebars.
+pub const MAC_TITLEBAR_INSET: f32 = 72.0f32
+
+/// Persistence debounce interval (300 ms in nanoseconds).
+pub const PERSIST_DEBOUNCE_NS: i64 = 300_000_000i64
+
+/// Syncs Slat's registered CoreText font families onto `ui.Window`'s face slots.
+pub fn sync_window_fonts(mut sh: ui.Window, font: slat_core.UiFont) needs { ui.WindowHost } {
+    let (sans, mono) = font.families()
+    let _ = sh.font(ui.FACE_REGULAR, sans, 4u8)
+    let _ = sh.font(ui.FACE_MEDIUM, sans, 5u8)
+    let _ = sh.font(ui.FACE_SEMIBOLD, sans, 6u8)
+    let _ = sh.font(ui.FACE_BOLD, sans, 7u8)
+    let _ = sh.font(ui.FACE_MONO, mono, 4u8)
+}
+
+/// Extension hook where Phase 6 (#44) plugs in the remaining 11 secondary overlay views
+/// (Overview, Deadbolt picker, Passkey prompt, Downloads, Library, Settings, Space Manager,
+/// Context Menu, Help overlay, Toasts, Updater).
+pub fn draw_secondary_overlays(_app: SlatApp, _pal: ThemePalette, mut _v: ui.View<SlatMsg>) {
+    ()
+}
+
+/// Finds the 0-based index of the active Space in `workspace.spaces`.
+priv fn active_space_index(ws: slat_core.WorkspaceState) -> u64 {
+    for i in 0u64..ws.spaces.len() {
+        if ws.spaces[i].id == ws.active_space {
+            return i
+        }
+    }
+    0u64
+}
+
+/// Compares two `ui.tokens.Theme` values (Dark vs Light).
+priv fn ui_theme_eq(a: ui.tokens.Theme, b: ui.tokens.Theme) -> bool {
+    (a is ui.tokens.Theme.Dark) == (b is ui.tokens.Theme.Dark)
+}
+
+/// Top-level Blood `pkg/ui` scene builder for Slat.
+/// Uses `v.vp()` (never `v.width()`/`v.height()`) so live resize stays synchronous and
+/// `ui.lint_layout` passes with zero `ViewportRead` findings.
+pub fn draw_slat_with_inset(app: SlatApp, titlebar_inset: f32, mut v: ui.View<SlatMsg>) {
+    let vp = v.vp()
+    let pal = app.palette()
+    let sp_idx = active_space_index(app.workspace)
+
+    let shell_grad: Option<ui.Gradient> = match pal.shell_gradient_for_space(sp_idx) {
+        .Some((from_c, to_c)) => .Some(ui.Gradient { from: from_c, to: to_c, vertical: true })
+        .None => .None
+    }
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        gradient: shell_grad,
+        vibrancy: pal.shell_material is .Some(_),
+        clip_children: true,
+    })
+
+    let (rail_left, rail_top) = app.active_rail_insets(vp.w)
+    let ws_w = slat_core.f32_max(vp.w - rail_left, 1.0f32)
+    let ws_h = slat_core.f32_max(vp.h - rail_top, 1.0f32)
+    let (rects, pagination_pill) = app.active_layout_rects(ws_w, ws_h)
+
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: root_st,
+    }) { mut v =>
+        if app.config.rail_position == .Left {
+            v.row("shell-left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_space_sidebar(app, pal, titlebar_inset, app.config.sidebar_collapsed, rects.view_of(), mut v)
+                draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+            }
+        } else {
+            v.col("shell-top", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_space_rail(app, pal, titlebar_inset, vp.w, mut v)
+                draw_workspace(app, pal, rects.view_of(), pagination_pill, ws_w, ws_h, mut v)
+            }
+        }
+
+        if app.omnibar.open {
+            draw_omnibar(app, pal, mut v)
+        }
+
+        if app.find_bar.open {
+            draw_find_bar(app, pal, mut v)
+        }
+
+        draw_secondary_overlays(app, pal, mut v)
+    }
+}
+
+/// Top-level `draw` callback using the macOS unified-toolbar traffic-light inset.
+pub fn draw_slat(app: SlatApp, mut v: ui.View<SlatMsg>) {
+    draw_slat_with_inset(app, MAC_TITLEBAR_INSET, mut v)
+}
+
+/// Steps `w` against a live `ui.Window` borrowing linear `app` by read-only view.
+pub fn step_slat_host(
+    app: SlatApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<SlatMsg>,
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    w.step_host_with((), mut sh, { _u, mut v => draw_slat(app, mut v) })
+}
+
+/// Steps `w` against headless `ui.FakeShell` + `ui.OutlineText` borrowing linear `app` by read-only view.
+pub fn step_slat_outline(
+    app: SlatApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+    mut w: ui.Scene<SlatMsg>,
+) -> ui.engine.FrameKind {
+    w.step_outline_with((), mut shell, outline, { _u, mut v => draw_slat(app, mut v) })
+}
+
+/// Dispatches a `ui.Input` into `w` and reduces any emitted `SlatMsg`s into `mut app`.
+pub fn input_slat(
+    mut app: SlatApp,
+    mut w: ui.Scene<SlatMsg>,
+    ev: ui.Input,
+) needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+    let pending: Vec<SlatMsg> = []
+    w.input_with(
+        mut pending,
+        ev,
+        { _p, mut v => draw_slat(app, mut v) },
+        { mut p, move msg, move cmds =>
+            p.push(move msg)
+            move cmds
+        },
+    )
+    for msg in move pending {
+        app.reduce_msg(move msg)
+    }
+}
+
+/// Routes a native `HostEvent` through `sh` + `w` and reduces any emitted `SlatMsg`s into `mut app`.
+pub fn route_slat_event(
+    mut app: SlatApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<SlatMsg>,
+    ev: ui.engine.HostEvent,
+) -> bool needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+    let pending: Vec<SlatMsg> = []
+    let alive = sh.route_event_with(
+        ev,
+        mut w,
+        mut pending,
+        { _p, mut v => draw_slat(app, mut v) },
+        { mut p, move msg, move cmds =>
+            p.push(move msg)
+            move cmds
+        },
+    )
+    for msg in move pending {
+        app.reduce_msg(move msg)
+    }
+    alive
+}
+
+/// Decodes a `HostEvent` with `kind == EV_KEY` into a `ui.KeyIn` for Slat's global `KeyRouter`.
+priv fn decode_host_key(ev: ui.engine.HostEvent) -> Option<ui.KeyIn> {
+    let a = ev.a
+    if a == ui.engine.HOST_KEY_TAB { return .Some(.Tab) }
+    if a == ui.engine.HOST_KEY_ENTER { return .Some(.Enter) }
+    if a == ui.engine.HOST_KEY_ESCAPE { return .Some(.Escape) }
+    if a == ui.engine.HOST_KEY_SPACE { return .Some(.Space) }
+    if a == ui.engine.HOST_KEY_BACKSPACE { return .Some(.Backspace) }
+    if a == ui.engine.HOST_KEY_UP { return .Some(.Up) }
+    if a == ui.engine.HOST_KEY_DOWN { return .Some(.Down) }
+    if a == ui.engine.HOST_KEY_LEFT { return .Some(.Left) }
+    if a == ui.engine.HOST_KEY_RIGHT { return .Some(.Right) }
+    if a == ui.engine.HOST_KEY_DELETE { return .Some(.Delete) }
+    if a == ui.engine.HOST_KEY_HOME { return .Some(.Home) }
+    if a == ui.engine.HOST_KEY_END { return .Some(.End) }
+    if a == ui.engine.HOST_KEY_PAGE_UP { return .Some(.PageUp) }
+    if a == ui.engine.HOST_KEY_PAGE_DOWN { return .Some(.PageDown) }
+    if a >= ui.engine.HOST_KEY_F1 && a <= ui.engine.HOST_KEY_F12 {
+        return .Some(.F { n: (a - ui.engine.HOST_KEY_F1 + 1).to_u8() })
+    }
+    if a > 0 && a <= 0x10FFFF {
+        return .Some(.Char { ch: a.to_u32() })
+    }
+    .None
+}
+
+/// Decodes `HostEvent.mods` bitmask into `ui.Mods`.
+priv fn decode_host_mods(bits: u32) -> ui.Mods {
+    ui.Mods {
+        shift: (bits & 1u32) != 0u32,
+        ctrl: (bits & 2u32) != 0u32,
+        opt: (bits & 4u32) != 0u32,
+        cmd: (bits & 8u32) != 0u32,
+    }
+}
+
+/// Returns true when a text field modal (Omnibar or Find bar) owns keyboard input.
+priv fn text_field_overlay_active(app: SlatApp) -> bool {
+    app.omnibar.open || app.find_bar.open
+}
+
+/// Syncs pending window-level side effects (focusing Omnibar/Find fields, font reload, window drag,
+/// native theme appearance, and debounced SQLite workspace persistence).
+priv fn sync_window_effects(
+    mut app: SlatApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<SlatMsg>,
+    mut last_ui_theme: ui.tokens.Theme,
+) -> bool
+    needs { ui.WindowHost, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys }
+{
+    let changed = false
+
+    if app.pending_window_drag {
+        app.pending_window_drag = false
+        SlatMacPlatform.start_window_drag()
+    }
+
+    if app.pending_font_sync {
+        app.pending_font_sync = false
+        sync_window_fonts(mut sh, app.config.ui_font)
+        changed = true
+    }
+
+    let want_theme = ui_theme_of(app.config.theme, app.config.theme_preset, app.system_dark)
+    if !ui_theme_eq(want_theme, last_ui_theme) {
+        let _ = sh.set_theme(want_theme)
+        last_ui_theme = want_theme
+        changed = true
+    }
+
+    if app.pending_focus_omnibar {
+        app.pending_focus_omnibar = false
+        if w.control(omnibar_field_id()).is_none() {
+            let _ = step_slat_host(app, mut sh, mut w)
+        }
+        input_slat(mut app, mut w, ui.Input.Focus { id: omnibar_field_id() })
+        changed = true
+    }
+
+    if app.pending_focus_find {
+        app.pending_focus_find = false
+        if w.control(find_field_id()).is_none() {
+            let _ = step_slat_host(app, mut sh, mut w)
+        }
+        input_slat(mut app, mut w, ui.Input.Focus { id: find_field_id() })
+        changed = true
+    }
+
+    // Debounced SQLite workspace persistence (300ms)
+    if app.dirty {
+        if app.dirty_since_ns is .Some(since_ns) {
+            if now_wall_ns() - since_ns >= PERSIST_DEBOUNCE_NS {
+                app.flush_persistence()
+            }
+        }
+    }
+
+    changed
+}
+
+/// Runs the native macOS Slat browser window and event loop.
+priv fn run_live_app() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net,
+        std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost,
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+        SlatMacPlatform, SlatMacSys,
+    }
+{
+    let _ = register_bundled_fonts()
+    let _ = install_bundled_app_icon()
+
+    let cfg_path = slat_core.Config.default_path()
+    let config = match cfg_path {
+        .Some(p) => slat_core.Config.load_or_default(p)
+        .None => slat_core.Config.default()
+    }
+
+    let store = match slat_core.Store.default_db_path() {
+        .Some(db_path) => try { slat_core.Store.open(db_path)? } catch {
+            slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => try {
+                slat_core.Store.open_in_memory()?
+            } catch {
+                slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => return 2u8
+            }
+        }
+        .None => try { slat_core.Store.open_in_memory()? } catch {
+            slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => return 2u8
+        }
+    }
+
+    let wv_path = config.widevine_cdm_path
+    let (real_engine, sup_args) = try {
+        RealEngineHost.start(wv_path)?
+    } catch {
+        e => {
+            store.close()
+            std.sys.Stdio.eprintln("slat-app: failed to start engine: ${e}")
+            return 1u8
+        }
+    }
+
+    let live_db = slat_deadbolt.LiveDeadboltBackend.connect_default()
+    let sys_dark = SlatMacPlatform.system_is_dark()
+
+    let app = SlatApp.with_backends(
+        move config,
+        move store,
+        EngineBackend.from_real(move real_engine),
+        slat_deadbolt.DeadboltBackend.from_live(move live_db),
+        sys_dark,
+    )
+    app.set_config_path(cfg_path)
+    defer app.close()
+
+    let init_theme = ui_theme_of(app.config.theme, app.config.theme_preset, app.system_dark)
+    let sh = ui.Window.open(
+        INITIAL_WINDOW_W,
+        INITIAL_WINDOW_H,
+        "Slat",
+        init_theme,
+        ui.SurfaceMode.Standard {
+            unified_toolbar: true,
+            tabbed: true,
+            min_w_pt: 720.0f32,
+            min_h_pt: 480.0f32,
+        },
+    )
+    if !sh.is_open() {
+        sup_args.close()
+        std.sys.Stdio.eprintln("slat-app: failed to open native window")
+        return 2u8
+    }
+    defer sh.close()
+
+    SlatMacPlatform.configure_window_chrome()
+    sync_window_fonts(mut sh, app.config.ui_font)
+
+    let wake_fd = app.engine.wake_read_fd()
+    let engine_wake: Option<ui.FdWake> = if wake_fd >= 0i32 {
+        sh.watch_fd(wake_fd, EV_ENGINE_WAKE)
+    } else {
+        .None
+    }
+    defer {
+        let taken = std.mem.take(mut engine_wake)
+        if taken is .Some(fw) {
+            let fw_mut = fw
+            fw_mut.close()
+        }
+    }
+
+    let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+    let (init_rl, init_rt) = app.active_rail_insets(INITIAL_WINDOW_W)
+    app.sync_viewport(
+        slat_core.f32_max(INITIAL_WINDOW_W - init_rl, 1.0f32),
+        slat_core.f32_max(INITIAL_WINDOW_H - init_rt, 1.0f32),
+        2.0f32,
+    )
+    let init_kind = step_slat_host(app, mut sh, mut w)
+    let _ = sh.present(mut w, init_kind, w.wants_frame())
+
+    let sup_ch: std.sync.Channel<EngineSupervisorArgs> = std.sync.Channel.new<EngineSupervisorArgs>(1u64)
+    match sup_ch.try_send(move sup_args) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+
+    scope {
+        let sup_task = fork {
+            let got_args: Option<EngineSupervisorArgs> = try {
+                .Some(sup_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None
+            }
+            match move got_args {
+                .Some(a) => run_engine_supervisor(move a)
+                .None => ()
+            }
+        }
+
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled(64u64, empty_ev)
+        let outline = ui.OutlineText {}
+        let last_ui_theme = init_theme
+
+        let running = true
+        while running && !app.quit_requested {
+            let wait_ms: u64 = if w.wants_frame() || app.dirty { 16u64 } else { 100u64 }
+            let n = sh.poll_window(wait_ms, mut ev_buf.items.slice_mut(0u64, 64u64), mut w, outline)
+
+            let need_rebuild = false
+            let need_present_only = false
+
+            for i in 0u64..n {
+                let ev = ev_buf[i]
+                if ev.kind == ui.engine.EV_QUIT {
+                    app.flush_persistence()
+                    app.engine.shutdown()
+                    app.quit_requested = true
+                    running = false
+                    break
+                } else if ev.kind == EV_ENGINE_WAKE {
+                    app.engine.drain_wake()
+                    if engine_wake is .Some(fw) {
+                        let _ = fw.rearm()
+                    }
+                } else if ev.kind == ui.engine.EV_RESIZE {
+                    let rw = slat_core.f32_max(ev.a.to_f32(), 1.0f32)
+                    let rh = slat_core.f32_max(ev.b.to_f32(), 1.0f32)
+                    input_slat(mut app, mut w, ui.Input.Resize { width: rw, height: rh })
+                    let (rl, rt) = app.active_rail_insets(rw)
+                    app.sync_viewport(slat_core.f32_max(rw - rl, 1.0f32), slat_core.f32_max(rh - rt, 1.0f32), 2.0f32)
+                    need_rebuild = true
+                } else if ev.kind == ui.engine.EV_KEY && !text_field_overlay_active(app) {
+                    if decode_host_key(ev) is .Some(key_in) {
+                        let mods = decode_host_mods(ev.mods)
+                        let is_rep = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+                        let _ = app.handle_global_key(key_in, mods, is_rep)
+                        need_rebuild = true
+                    }
+                } else {
+                    let _ = route_slat_event(mut app, mut sh, mut w, ev)
+                    need_rebuild = true
+                }
+            }
+
+            // Drain incoming Mach IOSurfaceRef frames and bind via Window.bind_external.
+            // Frame swaps on already-bound slots present directly without rebuilding the UI tree!
+            let (any_swapped, first_frame_rebuild) = app.sync_surface_frames(mut sh)
+            if first_frame_rebuild {
+                need_rebuild = true
+            } else if any_swapped {
+                need_present_only = true
+            }
+
+            if app.drain_engine_events() {
+                need_rebuild = true
+            }
+            if app.drain_deadbolt_events() {
+                need_rebuild = true
+            }
+            if app.step_strip_scroll_animation() {
+                need_rebuild = true
+            }
+            if sync_window_effects(mut app, mut sh, mut w, mut last_ui_theme) {
+                need_rebuild = true
+            }
+
+            if need_rebuild {
+                w.invalidate()
+                let kind = step_slat_host(app, mut sh, mut w)
+                if !(kind is .Idle) || sh.has_pending_submit() {
+                    let _ = sh.present(mut w, kind, w.wants_frame())
+                }
+            } else if need_present_only || sh.has_pending_submit() {
+                // Zero-rebuild GPU re-present after IOSurface swap
+                let _ = sh.present(mut w, .Paint, w.wants_frame())
+            }
+        }
+
+        app.flush_persistence()
+        app.engine.shutdown()
+        sup_ch.close()
+        let _ = sup_task.join_ok()
+    }
+    std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+
     0u8
 }
 
-test "slat_app bootstrap" {
-    assert slat_core.VERSION == "0.1.1"
-    assert slat_ipc.PROTOCOL_VERSION == 2u32
-    assert slat_deadbolt.PROTOCOL_VERSION == 48u32
+/// Minimal headless smoke verification (`--smoke` hook; extended in Phase 6 #44 with full smoke checks).
+pub fn run_phase5_smoke() -> u8 needs { std.sys.Clock, std.sys.Stdio, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys } {
+    let store = try { slat_core.Store.open_in_memory()? } catch {
+        slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => return 1u8
+    }
+    let app = SlatApp.with_backends(
+        slat_core.Config.default(),
+        move store,
+        EngineBackend.from_mock(MockEngineHost.new()),
+        slat_deadbolt.DeadboltBackend.from_mock(slat_deadbolt.MockDeadboltBackend.ready()),
+        true,
+    )
+    defer app.close()
+
+    let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = step_slat_outline(app, mut shell, outline, mut w)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if !findings.is_empty() {
+        std.sys.Stdio.eprintln("slat-app --smoke: ${findings.len()} layout lint findings")
+        return 1u8
+    }
+    let wrote_ok: bool = try {
+        std.sys.Stdio.write_out("slat-app --smoke: ok (presented=${shell.presented}, quads=${shell.quads}, lint_findings=0)\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote_ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        ui.MacUnsafeHost,
+        slat_core.SlatSqliteSys,
+        slat_ipc.SlatMachSys,
+        slat_ipc.SlatIpcFdSys,
+        SlatMacSys,
+        SlatMacPlatformLive,
+    } {
+        let args = std.os.args()
+        for a in args {
+            if a == "--smoke" {
+                return run_phase5_smoke()
+            }
+        }
+        run_live_app()
+    }
 }
