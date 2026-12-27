@@ -1,7 +1,7 @@
 {{#partial src="nav" surface="bone"}}
 <div class="docs-shell">
   <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation chapters">
-    <marrow:search placeholder="Search docs..." />
+    <rubric:search placeholder="Search docs..." />
     <div class="docs-sidebar-label">Handbook</div>
     <ul class="docs-nav">
       {{#each $sections.docs | sort_by("params.order", "asc") as d}}
