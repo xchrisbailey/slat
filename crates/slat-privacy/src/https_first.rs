@@ -32,6 +32,10 @@ impl HttpsFirstPolicy {
     /// Returns `Some(upgraded_https_url)` if `raw_url` is an `http://` URL for a non-exempt
     /// host without a session fallback exception. Returns `None` if no upgrade applies.
     pub fn upgrade_main_frame(&mut self, slat_id: SlatId, raw_url: &str) -> Option<String> {
+        let trimmed = raw_url.trim_matches(|c: char| c <= ' ');
+        if trimmed.len() < 7 || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+            return None;
+        }
         let parsed = Url::parse(raw_url).ok()?;
         if parsed.scheme() != "http" {
             return None;
