@@ -1,0 +1,229 @@
+namespace slat_engine
+
+// CEF `cef_cursor_type_t` constants from `include/internal/cef_types.h`.
+pub const CEF_CT_POINTER: i32 = 0i32
+pub const CEF_CT_CROSS: i32 = 1i32
+pub const CEF_CT_HAND: i32 = 2i32
+pub const CEF_CT_IBEAM: i32 = 3i32
+pub const CEF_CT_WAIT: i32 = 4i32
+pub const CEF_CT_EASTRESIZE: i32 = 6i32
+pub const CEF_CT_NORTHRESIZE: i32 = 7i32
+pub const CEF_CT_SOUTHRESIZE: i32 = 10i32
+pub const CEF_CT_WESTRESIZE: i32 = 13i32
+pub const CEF_CT_NORTHSOUTHRESIZE: i32 = 14i32
+pub const CEF_CT_EASTWESTRESIZE: i32 = 15i32
+pub const CEF_CT_NORTHEASTSOUTHWESTRESIZE: i32 = 16i32
+pub const CEF_CT_NORTHWESTSOUTHEASTRESIZE: i32 = 17i32
+pub const CEF_CT_PROGRESS: i32 = 34i32
+pub const CEF_CT_NOTALLOWED: i32 = 38i32
+pub const CEF_CT_GRAB: i32 = 41i32
+pub const CEF_CT_GRABBING: i32 = 42i32
+pub const CEF_CT_CUSTOM: i32 = 45i32
+
+/// Per-Slat OSR viewport and visibility residency state.
+@derive(Copy, Eq, Show)
+pub struct SlatRenderEntry {
+    pub viewport: SlatViewport
+    pub visible: bool
+}
+
+/// Registry of Slat OSR viewports and the optional live `MachTransmitter`.
+pub linear struct RenderRegistry {
+    pub slats: Map<slat_core.SlatId, SlatRenderEntry>
+    pub mach_tx: Option<MachTransmitter>
+}
+
+pub fn RenderRegistry.new() -> RenderRegistry {
+    RenderRegistry {
+        slats: Map.new<slat_core.SlatId, SlatRenderEntry>(),
+        mach_tx: .None,
+    }
+}
+
+pub fn RenderRegistry.set_mach_tx(
+    mut reg: RenderRegistry,
+    move tx: MachTransmitter,
+) needs { slat_ipc.SlatMachSys } {
+    let prev = std.mem.replace(mut reg.mach_tx, .Some(move tx))
+    match move prev {
+        .Some(old) => MachTransmitter.close(move old),
+        .None => {},
+    }
+}
+
+pub fn RenderRegistry.insert_slat(
+    mut reg: RenderRegistry,
+    slat_id: slat_core.SlatId,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+    visible: bool,
+) {
+    reg.slats.insert(
+        slat_id,
+        SlatRenderEntry {
+            viewport: SlatViewport.new(width_pt, height_pt, scale),
+            visible,
+        },
+    )
+}
+
+/// Applies a resize + visibility update to `slat_id`, returning `true` if backing pixel size changed.
+pub fn RenderRegistry.apply_visibility(
+    mut reg: RenderRegistry,
+    slat_id: slat_core.SlatId,
+    visible: bool,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+) -> bool {
+    let .Some(existing) = reg.slats.get_view(slat_id) else {
+        return false
+    }
+    let vp = existing.viewport
+    let changed = vp.apply_resize(width_pt, height_pt, scale)
+    reg.slats.insert(slat_id, SlatRenderEntry { viewport: vp, visible })
+    changed
+}
+
+pub fn RenderRegistry.remove_slat(mut reg: RenderRegistry, slat_id: slat_core.SlatId) needs { slat_ipc.SlatMachSys } {
+    let _ = reg.slats.remove(slat_id)
+    let cur = std.mem.replace(mut reg.mach_tx, .None)
+    let next = match move cur {
+        .Some(tx) => {
+            tx.remove_slat(slat_id)
+            Option.Some(move tx)
+        },
+        .None => Option<MachTransmitter>.None,
+    }
+    let discarded = std.mem.replace(mut reg.mach_tx, move next)
+    match move discarded {
+        .Some(d) => MachTransmitter.close(move d),
+        .None => {},
+    }
+}
+
+/// Evaluates an incoming CEF `on_accelerated_paint` surface against `slat_id`'s viewport and,
+/// when accepted, transmits the `IOSurfaceRef` over `MachTransmitter`.
+pub fn RenderRegistry.handle_accelerated_paint(
+    mut reg: RenderRegistry,
+    slat_id: slat_core.SlatId,
+    surface_ref: u64,
+    coded_w: i32,
+    coded_h: i32,
+    content_w: i32,
+    content_h: i32,
+) -> Option<u64> needs { slat_ipc.SlatMachSys } {
+    if surface_ref == 0u64 {
+        return .None
+    }
+    let .Some(entry_view) = reg.slats.get_view(slat_id) else {
+        return .None
+    }
+    if !entry_view.visible {
+        return .None
+    }
+
+    let vp = entry_view.viewport
+    let cw = if coded_w > 0i32 { coded_w.to_u32() } else { 0u32 }
+    let ch = if coded_h > 0i32 { coded_h.to_u32() } else { 0u32 }
+    let coded_px = if cw > 0u32 && ch > 0u32 {
+        (cw, ch)
+    } else {
+        vp.expected_pixel_size()
+    }
+    let content_px: Option<(u32, u32)> = if content_w > 0i32 && content_h > 0i32 {
+        .Some((content_w.to_u32(), content_h.to_u32()))
+    } else {
+        .None
+    }
+
+    let decision = evaluate_accelerated_frame_with_content(vp, coded_px, content_px)
+    match decision {
+        .DropTransientMismatch => .None,
+        .Accept { width, height, clear_resize_pending } => {
+            if clear_resize_pending {
+                let updated = SlatViewport {
+                    width_pt: vp.width_pt,
+                    height_pt: vp.height_pt,
+                    scale: vp.scale,
+                    resize_pending: false,
+                    resize_generation: vp.resize_generation,
+                    last_accepted_generation: vp.resize_generation,
+                }
+                reg.slats.insert(slat_id, SlatRenderEntry { viewport: updated, visible: entry_view.visible })
+            }
+            let scale_x100 = vp.scale_x100()
+            let sent: Option<u64> = .None
+            let cur = std.mem.replace(mut reg.mach_tx, .None)
+            let next = match move cur {
+                .Some(tx) => {
+                    let send_res = try {
+                        tx.send_surface(slat_id, surface_ref, width, height, scale_x100)?
+                    }
+                    if send_res is .Ok(fid) {
+                        sent = .Some(fid)
+                    }
+                    Option.Some(move tx)
+                },
+                .None => Option<MachTransmitter>.None,
+            }
+            let discarded = std.mem.replace(mut reg.mach_tx, move next)
+            match move discarded {
+                .Some(d) => MachTransmitter.close(move d),
+                .None => {},
+            }
+            sent
+        },
+    }
+}
+
+pub fn RenderRegistry.close(move reg: RenderRegistry) needs { slat_ipc.SlatMachSys } {
+    match move reg {
+        RenderRegistry { slats: _, mach_tx } => {
+            match move mach_tx {
+                .Some(tx) => MachTransmitter.close(move tx),
+                .None => {},
+            }
+        }
+    }
+}
+
+/// Maps a CEF `cef_cursor_type_t` integer value to IPC `slat_ipc.CursorKind`.
+pub fn map_cef_cursor(cursor: i32) -> slat_ipc.CursorKind {
+    if cursor == CEF_CT_HAND {
+        .Hand
+    } else if cursor == CEF_CT_IBEAM {
+        .IBeam
+    } else if cursor == CEF_CT_CROSS {
+        .Crosshair
+    } else if cursor == CEF_CT_WAIT {
+        .Wait
+    } else if cursor == CEF_CT_PROGRESS {
+        .Progress
+    } else if cursor == CEF_CT_GRAB {
+        .Grab
+    } else if cursor == CEF_CT_GRABBING {
+        .Grabbing
+    } else if cursor == CEF_CT_NOTALLOWED {
+        .NotAllowed
+    } else if cursor == CEF_CT_NORTHSOUTHRESIZE
+        || cursor == CEF_CT_NORTHRESIZE
+        || cursor == CEF_CT_SOUTHRESIZE
+    {
+        .ResizeNs
+    } else if cursor == CEF_CT_EASTWESTRESIZE
+        || cursor == CEF_CT_EASTRESIZE
+        || cursor == CEF_CT_WESTRESIZE
+    {
+        .ResizeEw
+    } else if cursor == CEF_CT_NORTHWESTSOUTHEASTRESIZE {
+        .ResizeNwse
+    } else if cursor == CEF_CT_NORTHEASTSOUTHWESTRESIZE {
+        .ResizeNesw
+    } else if cursor == CEF_CT_CUSTOM {
+        .Custom
+    } else {
+        .Pointer
+    }
+}

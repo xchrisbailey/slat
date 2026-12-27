@@ -7,4 +7,13 @@ Package {
         Dep { name: "slat_ipc", allow_ffi: true }
         Dep { name: "slat_privacy" }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["slat_cef_*"]
+        macos: Link {
+            c_sources: ["native/cef_capi_shim.m"]
+            include_dirs: ["native", "native/cef_include"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "IOSurface"]
+        }
+    } }
 }

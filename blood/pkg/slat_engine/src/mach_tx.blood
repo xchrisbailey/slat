@@ -1,0 +1,49 @@
+namespace slat_engine
+
+/// Transmits live `IOSurfaceRef` handles from CEF's `on_accelerated_paint` to `slat_app`
+/// over macOS Mach bootstrap ports with per-Slat monotonic frame counters.
+pub linear struct MachTransmitter {
+    priv sender: slat_ipc.MachSurfaceSender
+    priv frame_counters: Map<slat_core.SlatId, u64>
+}
+
+pub fn MachTransmitter.connect(
+    service_name: str,
+) -> MachTransmitter needs { slat_ipc.SlatMachSys } fails { slat_ipc.MachPipeError } {
+    let sender = slat_ipc.MachSurfaceSender.connect(service_name)?
+    MachTransmitter {
+        sender: move sender,
+        frame_counters: Map.new<slat_core.SlatId, u64>(),
+    }
+}
+
+/// Sends a live `IOSurfaceRef` zero-copy to `slat_app` for `slat_id`, returning the
+/// newly assigned monotonic `frame_id`.
+pub fn MachTransmitter.send_surface(
+    mut tx: MachTransmitter,
+    slat_id: slat_core.SlatId,
+    surface_ref: u64,
+    width: u32,
+    height: u32,
+    scale_x100: u32,
+) -> u64 needs { slat_ipc.SlatMachSys } fails { slat_ipc.MachPipeError } {
+    let prev: u64 = tx.frame_counters.lookup(slat_id) ?? 0u64
+    let next = if prev == std.u64.MAX { std.u64.MAX } else { prev + 1u64 }
+    tx.frame_counters.insert(slat_id, next)
+    tx.sender.send_iosurface(surface_ref, slat_id, next, width, height, scale_x100)?
+    next
+}
+
+/// Removes per-Slat counter state when a Slat closes.
+pub fn MachTransmitter.remove_slat(mut tx: MachTransmitter, slat_id: slat_core.SlatId) {
+    let _ = tx.frame_counters.remove(slat_id)
+}
+
+/// Releases the underlying Mach send right cleanly.
+pub fn MachTransmitter.close(move tx: MachTransmitter) needs { slat_ipc.SlatMachSys } {
+    match tx {
+        MachTransmitter { sender, frame_counters: _ } => {
+            slat_ipc.MachSurfaceSender.close(move sender)
+        }
+    }
+}

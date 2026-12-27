@@ -1,0 +1,138 @@
+namespace slat_engine
+
+/// Desired viewport dimensions, HiDPI scale, and resize generation for a Slat.
+@derive(Copy, Eq, Show)
+pub struct SlatViewport {
+    pub width_pt: f32
+    pub height_pt: f32
+    pub scale: f32
+    pub resize_pending: bool = false
+    pub resize_generation: u64 = 0u64
+    pub last_accepted_generation: u64 = 0u64
+}
+
+priv fn sanitize_positive(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0f32 {
+        v
+    } else {
+        fallback
+    }
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn within_tolerance(aw: u32, ah: u32, ew: u32, eh: u32) -> bool {
+    abs_diff_u32(aw, ew) <= 2u32 && abs_diff_u32(ah, eh) <= 2u32
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+pub fn SlatViewport.new(width_pt: f32, height_pt: f32, scale: f32) -> SlatViewport {
+    SlatViewport {
+        width_pt: sanitize_positive(width_pt, 1.0f32),
+        height_pt: sanitize_positive(height_pt, 1.0f32),
+        scale: sanitize_positive(scale, 1.0f32),
+        resize_pending: false,
+        resize_generation: 0u64,
+        last_accepted_generation: 0u64,
+    }
+}
+
+/// Expected backing pixel dimensions `(width_px, height_px)` rounded to integers.
+pub fn SlatViewport.expected_pixel_size(vp: SlatViewport) -> (u32, u32) {
+    let w = std.f32.max(std.f32.round(vp.width_pt * vp.scale), 1.0f32).to_u32()
+    let h = std.f32.max(std.f32.round(vp.height_pt * vp.scale), 1.0f32).to_u32()
+    (w, h)
+}
+
+/// Scale encoded as `scale * 100` for Mach IPC metadata.
+pub fn SlatViewport.scale_x100(vp: SlatViewport) -> u32 {
+    std.f32.max(std.f32.round(vp.scale * 100.0f32), 1.0f32).to_u32()
+}
+
+/// Updates target viewport geometry, incrementing `resize_generation` and marking
+/// `resize_pending` whenever the backing pixel size changes.
+pub fn SlatViewport.apply_resize(
+    mut vp: SlatViewport,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+) -> bool {
+    let prev_px = vp.expected_pixel_size()
+    vp.width_pt = sanitize_positive(width_pt, 1.0f32)
+    vp.height_pt = sanitize_positive(height_pt, 1.0f32)
+    vp.scale = sanitize_positive(scale, 1.0f32)
+    let next_px = vp.expected_pixel_size()
+    if next_px.0 != prev_px.0 || next_px.1 != prev_px.1 {
+        vp.resize_generation = saturating_add_u64(vp.resize_generation, 1u64)
+        vp.resize_pending = true
+        true
+    } else {
+        false
+    }
+}
+
+/// Decision for an incoming accelerated `IOSurface` frame.
+@derive(Copy, Eq, Show)
+pub enum FrameDecision {
+    Accept {
+        width: u32,
+        height: u32,
+        clear_resize_pending: bool,
+    },
+    DropTransientMismatch,
+}
+
+/// Evaluates whether an incoming `IOSurface` frame of `coded_px` and optional `content_px` should
+/// be forwarded given `viewport`, dropping stale or letterboxed pre-resize frames.
+pub fn evaluate_accelerated_frame_with_content(
+    viewport: SlatViewport,
+    coded_px: (u32, u32),
+    content_px: Option<(u32, u32)>,
+) -> FrameDecision {
+    let coded_w = coded_px.0
+    let coded_h = coded_px.1
+    if coded_w == 0u32 || coded_h == 0u32 {
+        return .DropTransientMismatch
+    }
+
+    let exp = viewport.expected_pixel_size()
+    let effective = match content_px {
+        .Some(c) => if c.0 > 0u32 && c.1 > 0u32 { c } else { (coded_w, coded_h) },
+        .None => (coded_w, coded_h),
+    }
+
+    let coded_matches = within_tolerance(coded_w, coded_h, exp.0, exp.1)
+    let content_matches = within_tolerance(effective.0, effective.1, exp.0, exp.1)
+
+    if coded_matches && content_matches {
+        return .Accept {
+            width: std.num.min(coded_w, exp.0),
+            height: std.num.min(coded_h, exp.1),
+            clear_resize_pending: true,
+        }
+    }
+
+    if viewport.resize_pending {
+        return .DropTransientMismatch
+    }
+
+    // Outside an active resize transition, clamp slightly oversized dimensions cleanly.
+    let clamp_w = std.num.min(coded_w, std.num.max(exp.0, coded_w))
+    let clamp_h = std.num.min(coded_h, std.num.max(exp.1, coded_h))
+    .Accept {
+        width: clamp_w,
+        height: clamp_h,
+        clear_resize_pending: false,
+    }
+}
+
+/// Evaluates whether an incoming `IOSurface` frame of `actual_px` should be forwarded
+/// given `viewport`, cropping minor 1–2 px HiDPI rounding excess or dropping stale pre-resize frames.
+pub fn evaluate_accelerated_frame(viewport: SlatViewport, actual_px: (u32, u32)) -> FrameDecision {
+    evaluate_accelerated_frame_with_content(viewport, actual_px, .None)
+}

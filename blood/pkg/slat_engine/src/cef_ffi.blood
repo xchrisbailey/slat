@@ -1,0 +1,220 @@
+namespace slat_engine
+
+// CEF event kind constants matching `native/cef_capi_shim.h`.
+pub const CEF_EV_NONE: i32 = 0i32
+pub const CEF_EV_ACCEL_PAINT: i32 = 1i32
+pub const CEF_EV_ADDRESS_CHANGE: i32 = 2i32
+pub const CEF_EV_TITLE_CHANGE: i32 = 3i32
+pub const CEF_EV_CURSOR_CHANGE: i32 = 4i32
+pub const CEF_EV_BEFORE_POPUP: i32 = 5i32
+pub const CEF_EV_BROWSER_CREATED: i32 = 6i32
+pub const CEF_EV_BEFORE_CLOSE: i32 = 7i32
+pub const CEF_EV_LOADING_STATE_CHANGE: i32 = 8i32
+pub const CEF_EV_LOAD_END: i32 = 9i32
+pub const CEF_EV_LOAD_ERROR: i32 = 10i32
+pub const CEF_EV_BEFORE_RESOURCE_LOAD: i32 = 11i32
+pub const CEF_EV_RENDER_TERMINATED: i32 = 12i32
+pub const CEF_EV_FIND_RESULT: i32 = 13i32
+pub const CEF_EV_BEFORE_DOWNLOAD: i32 = 14i32
+pub const CEF_EV_DOWNLOAD_UPDATED: i32 = 15i32
+pub const CEF_EV_CONTEXT_MENU: i32 = 16i32
+pub const CEF_EV_DEVTOOLS_RESULT: i32 = 17i32
+pub const CEF_EV_DEVTOOLS_EVENT: i32 = 18i32
+
+// CEF enum constants matching `include/internal/cef_types.h`.
+pub const CEF_RT_MAIN_FRAME: i32 = 0i32
+pub const CEF_RT_SUB_FRAME: i32 = 1i32
+pub const CEF_RT_STYLESHEET: i32 = 2i32
+pub const CEF_RT_SCRIPT: i32 = 3i32
+pub const CEF_RT_IMAGE: i32 = 4i32
+pub const CEF_RT_FONT_RESOURCE: i32 = 5i32
+pub const CEF_RT_MEDIA: i32 = 8i32
+pub const CEF_RT_XHR: i32 = 13i32
+
+pub const CEF_WOD_UNKNOWN: i32 = 0i32
+pub const CEF_WOD_CURRENT_TAB: i32 = 1i32
+pub const CEF_WOD_SINGLETON_TAB: i32 = 2i32
+pub const CEF_WOD_NEW_FOREGROUND_TAB: i32 = 3i32
+pub const CEF_WOD_NEW_BACKGROUND_TAB: i32 = 4i32
+pub const CEF_WOD_NEW_POPUP: i32 = 5i32
+pub const CEF_WOD_NEW_WINDOW: i32 = 6i32
+
+pub const CEF_REFERRER_POLICY_ORIGIN: i32 = 6i32
+pub const CEF_REFERRER_POLICY_NO_REFERRER: i32 = 9i32
+
+pub const CEF_KEYEVENT_RAWKEYDOWN: i32 = 0i32
+pub const CEF_KEYEVENT_KEYDOWN: i32 = 1i32
+pub const CEF_KEYEVENT_KEYUP: i32 = 2i32
+pub const CEF_KEYEVENT_CHAR: i32 = 3i32
+
+pub const CEF_EDIT_COPY: i32 = 0i32
+pub const CEF_EDIT_CUT: i32 = 1i32
+pub const CEF_EDIT_PASTE: i32 = 2i32
+pub const CEF_EDIT_SELECT_ALL: i32 = 3i32
+pub const CEF_EDIT_UNDO: i32 = 4i32
+pub const CEF_EDIT_REDO: i32 = 5i32
+
+/// Flat C ABI struct matching `slat_cef_event_t` in `native/cef_capi_shim.h`.
+@repr(C)
+@derive(Eq, Show)
+pub struct RawCefEvent {
+    pub kind: i32 = 0i32
+    pub flags: u32 = 0u32
+    pub slat_id: u64 = 0u64
+    pub u64_a: u64 = 0u64
+    pub u64_b: u64 = 0u64
+    pub i64_a: i64 = 0i64
+    pub i64_b: i64 = 0i64
+    pub i32_a: i32 = 0i32
+    pub i32_b: i32 = 0i32
+    pub i32_c: i32 = 0i32
+    pub i32_d: i32 = 0i32
+    pub f32_a: f32 = 0.0f32
+    pub f32_b: f32 = 0.0f32
+    pub len0: u64 = 0u64
+    pub len1: u64 = 0u64
+    pub len2: u64 = 0u64
+    pub len3: u64 = 0u64
+    pub len4: u64 = 0u64
+}
+
+/// Thin ObjC/C23 FFI bridge to the dynamically loaded CEF 158.0.7 C-API shim.
+pub shareable extern service SlatCefSys {
+    fn current_exe_path(mut out_buf: [u8]) -> u64 = "slat_cef_current_exe_path"
+    fn run_helper() -> i32 = "slat_cef_run_helper"
+    fn load_main_framework(exe_path: [u8]) -> i32 = "slat_cef_load_main_framework"
+    fn init_ns_application() = "slat_cef_init_ns_application"
+
+    fn register_pref_bool(name: [u8], value: i32) = "slat_cef_register_pref_bool"
+    fn register_pref_int(name: [u8], value: i32) = "slat_cef_register_pref_int"
+    fn register_pref_str(name: [u8], value: [u8]) = "slat_cef_register_pref_str"
+    fn set_app_config(
+        disable_features: [u8],
+        farble_seed: [u8],
+        widevine_path: [u8],
+        debug_port: u16,
+    ) = "slat_cef_set_app_config"
+    fn set_disabled_shield_hosts(csv: [u8]) = "slat_cef_set_disabled_shield_hosts"
+
+    fn execute_process() -> i32 = "slat_cef_execute_process"
+    fn initialize(
+        subprocess_path: [u8],
+        framework_dir: [u8],
+        main_bundle_dir: [u8],
+        root_cache_path: [u8],
+        debug_port: u16,
+    ) -> i32 = "slat_cef_initialize"
+    fn do_message_loop_work() = "slat_cef_do_message_loop_work"
+    fn run_message_loop() = "slat_cef_run_message_loop"
+    fn quit_message_loop() = "slat_cef_quit_message_loop"
+    fn shutdown() = "slat_cef_shutdown"
+
+    fn poll_event(mut out_ev: RawCefEvent) -> i32 = "slat_cef_poll_event"
+    fn event_copy_bytes(slot: i32, mut out_buf: [u8]) -> u64 = "slat_cef_event_copy_bytes"
+    fn wait_events_timeout_ms(timeout_ms: i32) = "slat_cef_wait_events_timeout_ms"
+    fn wake_event_loop() = "slat_cef_wake_event_loop"
+    fn surface_release(surface_ref: u64) = "slat_cef_surface_release"
+
+    fn pick_ephemeral_port() -> u16 = "slat_cef_pick_ephemeral_port"
+    fn fetch_devtools_json_list(port: u16, mut out_buf: [u8]) -> u64 = "slat_cef_fetch_devtools_json_list"
+
+    fn set_viewport(slat_id: u64, width_pt: f32, height_pt: f32, scale: f32, visible: i32) = "slat_cef_set_viewport"
+    fn create_browser(
+        slat_id: u64,
+        url: [u8],
+        container_cache_path: [u8],
+        is_devtools: i32,
+    ) -> i32 = "slat_cef_create_browser"
+    fn close_browser(slat_id: u64, force_close: i32) = "slat_cef_close_browser"
+    fn load_url(slat_id: u64, url: [u8]) = "slat_cef_load_url"
+    fn go_back(slat_id: u64) = "slat_cef_go_back"
+    fn go_forward(slat_id: u64) = "slat_cef_go_forward"
+    fn reload(slat_id: u64, ignore_cache: i32) = "slat_cef_reload"
+    fn stop_load(slat_id: u64) = "slat_cef_stop_load"
+    fn was_resized(slat_id: u64) = "slat_cef_was_resized"
+    fn was_hidden(slat_id: u64, hidden: i32) = "slat_cef_was_hidden"
+    fn set_focus(slat_id: u64, focus: i32) = "slat_cef_set_focus"
+    fn set_zoom_level(slat_id: u64, zoom_level: f64) = "slat_cef_set_zoom_level"
+    fn send_mouse_move(slat_id: u64, x: i32, y: i32, modifiers: u32, mouse_leave: i32) = "slat_cef_send_mouse_move"
+    fn send_mouse_click(
+        slat_id: u64,
+        x: i32,
+        y: i32,
+        modifiers: u32,
+        button: i32,
+        mouse_up: i32,
+        click_count: i32,
+    ) = "slat_cef_send_mouse_click"
+    fn send_mouse_wheel(
+        slat_id: u64,
+        x: i32,
+        y: i32,
+        modifiers: u32,
+        delta_x: i32,
+        delta_y: i32,
+    ) = "slat_cef_send_mouse_wheel"
+    fn send_key_event(
+        slat_id: u64,
+        event_type: i32,
+        modifiers: u32,
+        windows_key_code: i32,
+        native_key_code: i32,
+        character: u16,
+        unmodified_character: u16,
+    ) = "slat_cef_send_key_event"
+    fn find(slat_id: u64, query: [u8], forward: i32, match_case: i32, find_next: i32) = "slat_cef_find"
+    fn stop_finding(slat_id: u64, clear_selection: i32) = "slat_cef_stop_finding"
+    fn edit_action(slat_id: u64, action: i32) = "slat_cef_edit_action"
+    fn execute_javascript(slat_id: u64, code: [u8]) = "slat_cef_execute_javascript"
+    fn send_dev_tools_message(slat_id: u64, json: [u8]) -> i32 = "slat_cef_send_dev_tools_message"
+    fn send_farble_process_msg(slat_id: u64, csv: [u8]) = "slat_cef_send_farble_process_msg"
+    fn get_main_frame_url(slat_id: u64, mut out_buf: [u8]) -> u64 = "slat_cef_get_main_frame_url"
+
+    fn resolve_resource_load(
+        pending_id: u64,
+        allow: i32,
+        redirect_url: [u8],
+        set_referrer: i32,
+        referrer_url: [u8],
+        referrer_policy: i32,
+        gpc_name: [u8],
+        gpc_val: [u8],
+    ) = "slat_cef_resolve_resource_load"
+    fn continue_download(download_id: u64, dest_path: [u8]) = "slat_cef_continue_download"
+    fn cancel_download(download_id: u64) = "slat_cef_cancel_download"
+}
+
+/// Copies string slot `slot` of the most recently polled CEF event.
+pub fn cef_event_slot_str(slot: i32, expected_len: u64) -> str needs { SlatCefSys } {
+    if expected_len == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(expected_len, 0u8)
+    let copied = SlatCefSys.event_copy_bytes(slot, mut buf)
+    if copied == 0u64 {
+        return ""
+    }
+    let view_b = buf.view_of()
+    std.text.from_utf8_slice(view_b[0u64..copied]) ?? ""
+}
+
+/// Returns the current executable path resolved via `_NSGetExecutablePath` + `realpath`.
+pub fn current_exe_path() -> Option<str> needs { SlatCefSys } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = SlatCefSys.current_exe_path(mut buf)
+    if n == 0u64 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+/// Queries the current main-frame URL of `slat_id` from CEF.
+pub fn cef_main_frame_url(slat_id: slat_core.SlatId) -> str needs { SlatCefSys } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = SlatCefSys.get_main_frame_url(slat_id.raw, mut buf)
+    if n == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}

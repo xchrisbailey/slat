@@ -1,11 +1,1182 @@
 namespace slat_engine
 
-pub fn main() -> u8 {
-    let _ = slat_ipc.PROTOCOL_VERSION
+/// Converts `slat_core.Modifiers` to CEF `cef_event_flags_t` bitmask.
+pub fn cef_modifiers(mods: slat_core.Modifiers) -> u32 {
+    let flags: u32 = 0u32
+    if mods.shift { flags = flags | (1u32 << 1u32) }
+    if mods.ctrl { flags = flags | (1u32 << 2u32) }
+    if mods.opt { flags = flags | (1u32 << 3u32) }
+    if mods.cmd { flags = flags | (1u32 << 7u32) }
+    flags
+}
+
+/// Encodes a UTF-8 string into UTF-16 code units (handling BMP and supplementary planes).
+pub fn encode_utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    move out
+}
+
+/// Resolves the best matching DevTools frontend URL from a `/json/list` JSON response body.
+pub fn parse_devtools_frontend_url(port: u16, target_url: str, json_body: str) -> Option<str> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json_body.trim())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(list) = parsed_opt else { return .None }
+    if !list.is_array() {
+        return .None
+    }
+
+    let target_norm = trim_trailing_slashes(target_url)
+    let fallback_idx: Option<u64> = .None
+    let exact_idx: Option<u64> = .None
+
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(item) {
+            let ty = json_opt_str(item, "type") ?? ""
+            let u = json_opt_str(item, "url") ?? ""
+            let is_page = ty == "page"
+                && !u.contains("/devtools/")
+                && !u.starts_with("devtools://")
+            if is_page {
+                if fallback_idx.is_none() {
+                    fallback_idx = .Some(i)
+                }
+                if !target_norm.is_empty() && trim_trailing_slashes(u) == target_norm {
+                    exact_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+
+    let chosen_idx: Option<u64> = if exact_idx.is_some() { exact_idx } else { fallback_idx }
+    let .Some(idx) = chosen_idx else { return .None }
+    let .Some(chosen) = list.at_view(idx) else { return .None }
+
+    let frontend_opt: Option<str> = match json_opt_str(chosen, "devtoolsFrontendUrl") {
+        .Some(u) => if !u.is_empty() { .Some(move u) } else { .None },
+        .None => .None,
+    }
+    let frontend: str = match frontend_opt {
+        .Some(f) => move f,
+        .None => {
+            let .Some(id) = json_opt_str(chosen, "id") else { return .None }
+            "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:${port}/devtools/page/${id}"
+        },
+    }
+
+    if frontend.starts_with("/") {
+        .Some("http://127.0.0.1:${port}${frontend}")
+    } else {
+        .Some(move frontend)
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    std.text.from_utf8_slice(b[0u64..end]) ?? ""
+}
+
+priv fn json_opt_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv struct CliConfig {
+    socket_path: str
+    profile_dir: str
+    widevine_cdm_path: Option<str>
+}
+
+priv fn default_profile_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, "Library/Application Support/slat/profile")
+        }
+    }
+    "/tmp/slat-profile"
+}
+
+priv fn downloads_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, "Downloads")
+        }
+    }
+    "/tmp"
+}
+
+priv fn parse_cli_args() -> CliConfig needs { std.sys.Env } {
+    let socket_path: Option<str> = .None
+    let profile_dir: Option<str> = .None
+    let widevine_cdm_path: Option<str> = .None
+
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" && i + 1u64 < args.len() {
+            socket_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--profile-dir" && i + 1u64 < args.len() {
+            profile_dir = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--widevine-cdm-path" && i + 1u64 < args.len() {
+            widevine_cdm_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    if socket_path.is_none() {
+        if std.sys.Env.var("SLAT_ENGINE_SOCKET") is .Some(env_sock) {
+            if !env_sock.is_empty() {
+                socket_path = .Some(move env_sock)
+            }
+        }
+    }
+    let resolved_socket: str = match socket_path {
+        .Some(s) => move s,
+        .None => match slat_ipc.default_socket_path(0u32) {
+            .Some(s) => move s,
+            .None => "/tmp/slat-engine.sock",
+        },
+    }
+    let resolved_profile: str = match profile_dir {
+        .Some(p) => move p,
+        .None => default_profile_dir(),
+    }
+
+    CliConfig {
+        socket_path: move resolved_socket,
+        profile_dir: move resolved_profile,
+        widevine_cdm_path: move widevine_cdm_path,
+    }
+}
+
+priv fn generate_session_farble_seed() -> str needs { std.sys.Random } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(8u64)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if bytes_opt is .Some(bytes) {
+        if bytes.len() >= 8u64 {
+            let any_nonzero = false
+            for i in 0u64..8u64 {
+                if bytes[i] != 0u8 {
+                    any_nonzero = true
+                }
+            }
+            for i in 0u64..8u64 {
+                let b = if !any_nonzero && i == 7u64 { 1u8 } else { bytes[i] }
+                out.push_byte(hex[(b >> 4u8).to_u64()])
+                out.push_byte(hex[(b & 15u8).to_u64()])
+            }
+            return out.to_str() ?? "0000000000000001"
+        }
+    }
+    let now = std.perf.now_ns() ^ 0x9E3779B97F4A7C15u64
+    let v = if now == 0u64 { 1u64 } else { now }
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[(v >> shift) & 15u64])
+    }
+    out.to_str() ?? "0000000000000001"
+}
+
+priv fn register_locked_prefs() needs { SlatCefSys } {
+    for i in 0u64..23u64 {
+        let pair = slat_privacy.LOCK_CHROME_SERVICE_PREFS[i]
+        match pair.1 {
+            .Bool(b) => SlatCefSys.register_pref_bool(pair.0, if b { 1i32 } else { 0i32 }),
+            .Int(n) => SlatCefSys.register_pref_int(pair.0, n),
+            .Str(s) => SlatCefSys.register_pref_str(pair.0, s),
+        }
+    }
+    for i in 0u64..2u64 {
+        let pair = slat_privacy.THIRD_PARTY_COOKIE_PREFS[i]
+        match pair.1 {
+            .Bool(b) => SlatCefSys.register_pref_bool(pair.0, if b { 1i32 } else { 0i32 }),
+            .Int(n) => SlatCefSys.register_pref_int(pair.0, n),
+            .Str(s) => SlatCefSys.register_pref_str(pair.0, s),
+        }
+    }
+}
+
+priv struct DevToolsResolveReq {
+    devtools_slat_id: slat_core.SlatId
+    target_url: str
+}
+
+priv linear struct EngineRuntime {
+    live_slats: Set<slat_core.SlatId>
+    devtools_for_target: Map<slat_core.SlatId, slat_core.SlatId>
+    registry: RenderRegistry
+    policy: RequestPolicyEngine
+    bridge_state: BridgeState
+    profile_dir: str
+    filter_dir: str
+    debug_port: u16
+    out_sink: std.sync.Sink<slat_ipc.EngineMsg>
+    dt_req_sink: std.sync.Sink<DevToolsResolveReq>
+}
+
+priv fn EngineRuntime.emit(rt: EngineRuntime, move msg: slat_ipc.EngineMsg) {
+    let _ = rt.out_sink.try_send(move msg)
+}
+
+priv fn EngineRuntime.container_cache_path(
+    rt: EngineRuntime,
+    container_id: Option<str>,
+) -> str needs { std.sys.Fs } {
+    let .Some(raw_cid) = container_id else {
+        return ""
+    }
+    let .Some(normalized) = slat_core.SpaceContainer.normalize_id(raw_cid) else {
+        return ""
+    }
+    let container_dir = std.path.join(std.path.join(rt.profile_dir, "containers"), normalized)
+    let _: bool = try {
+        std.sys.Fs.make_dir_all(container_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let canon: str = try {
+        std.path.resolve(container_dir)?
+    } catch {
+        std.sys.IoError { .. } => container_dir.clone(),
+    }
+    move canon
+}
+
+priv fn EngineRuntime.create_slat(
+    mut rt: EngineRuntime,
+    slat_id: slat_core.SlatId,
+    url: str,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+    container_id: Option<str>,
+) needs { SlatCefSys, std.sys.Fs, std.sys.Random } {
+    rt.registry.insert_slat(slat_id, width_pt, height_pt, scale, true)
+    SlatCefSys.set_viewport(slat_id.raw, width_pt, height_pt, scale, 1i32)
+
+    // Defer initial URL load until CDP passkey hooks acknowledge registration so
+    // document_start WebAuthn shims are armed before the first script executes.
+    rt.bridge_state.queue_initial_navigation_before_ack(slat_id, url)
+    let container_cache = rt.container_cache_path(container_id)
+    let ok = SlatCefSys.create_browser(slat_id.raw, "about:blank", container_cache, 0i32)
+    if ok != 0i32 {
+        let _ = rt.live_slats.insert(slat_id)
+        install_passkey_bridge(slat_id, mut rt.bridge_state)
+    }
+}
+
+priv fn EngineRuntime.handle_host_msg(
+    mut rt: EngineRuntime,
+    move msg: slat_ipc.HostMsg,
+) -> bool needs { SlatCefSys, slat_ipc.SlatMachSys, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match msg {
+        .Hello { mach_service, profile_dir: _, filter_dir, widevine_cdm_path: _ } => {
+            rt.filter_dir = filter_dir.clone()
+            rt.policy.reload_filters(filter_dir)
+            let tx_res = try {
+                MachTransmitter.connect(mach_service)?
+            }
+            match tx_res {
+                .Ok(tx) => rt.registry.set_mach_tx(move tx),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("slat-engine: failed MachSurfaceSender.connect(${mach_service}): ${err}")
+                },
+            }
+            rt.emit(slat_ipc.EngineMsg.Ready { version: slat_ipc.PROTOCOL_VERSION })
+        },
+        .CreateSlat { slat_id, url, width_pt, height_pt, scale, container_id } => {
+            rt.create_slat(slat_id, url, width_pt, height_pt, scale, container_id)
+        },
+        .CloseSlat { slat_id } => {
+            if rt.devtools_for_target.remove(slat_id) is .Some(dt_id) {
+                let _ = rt.live_slats.remove(dt_id)
+                SlatCefSys.close_browser(dt_id.raw, 1i32)
+                rt.registry.remove_slat(dt_id)
+            }
+            let target_to_remove: Option<slat_core.SlatId> = .None
+            rt.devtools_for_target.for_each { k, v =>
+                if target_to_remove.is_none() && v == slat_id {
+                    target_to_remove = .Some(k)
+                }
+            }
+            if target_to_remove is .Some(tid) {
+                let _ = rt.devtools_for_target.remove(tid)
+            }
+            let _ = rt.live_slats.remove(slat_id)
+            SlatCefSys.close_browser(slat_id.raw, 1i32)
+            rt.registry.remove_slat(slat_id)
+            rt.policy.remove_slat(slat_id)
+            rt.bridge_state.remove_slat(slat_id)
+        },
+        .Navigate { slat_id, url } => {
+            let updated = rt.bridge_state.update_pending_navigation_if_waiting(slat_id, url)
+            if !updated {
+                SlatCefSys.load_url(slat_id.raw, url)
+            }
+        },
+        .GoBack { slat_id } => SlatCefSys.go_back(slat_id.raw),
+        .GoForward { slat_id } => SlatCefSys.go_forward(slat_id.raw),
+        .Reload { slat_id } => SlatCefSys.reload(slat_id.raw, 0i32),
+        .Stop { slat_id } => SlatCefSys.stop_load(slat_id.raw),
+        .SetVisibility { slat_id, visible, width_pt, height_pt, scale } => {
+            let size_changed = rt.registry.apply_visibility(slat_id, visible, width_pt, height_pt, scale)
+            SlatCefSys.set_viewport(slat_id.raw, width_pt, height_pt, scale, if visible { 1i32 } else { 0i32 })
+            SlatCefSys.was_hidden(slat_id.raw, if visible { 0i32 } else { 1i32 })
+            if size_changed && visible {
+                SlatCefSys.was_resized(slat_id.raw)
+            }
+        },
+        .PointerEvent { slat_id, kind, x, y, button, click_count, modifiers } => {
+            let mods = cef_modifiers(modifiers)
+            if button is .Some(b) {
+                mods = mods | match b {
+                    .Left => 1u32 << 4u32,
+                    .Middle => 1u32 << 5u32,
+                    .Right => 1u32 << 6u32,
+                }
+            }
+            let ix = std.f32.round(x).to_i32()
+            let iy = std.f32.round(y).to_i32()
+            let btn_code: i32 = match button {
+                .Some(.Middle) => 1i32,
+                .Some(.Right) => 2i32,
+                _ => 0i32,
+            }
+            let clicks = if click_count == 0u32 { 1i32 } else { click_count.to_i32() }
+            match kind {
+                .Move => SlatCefSys.send_mouse_move(slat_id.raw, ix, iy, mods, 0i32),
+                .Leave => SlatCefSys.send_mouse_move(slat_id.raw, ix, iy, mods, 1i32),
+                .Down => {
+                    SlatCefSys.set_focus(slat_id.raw, 1i32)
+                    SlatCefSys.send_mouse_click(slat_id.raw, ix, iy, mods, btn_code, 0i32, clicks)
+                },
+                .Up => SlatCefSys.send_mouse_click(slat_id.raw, ix, iy, mods, btn_code, 1i32, clicks),
+            }
+        },
+        .WheelEvent { slat_id, x, y, delta_x, delta_y, modifiers } => {
+            let mods = cef_modifiers(modifiers)
+            SlatCefSys.send_mouse_wheel(
+                slat_id.raw,
+                std.f32.round(x).to_i32(),
+                std.f32.round(y).to_i32(),
+                mods,
+                std.f32.round(delta_x).to_i32(),
+                std.f32.round(delta_y).to_i32(),
+            )
+        },
+        .KeyEvent { slat_id, kind, key, text, key_code, native_key_code, modifiers, is_repeat } => {
+            let is_down = kind == .KeyDown || kind == .RawKeyDown
+            if is_down && modifiers.cmd && !modifiers.ctrl && !modifiers.opt {
+                let lower = slat_core.to_ascii_lower(key)
+                if lower == "a" && !modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_SELECT_ALL)
+                    return true
+                }
+                if lower == "c" && !modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_COPY)
+                    return true
+                }
+                if lower == "v" && !modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_PASTE)
+                    return true
+                }
+                if lower == "x" && !modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_CUT)
+                    return true
+                }
+                if lower == "z" && !modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_UNDO)
+                    return true
+                }
+                if lower == "z" && modifiers.shift {
+                    SlatCefSys.edit_action(slat_id.raw, CEF_EDIT_REDO)
+                    return true
+                }
+            }
+
+            let units: Vec<u16> = match text {
+                .Some(txt) => encode_utf16_units(txt),
+                .None => [],
+            }
+            let ch: u16 = if !units.is_empty() { units[0u64] } else { 0u16 }
+            let mods = cef_modifiers(modifiers)
+            if is_repeat {
+                mods = mods | (1u32 << 13u32)
+            }
+            let kc = key_code.to_i32()
+            let nkc = native_key_code.to_i32()
+
+            match kind {
+                .KeyDown | .RawKeyDown => {
+                    SlatCefSys.send_key_event(slat_id.raw, CEF_KEYEVENT_RAWKEYDOWN, mods, kc, nkc, ch, ch)
+                    if !modifiers.cmd && !modifiers.ctrl {
+                        for unit in units {
+                            let wk = if unit == 13u16 { kc } else { unit.to_i32() }
+                            SlatCefSys.send_key_event(slat_id.raw, CEF_KEYEVENT_CHAR, mods, wk, nkc, unit, unit)
+                        }
+                    }
+                    SlatCefSys.send_key_event(slat_id.raw, CEF_KEYEVENT_KEYUP, mods, kc, nkc, ch, ch)
+                },
+                .Char => {
+                    SlatCefSys.send_key_event(slat_id.raw, CEF_KEYEVENT_CHAR, mods, kc, nkc, ch, ch)
+                },
+                .KeyUp => {
+                    SlatCefSys.send_key_event(slat_id.raw, CEF_KEYEVENT_KEYUP, mods, kc, nkc, ch, ch)
+                },
+            }
+        },
+        .FocusSlat { slat_id, focused } => {
+            SlatCefSys.set_focus(slat_id.raw, if focused { 1i32 } else { 0i32 })
+        },
+        .SetZoom { slat_id, zoom_level } => {
+            SlatCefSys.set_zoom_level(slat_id.raw, zoom_level)
+        },
+        .SetSiteShield { host, enabled } => {
+            rt.policy.set_site_shield(host, enabled)
+            let csv = rt.policy.disabled_shield_hosts_csv()
+            SlatCefSys.set_disabled_shield_hosts(csv)
+            let target_host = slat_core.to_ascii_lower(host.trim())
+            for sid in rt.live_slats.items_view() {
+                SlatCefSys.send_farble_process_msg(sid.raw, csv)
+                let frame_url = cef_main_frame_url(sid)
+                if !target_host.is_empty() && url_matches_host(frame_url, target_host) {
+                    SlatCefSys.reload(sid.raw, 1i32)
+                }
+            }
+        },
+        .ReloadFilters => {
+            rt.policy.reload_filters(rt.filter_dir)
+        },
+        .ScrollBy { slat_id, dx, dy } => {
+            let js = "window.scrollBy(${dx}, ${dy});"
+            let _ = eval_in_isolated_world(slat_id, .None, js, mut rt.bridge_state)
+        },
+        .ScrollTo { slat_id, edge } => {
+            let js = match edge {
+                .Top => "window.scrollTo(0, 0);",
+                .Bottom => "window.scrollTo(0, document.documentElement.scrollHeight);",
+            }
+            let _ = eval_in_isolated_world(slat_id, .None, js, mut rt.bridge_state)
+        },
+        .BlurActiveInput { slat_id } => {
+            let js = "globalThis.__slatBridge && globalThis.__slatBridge.blurActiveInput();"
+            let _ = eval_in_isolated_world(slat_id, .None, js, mut rt.bridge_state)
+        },
+        .ScanHints { slat_id } => {
+            let js = "globalThis.__slatBridge && globalThis.__slatBridge.scanHints();"
+            let _ = eval_in_isolated_world(slat_id, .None, js, mut rt.bridge_state)
+        },
+        .ActivateHint { slat_id, target_id, new_slat } => {
+            let flag = if new_slat { "true" } else { "false" }
+            let js = "globalThis.__slatBridge && globalThis.__slatBridge.activateHint(${target_id}, ${flag});"
+            let _ = eval_in_isolated_world(slat_id, .None, js, mut rt.bridge_state)
+        },
+        .Find { slat_id, query, forward, match_case } => {
+            SlatCefSys.find(
+                slat_id.raw,
+                query,
+                if forward { 1i32 } else { 0i32 },
+                if match_case { 1i32 } else { 0i32 },
+                1i32,
+            )
+        },
+        .StopFind { slat_id } => {
+            SlatCefSys.stop_finding(slat_id.raw, 1i32)
+        },
+        .FillCredentials { slat_id, frame_id, username, password, otp } => {
+            let js = js_fill_credentials(username, password, otp)
+            let fid: Option<str> = if frame_id.is_empty() { .None } else { .Some(move frame_id) }
+            let _ = eval_in_isolated_world(slat_id, fid, js, mut rt.bridge_state)
+        },
+        .PasskeyReply { slat_id, request_id, reply } => {
+            let _ = deliver_passkey_reply(slat_id, request_id, reply, mut rt.bridge_state)
+        },
+        .EditAction { slat_id, command } => {
+            let action = match command {
+                .Copy => CEF_EDIT_COPY,
+                .Cut => CEF_EDIT_CUT,
+                .Paste => CEF_EDIT_PASTE,
+                .SelectAll => CEF_EDIT_SELECT_ALL,
+            }
+            SlatCefSys.edit_action(slat_id.raw, action)
+        },
+        .CancelDownload { download_id } => {
+            SlatCefSys.cancel_download(download_id)
+        },
+        .OpenDevTools { slat_id, devtools_slat_id, width_pt, height_pt, scale, inspect_x: _, inspect_y: _ } => {
+            if rt.debug_port == 0u16 {
+                return true
+            }
+            rt.registry.insert_slat(devtools_slat_id, width_pt, height_pt, scale, true)
+            SlatCefSys.set_viewport(devtools_slat_id.raw, width_pt, height_pt, scale, 1i32)
+            rt.devtools_for_target.insert(slat_id, devtools_slat_id)
+
+            if rt.live_slats.contains(devtools_slat_id) {
+                SlatCefSys.was_resized(devtools_slat_id.raw)
+                SlatCefSys.set_focus(devtools_slat_id.raw, 1i32)
+                return true
+            }
+
+            let target_url = cef_main_frame_url(slat_id)
+            let ok = SlatCefSys.create_browser(devtools_slat_id.raw, "about:blank", "", 1i32)
+            if ok != 0i32 {
+                let _ = rt.live_slats.insert(devtools_slat_id)
+            }
+            let _ = rt.dt_req_sink.try_send(DevToolsResolveReq {
+                devtools_slat_id,
+                target_url: move target_url,
+            })
+        },
+        .CloseDevTools { slat_id } => {
+            if rt.devtools_for_target.remove(slat_id) is .Some(dt_id) {
+                let _ = rt.live_slats.remove(dt_id)
+                SlatCefSys.close_browser(dt_id.raw, 1i32)
+                rt.registry.remove_slat(dt_id)
+            }
+        },
+        .Shutdown => {
+            return false
+        },
+    }
+    true
+}
+
+priv fn EngineRuntime.poll_one_cef_event(
+    mut rt: EngineRuntime,
+) -> bool needs { SlatCefSys, slat_ipc.SlatMachSys, std.sys.Env, std.sys.Random } {
+    let ev = RawCefEvent {}
+    if SlatCefSys.poll_event(mut ev) == 0i32 {
+        return false
+    }
+    let sid = slat_core.SlatId.new(ev.slat_id)
+
+    if ev.kind == CEF_EV_ACCEL_PAINT {
+        let surface_ref = ev.u64_a
+        let _ = rt.registry.handle_accelerated_paint(
+            sid,
+            surface_ref,
+            ev.i32_a,
+            ev.i32_b,
+            ev.i32_c,
+            ev.i32_d,
+        )
+        SlatCefSys.surface_release(surface_ref)
+        return true
+    }
+
+    if ev.kind == CEF_EV_ADDRESS_CHANGE {
+        let url = cef_event_slot_str(0i32, ev.len0)
+        rt.emit(slat_ipc.EngineMsg.SlatMeta {
+            slat_id: sid,
+            url: move url,
+            title: "",
+            is_loading: (ev.flags & 1u32) != 0u32,
+            can_go_back: (ev.flags & 2u32) != 0u32,
+            can_go_forward: (ev.flags & 4u32) != 0u32,
+        })
+        return true
+    }
+
+    if ev.kind == CEF_EV_TITLE_CHANGE {
+        let url = cef_event_slot_str(0i32, ev.len0)
+        let title = cef_event_slot_str(1i32, ev.len1)
+        rt.emit(slat_ipc.EngineMsg.SlatMeta {
+            slat_id: sid,
+            url: move url,
+            title: move title,
+            is_loading: (ev.flags & 1u32) != 0u32,
+            can_go_back: (ev.flags & 2u32) != 0u32,
+            can_go_forward: (ev.flags & 4u32) != 0u32,
+        })
+        return true
+    }
+
+    if ev.kind == CEF_EV_CURSOR_CHANGE {
+        rt.emit(slat_ipc.EngineMsg.SlatCursor {
+            slat_id: sid,
+            cursor: map_cef_cursor(ev.i32_a),
+        })
+        return true
+    }
+
+    if ev.kind == CEF_EV_BEFORE_POPUP {
+        let target_url = cef_event_slot_str(0i32, ev.len0)
+        if evaluate_popup(sid, target_url, ev.i32_a) is .Some(msg) {
+            rt.emit(move msg)
+        }
+        return true
+    }
+
+    if ev.kind == CEF_EV_BROWSER_CREATED {
+        let _ = rt.live_slats.insert(sid)
+        if ev.i32_a == 0i32 {
+            install_passkey_bridge(sid, mut rt.bridge_state)
+        }
+        return true
+    }
+
+    if ev.kind == CEF_EV_BEFORE_CLOSE {
+        let _ = rt.live_slats.remove(sid)
+        return true
+    }
+
+    if ev.kind == CEF_EV_LOADING_STATE_CHANGE {
+        let url = cef_event_slot_str(0i32, ev.len0)
+        rt.emit(slat_ipc.EngineMsg.SlatMeta {
+            slat_id: sid,
+            url: move url,
+            title: "",
+            is_loading: (ev.flags & 1u32) != 0u32,
+            can_go_back: (ev.flags & 2u32) != 0u32,
+            can_go_forward: (ev.flags & 4u32) != 0u32,
+        })
+        return true
+    }
+
+    if ev.kind == CEF_EV_LOAD_END {
+        let is_main = ev.i32_a != 0i32
+        let frame_url = cef_event_slot_str(1i32, ev.len1)
+        if is_main {
+            rt.policy.on_load_committed(sid)
+        }
+        let cosmetic_css = rt.policy.cosmetic_css_for_url(frame_url)
+        install_isolated_world_for_frame(sid, cosmetic_css, mut rt.bridge_state)
+        return true
+    }
+
+    if ev.kind == CEF_EV_LOAD_ERROR {
+        let is_main = ev.i32_a != 0i32
+        let failed_url = cef_event_slot_str(0i32, ev.len0)
+        if rt.policy.on_load_error(sid, failed_url, is_main) is .Some(http_url) {
+            SlatCefSys.load_url(sid.raw, http_url)
+        }
+        return true
+    }
+
+    if ev.kind == CEF_EV_BEFORE_RESOURCE_LOAD {
+        let pending_id = ev.u64_a
+        let rtype_raw = ev.i32_a
+        let is_main_nav = ev.i32_b != 0i32
+        let url = cef_event_slot_str(0i32, ev.len0)
+        let source_url = cef_event_slot_str(1i32, ev.len1)
+        let referrer_url = cef_event_slot_str(2i32, ev.len2)
+
+        if is_main_nav {
+            match rt.policy.evaluate_before_browse(sid, url, true) {
+                .UpgradeToHttps(target) | .StripTrackingParams(target) => {
+                    SlatCefSys.resolve_resource_load(
+                        pending_id,
+                        1i32,
+                        target,
+                        0i32,
+                        "",
+                        0i32,
+                        "",
+                        "",
+                    )
+                    return true
+                },
+                .Allow => {},
+            }
+        }
+
+        let rtype = map_cef_resource_type(rtype_raw)
+        match rt.policy.evaluate_resource_load(sid, url, source_url, rtype) {
+            .Allow { gpc_name, gpc_value, shield_enabled } => {
+                let set_ref = 0i32
+                let hardened_ref = ""
+                let ref_policy = 0i32
+                if shield_enabled {
+                    if slat_privacy.hardened_referrer(url, referrer_url) is .Some(h) {
+                        set_ref = 1i32
+                        ref_policy = if h.is_empty() {
+                            CEF_REFERRER_POLICY_NO_REFERRER
+                        } else {
+                            CEF_REFERRER_POLICY_ORIGIN
+                        }
+                        hardened_ref = move h
+                    }
+                }
+                SlatCefSys.resolve_resource_load(
+                    pending_id,
+                    1i32,
+                    "",
+                    set_ref,
+                    hardened_ref,
+                    ref_policy,
+                    gpc_name,
+                    gpc_value,
+                )
+            },
+            .Block { total_blocked } => {
+                rt.emit(slat_ipc.EngineMsg.SlatBlockedCount {
+                    slat_id: sid,
+                    total_blocked,
+                })
+                SlatCefSys.resolve_resource_load(
+                    pending_id,
+                    0i32,
+                    "",
+                    0i32,
+                    "",
+                    0i32,
+                    "",
+                    "",
+                )
+            },
+        }
+        return true
+    }
+
+    if ev.kind == CEF_EV_RENDER_TERMINATED {
+        rt.emit(slat_ipc.EngineMsg.SlatCrashed { slat_id: sid })
+        return true
+    }
+
+    if ev.kind == CEF_EV_FIND_RESULT {
+        let count = if ev.i32_a > 0i32 { ev.i32_a.to_u32() } else { 0u32 }
+        let active = if ev.i32_b > 0i32 { ev.i32_b.to_u32() } else { 0u32 }
+        rt.emit(slat_ipc.EngineMsg.FindResult {
+            slat_id: sid,
+            count,
+            active_ordinal: active,
+        })
+        return true
+    }
+
+    if ev.kind == CEF_EV_BEFORE_DOWNLOAD {
+        let download_id = ev.u64_a
+        let url = cef_event_slot_str(0i32, ev.len0)
+        let suggested = cef_event_slot_str(1i32, ev.len1)
+        let filename = if suggested.is_empty() { "download" } else { move suggested }
+        let total_bytes: Option<u64> = if ev.i64_a >= 0i64 { .Some(ev.i64_a.to_u64()) } else { .None }
+        let dest = std.path.join(downloads_dir(), filename)
+        rt.emit(slat_ipc.EngineMsg.DownloadStarted {
+            download_id,
+            url: move url,
+            filename: move filename,
+            total_bytes,
+        })
+        SlatCefSys.continue_download(download_id, dest)
+        return true
+    }
+
+    if ev.kind == CEF_EV_DOWNLOAD_UPDATED {
+        let download_id = ev.u64_a
+        let received = if ev.i64_a > 0i64 { ev.i64_a.to_u64() } else { 0u64 }
+        let total_bytes: Option<u64> = if ev.i64_b >= 0i64 { .Some(ev.i64_b.to_u64()) } else { .None }
+        let is_complete = (ev.flags & 1u32) != 0u32
+        let is_canceled = (ev.flags & 2u32) != 0u32
+        let full_path = cef_event_slot_str(0i32, ev.len0)
+        if is_complete {
+            rt.emit(slat_ipc.EngineMsg.DownloadDone {
+                download_id,
+                path: move full_path,
+                success: true,
+                error: .None,
+            })
+        } else if is_canceled {
+            rt.emit(slat_ipc.EngineMsg.DownloadDone {
+                download_id,
+                path: move full_path,
+                success: false,
+                error: .Some("download canceled"),
+            })
+        } else {
+            rt.emit(slat_ipc.EngineMsg.DownloadProgress {
+                download_id,
+                received_bytes: received,
+                total_bytes,
+            })
+        }
+        return true
+    }
+
+    if ev.kind == CEF_EV_CONTEXT_MENU {
+        let s0 = cef_event_slot_str(0i32, ev.len0)
+        let s1 = cef_event_slot_str(1i32, ev.len1)
+        let s2 = cef_event_slot_str(2i32, ev.len2)
+        let s3 = cef_event_slot_str(3i32, ev.len3)
+        let s4 = cef_event_slot_str(4i32, ev.len4)
+        let ctx = slat_ipc.ContextMenuContext {
+            slat_id: sid,
+            x: ev.f32_a,
+            y: ev.f32_b,
+            link_url: if s0.is_empty() { .None } else { .Some(move s0) },
+            src_url: if s1.is_empty() { .None } else { .Some(move s1) },
+            has_image: (ev.flags & 1u32) != 0u32,
+            selection_text: if s2.is_empty() { .None } else { .Some(move s2) },
+            is_editable: (ev.flags & 2u32) != 0u32,
+            page_url: if s3.is_empty() { .None } else { .Some(move s3) },
+            frame_url: if s4.is_empty() { .None } else { .Some(move s4) },
+            can_go_back: (ev.flags & 4u32) != 0u32,
+            can_go_forward: (ev.flags & 8u32) != 0u32,
+        }
+        rt.emit(slat_ipc.EngineMsg.ContextMenuRequested(move ctx))
+        return true
+    }
+
+    if ev.kind == CEF_EV_DEVTOOLS_RESULT {
+        let res_json = cef_event_slot_str(0i32, ev.len0)
+        handle_dev_tools_method_result(
+            sid,
+            ev.i32_a,
+            ev.i32_b != 0i32,
+            res_json,
+            mut rt.bridge_state,
+        )
+        return true
+    }
+
+    if ev.kind == CEF_EV_DEVTOOLS_EVENT {
+        let method = cef_event_slot_str(0i32, ev.len0)
+        let params_json = cef_event_slot_str(1i32, ev.len1)
+        let fallback_url = cef_event_slot_str(2i32, ev.len2)
+        let msgs = handle_dev_tools_event(
+            sid,
+            method,
+            params_json,
+            fallback_url,
+            mut rt.bridge_state,
+        )
+        for m in move msgs {
+            rt.emit(move m)
+        }
+        return true
+    }
+
+    true
+}
+
+priv fn EngineRuntime.close(move rt: EngineRuntime) needs { slat_ipc.SlatMachSys } {
+    match rt {
+        EngineRuntime {
+            live_slats: _,
+            devtools_for_target: _,
+            registry,
+            policy: _,
+            bridge_state: _,
+            profile_dir: _,
+            filter_dir: _,
+            debug_port: _,
+            out_sink,
+            dt_req_sink,
+        } => {
+            std.sync.Sink.close(out_sink)
+            std.sync.Sink.release(move out_sink)
+            std.sync.Sink.close(dt_req_sink)
+            std.sync.Sink.release(move dt_req_sink)
+            RenderRegistry.close(move registry)
+        }
+    }
+}
+
+priv fn run_ipc_session(
+    socket_path: str,
+    host_ch: std.sync.Channel<slat_ipc.HostMsg>,
+    out_ch: std.sync.Channel<slat_ipc.EngineMsg>,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, slat_ipc.SlatIpcFdSys, SlatCefSys } {
+    let conn_res = try {
+        slat_ipc.connect_raw(socket_path)?
+    }
+    let .Ok(stream) = conn_res else {
+        std.sys.Stdio.eprintln("slat-engine: failed connecting IPC socket ${socket_path}")
+        let _ = host_ch.try_send(slat_ipc.HostMsg.Shutdown)
+        SlatCefSys.wake_event_loop()
+        return
+    }
+    let raw = stream.borrow().raw_fd()
+    let write_raw_fd = slat_ipc.SlatIpcFdSys.dup_fd(raw)
+    if write_raw_fd < 0i32 {
+        std.sys.Net.close_quiet(move stream)
+        std.sys.Stdio.eprintln("slat-engine: failed duplicating IPC socket fd")
+        let _ = host_ch.try_send(slat_ipc.HostMsg.Shutdown)
+        SlatCefSys.wake_event_loop()
+        return
+    }
+    let reader = slat_ipc.IpcReader.new(move stream)
+    defer slat_ipc.IpcReader.close(move reader)
+
+    // Pass the `Copy` duped fd into the writer task so no `linear` value crosses the `fork` boundary.
+    scope {
+        let w_task = fork {
+            let writer = slat_ipc.IpcWriter.new(std.os.from_raw(write_raw_fd))
+            defer slat_ipc.IpcWriter.close(move writer)
+            while true {
+                let next = try {
+                    out_ch.recv()?
+                }
+                match next {
+                    .Ok(msg) => {
+                        let send_res = try {
+                            writer.send_engine(msg)?
+                        }
+                        if send_res is .Err(_) {
+                            break
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+
+        while true {
+            let res = try {
+                reader.recv_host()?
+            }
+            match res {
+                .Ok(.Some(msg)) => {
+                    let is_shutdown = msg is .Shutdown
+                    let sent = host_ch.try_send(move msg)
+                    SlatCefSys.wake_event_loop()
+                    if sent is .Err(_) || is_shutdown {
+                        break
+                    }
+                },
+                .Ok(.None) => {
+                    let _ = host_ch.try_send(slat_ipc.HostMsg.Shutdown)
+                    SlatCefSys.wake_event_loop()
+                    break
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("slat-engine: IPC recv error: ${err}")
+                    let _ = host_ch.try_send(slat_ipc.HostMsg.Shutdown)
+                    SlatCefSys.wake_event_loop()
+                    break
+                },
+            }
+        }
+        std.sync.Channel.close(out_ch)
+        std.tasks.Task.join_ok(move w_task)
+    }
+}
+
+priv fn run_devtools_resolver(
+    debug_port: u16,
+    req_ch: std.sync.Channel<DevToolsResolveReq>,
+    host_ch: std.sync.Channel<slat_ipc.HostMsg>,
+) needs { SlatCefSys, std.tasks.Tasks, std.sys.Stdio } {
+    let body_buf = Vec.filled<u8>(65536u64, 0u8)
+    while true {
+        let next = try {
+            req_ch.recv()?
+        }
+        let .Ok(req) = next else { break }
+        let resolved = false
+        for attempt in 0u64..8u64 {
+            let n = SlatCefSys.fetch_devtools_json_list(debug_port, mut body_buf)
+            if n > 0u64 {
+                let body = std.text.from_utf8_slice(body_buf.view_of()[0u64..n]) ?? ""
+                if parse_devtools_frontend_url(debug_port, req.target_url, body) is .Some(url) {
+                    let _ = host_ch.try_send(slat_ipc.HostMsg.Navigate {
+                        slat_id: req.devtools_slat_id,
+                        url: move url,
+                    })
+                    SlatCefSys.wake_event_loop()
+                    resolved = true
+                    break
+                }
+            }
+            if attempt < 7u64 {
+                let sl = try {
+                    std.tasks.sleep(std.time.Duration { ns: 50_000_000i64 })?
+                }
+                if sl is .Err(_) {
+                    break
+                }
+            }
+        }
+        if !resolved {
+            std.sys.Stdio.eprintln("slat-engine: timed out resolving DevTools frontend URL on 127.0.0.1:${debug_port}")
+        }
+    }
+}
+
+priv fn run_engine_main() -> u8 needs {
+    SlatCefSys,
+    slat_ipc.SlatMachSys,
+    slat_ipc.SlatIpcFdSys,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let .Some(exe) = current_exe_path() else {
+        std.sys.Stdio.eprintln("slat-engine: failed to resolve current executable path")
+        return 1u8
+    }
+
+    if SlatCefSys.load_main_framework(exe) == 0i32 {
+        std.sys.Stdio.eprintln("slat-engine: failed to load Chromium Embedded Framework.framework")
+        return 1u8
+    }
+
+    SlatCefSys.init_ns_application()
+
+    let cli = parse_cli_args()
+    let _: bool = try {
+        std.sys.Fs.make_dir_all(cli.profile_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let profile_dir: str = try {
+        std.path.resolve(cli.profile_dir)?
+    } catch {
+        std.sys.IoError { .. } => cli.profile_dir.clone(),
+    }
+
+    register_locked_prefs()
+
+    let farble_seed = generate_session_farble_seed()
+    let debug_port = SlatCefSys.pick_ephemeral_port()
+    let disabled_features = slat_privacy.disable_features_switch_value()
+    let widevine_str = cli.widevine_cdm_path ?? ""
+    SlatCefSys.set_app_config(disabled_features, farble_seed, widevine_str, debug_port)
+
+    let sub_code = SlatCefSys.execute_process()
+    if sub_code >= 0i32 {
+        return (sub_code & 255i32).to_u8()
+    }
+
+    let bundle_paths = resolve_engine_bundle_paths(exe)
+    let fw_dir = bundle_paths.framework_dir_path ?? ""
+    let main_bundle = bundle_paths.main_bundle_path ?? ""
+
+    if SlatCefSys.initialize(
+        bundle_paths.browser_subprocess_path,
+        fw_dir,
+        main_bundle,
+        profile_dir,
+        debug_port,
+    ) == 0i32 {
+        std.sys.Stdio.eprintln("slat-engine: cef_initialize failed")
+        return 1u8
+    }
+
+    let host_ch = std.sync.Channel.unbounded<slat_ipc.HostMsg>()
+    let out_ch = std.sync.Channel.unbounded<slat_ipc.EngineMsg>()
+    let out_sink = out_ch.sink()
+    let dt_req_ch = std.sync.Channel.unbounded<DevToolsResolveReq>()
+    let dt_req_sink = dt_req_ch.sink()
+
+    let filter_dir = slat_privacy.default_filter_dir() ?? "/tmp"
+    let runtime = EngineRuntime {
+        live_slats: Set.new<slat_core.SlatId>(),
+        devtools_for_target: Map.new<slat_core.SlatId, slat_core.SlatId>(),
+        registry: RenderRegistry.new(),
+        policy: RequestPolicyEngine.new(slat_privacy.AdBlocker.with_baseline()),
+        bridge_state: BridgeState.new(),
+        profile_dir: move profile_dir,
+        filter_dir: move filter_dir,
+        debug_port,
+        out_sink: move out_sink,
+        dt_req_sink: move dt_req_sink,
+    }
+
+    let sock_for_ipc = cli.socket_path.clone()
+    scope {
+        let t_ipc = fork {
+            run_ipc_session(sock_for_ipc, host_ch, out_ch)
+        }
+        let t_devtools = fork {
+            run_devtools_resolver(debug_port, dt_req_ch, host_ch)
+        }
+
+        let running = true
+        while running {
+            let drained = false
+            while host_ch.try_recv() is .Ok(msg) {
+                drained = true
+                if !runtime.handle_host_msg(move msg) {
+                    running = false
+                    break
+                }
+            }
+            if !running {
+                break
+            }
+            SlatCefSys.do_message_loop_work()
+            while runtime.poll_one_cef_event() {
+                drained = true
+            }
+            if !drained {
+                SlatCefSys.wait_events_timeout_ms(2i32)
+            }
+        }
+
+        // Close live browsers and flush a few CEF pump iterations before shutdown.
+        let closing: Vec<slat_core.SlatId> = []
+        for sid in runtime.live_slats.items_view() {
+            closing.push(sid)
+        }
+        for sid in move closing {
+            SlatCefSys.close_browser(sid.raw, 1i32)
+        }
+        for _tick in 0u64..8u64 {
+            SlatCefSys.do_message_loop_work()
+            while runtime.poll_one_cef_event() {}
+        }
+
+        EngineRuntime.close(move runtime)
+        std.sync.Channel.close(host_ch)
+        std.sync.Channel.close(out_ch)
+        std.sync.Channel.close(dt_req_ch)
+
+        std.tasks.Task.cancel(move t_ipc)
+        std.tasks.Task.join_ok(move t_devtools)
+    }
+
+    std.sync.Channel.release(move host_ch)
+    std.sync.Channel.release(move out_ch)
+    std.sync.Channel.release(move dt_req_ch)
+
+    SlatCefSys.shutdown()
     0u8
 }
 
-test "slat_engine bootstrap" {
-    assert slat_ipc.PROTOCOL_VERSION == 2u32
-    assert slat_privacy.version() == "0.1.1"
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        SlatCefSys,
+        slat_ipc.SlatMachSys,
+        slat_ipc.SlatIpcFdSys,
+    } {
+        run_engine_main()
+    }
 }

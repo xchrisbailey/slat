@@ -1,0 +1,315 @@
+namespace slat_engine
+
+/// Decision returned by `RequestPolicyEngine.evaluate_before_browse`.
+@derive(Eq, Show)
+pub enum BrowseDecision {
+    Allow,
+    UpgradeToHttps(str),
+    StripTrackingParams(str),
+}
+
+/// Decision returned by `RequestPolicyEngine.evaluate_resource_load`.
+@derive(Eq, Show)
+pub enum ResourceDecision {
+    Allow {
+        gpc_name: str,
+        gpc_value: str,
+        shield_enabled: bool,
+    },
+    Block {
+        total_blocked: u64,
+    },
+}
+
+/// Shared privacy policy engine coordinating `AdBlocker`, `HttpsFirstPolicy`,
+/// tracking-parameter stripping, referrer hardening, and per-site `:shield` state across Slats.
+pub struct RequestPolicyEngine {
+    blocker: slat_privacy.AdBlocker
+    https_first: slat_privacy.HttpsFirstPolicy
+    disabled_shield_hosts: Set<str>
+    blocked_counts: Map<slat_core.SlatId, u64>
+}
+
+pub fn RequestPolicyEngine.new(move blocker: slat_privacy.AdBlocker) -> RequestPolicyEngine {
+    RequestPolicyEngine {
+        blocker: move blocker,
+        https_first: slat_privacy.HttpsFirstPolicy.new(),
+        disabled_shield_hosts: Set.new<str>(),
+        blocked_counts: Map.new<slat_core.SlatId, u64>(),
+    }
+}
+
+pub fn RequestPolicyEngine.reload_filters(
+    mut engine: RequestPolicyEngine,
+    filter_dir: str,
+) needs { std.sys.Fs } {
+    let reloaded = slat_privacy.AdBlocker.from_dir(filter_dir)
+    let hosts: Vec<str> = []
+    for h in engine.disabled_shield_hosts.items_view() {
+        hosts.push(h.clone())
+    }
+    reloaded.set_allowlisted_hosts(hosts.view_of())
+    engine.blocker = move reloaded
+}
+
+pub fn RequestPolicyEngine.set_site_shield(
+    mut engine: RequestPolicyEngine,
+    host: str,
+    enabled: bool,
+) {
+    let normalized = slat_core.to_ascii_lower(host.trim())
+    if normalized.is_empty() {
+        return
+    }
+    if enabled {
+        let _ = engine.disabled_shield_hosts.remove(normalized)
+        engine.blocker.disallow_host(normalized)
+    } else {
+        engine.blocker.allow_host(normalized)
+        let _ = engine.disabled_shield_hosts.insert(move normalized)
+    }
+}
+
+pub fn RequestPolicyEngine.is_shield_enabled_for_url(
+    engine: RequestPolicyEngine,
+    raw_url: str,
+) -> bool {
+    if engine.disabled_shield_hosts.is_empty() {
+        return true
+    }
+    let .Some(host_lower) = extract_lower_host(raw_url) else {
+        return true
+    }
+    if engine.disabled_shield_hosts.contains(host_lower) {
+        return false
+    }
+    let bytes: [u8] = host_lower
+    let len = bytes.len()
+    for idx in 0u64..len {
+        if bytes[idx] == 46u8 && idx + 1u64 < len {
+            let suffix = std.text.from_utf8_slice(bytes[(idx + 1u64)..len]) ?? ""
+            if engine.disabled_shield_hosts.contains(suffix) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn RequestPolicyEngine.disabled_shield_hosts_csv(engine: RequestPolicyEngine) -> str {
+    let hosts: Vec<str> = []
+    for h in engine.disabled_shield_hosts.items_view() {
+        hosts.push(h.clone())
+    }
+    hosts.sort()
+    std.text.join(hosts, ",")
+}
+
+pub fn RequestPolicyEngine.evaluate_before_browse(
+    mut engine: RequestPolicyEngine,
+    slat_id: slat_core.SlatId,
+    url: str,
+    is_main_frame: bool,
+) -> BrowseDecision {
+    if !is_main_frame {
+        return .Allow
+    }
+    let shield_enabled = engine.is_shield_enabled_for_url(url)
+    let stripped: Option<str> = if shield_enabled {
+        slat_privacy.strip_tracking_params(url)
+    } else {
+        .None
+    }
+    let candidate = match stripped {
+        .Some(c) => c,
+        .None => url.clone(),
+    }
+    if engine.https_first.upgrade_main_frame(slat_id, candidate) is .Some(upgraded) {
+        .UpgradeToHttps(move upgraded)
+    } else if stripped is .Some(cleaned) {
+        .StripTrackingParams(move cleaned)
+    } else {
+        .Allow
+    }
+}
+
+pub fn RequestPolicyEngine.evaluate_resource_load(
+    mut engine: RequestPolicyEngine,
+    slat_id: slat_core.SlatId,
+    url: str,
+    source_url: str,
+    resource_type: slat_privacy.ResourceType,
+) -> ResourceDecision {
+    let shield_enabled = engine.is_shield_enabled_for_url(source_url)
+    match engine.blocker.check_request(url, source_url, resource_type, shield_enabled) {
+        .Allow => .Allow {
+            gpc_name: slat_privacy.SEC_GPC_HEADER.0,
+            gpc_value: slat_privacy.SEC_GPC_HEADER.1,
+            shield_enabled,
+        },
+        .Block { .. } => {
+            let prev: u64 = engine.blocked_counts.lookup(slat_id) ?? 0u64
+            let next = if prev == std.u64.MAX { std.u64.MAX } else { prev + 1u64 }
+            engine.blocked_counts.insert(slat_id, next)
+            .Block { total_blocked: next }
+        },
+    }
+}
+
+pub fn RequestPolicyEngine.on_load_committed(
+    mut engine: RequestPolicyEngine,
+    slat_id: slat_core.SlatId,
+) {
+    engine.https_first.on_load_committed(slat_id)
+}
+
+pub fn RequestPolicyEngine.on_load_error(
+    mut engine: RequestPolicyEngine,
+    slat_id: slat_core.SlatId,
+    failed_url: str,
+    is_main_frame: bool,
+) -> Option<str> {
+    if !is_main_frame {
+        return .None
+    }
+    engine.https_first.on_load_error(slat_id, failed_url)
+}
+
+pub fn RequestPolicyEngine.cosmetic_css_for_url(
+    engine: RequestPolicyEngine,
+    raw_url: str,
+) -> str {
+    let shield_enabled = engine.is_shield_enabled_for_url(raw_url)
+    let resources = engine.blocker.url_cosmetic_resources_for_shield(raw_url, shield_enabled)
+    resources.stylesheet
+}
+
+pub fn RequestPolicyEngine.remove_slat(
+    mut engine: RequestPolicyEngine,
+    slat_id: slat_core.SlatId,
+) {
+    let _ = engine.blocked_counts.remove(slat_id)
+    engine.https_first.on_load_committed(slat_id)
+}
+
+/// Evaluates whether a CEF popup should emit `SlatOpenRequested` so `slat_app` opens an
+/// adjacent Slat instead of an unmanaged Chromium popup window.
+pub fn evaluate_popup(
+    source_slat_id: slat_core.SlatId,
+    target_url: str,
+    disposition: i32,
+) -> Option<slat_ipc.EngineMsg> {
+    if target_url.is_empty() {
+        return .None
+    }
+    let should_open_slat = disposition == CEF_WOD_NEW_FOREGROUND_TAB
+        || disposition == CEF_WOD_NEW_BACKGROUND_TAB
+        || disposition == CEF_WOD_NEW_POPUP
+        || disposition == CEF_WOD_NEW_WINDOW
+        || disposition == CEF_WOD_UNKNOWN
+    if should_open_slat {
+        .Some(slat_ipc.EngineMsg.SlatOpenRequested {
+            source_slat_id,
+            url: target_url.clone(),
+        })
+    } else {
+        .None
+    }
+}
+
+/// Maps a CEF `cef_resource_type_t` integer value to `slat_privacy.ResourceType`.
+pub fn map_cef_resource_type(rt: i32) -> slat_privacy.ResourceType {
+    if rt == CEF_RT_MAIN_FRAME {
+        .Document
+    } else if rt == CEF_RT_SUB_FRAME {
+        .Subdocument
+    } else if rt == CEF_RT_SCRIPT {
+        .Script
+    } else if rt == CEF_RT_STYLESHEET {
+        .Stylesheet
+    } else if rt == CEF_RT_IMAGE {
+        .Image
+    } else if rt == CEF_RT_FONT_RESOURCE {
+        .Font
+    } else if rt == CEF_RT_MEDIA {
+        .Media
+    } else if rt == CEF_RT_XHR {
+        .XmlHttpRequest
+    } else {
+        .Other
+    }
+}
+
+/// Returns `true` if `raw_url`'s host equals `target_host` or is a subdomain of `target_host`.
+pub fn url_matches_host(raw_url: str, target_host: str) -> bool {
+    let .Some(lower) = extract_lower_host(raw_url) else {
+        return false
+    }
+    if lower == target_host {
+        return true
+    }
+    let lb: [u8] = lower
+    let tb: [u8] = target_host
+    if lb.len() > tb.len() && lower.ends_with(target_host) {
+        return lb[lb.len() - tb.len() - 1u64] == 46u8 // '.'
+    }
+    false
+}
+
+/// Fast ASCII host extraction with fallback to `slat_privacy.parse_url`.
+pub fn extract_lower_host(raw_url: str) -> Option<str> {
+    let bytes: [u8] = raw_url
+    let len = bytes.len()
+    let scheme_len: u64 = if len >= 8u64 && slat_privacy.bytes_eq_ignore_ascii_case(bytes, 0u64, 8u64, "https://") {
+        8u64
+    } else if len >= 7u64 && slat_privacy.bytes_eq_ignore_ascii_case(bytes, 0u64, 7u64, "http://") {
+        7u64
+    } else {
+        return match slat_privacy.parse_url(raw_url) {
+            .Some(u) => if u.host_str.is_empty() { .None } else { .Some(slat_core.to_ascii_lower(u.host_str)) },
+            .None => .None,
+        }
+    }
+
+    let end = len
+    let colon: Option<u64> = .None
+    let needs_fallback = false
+    let has_upper = false
+
+    for i in scheme_len..len {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        } else if b == 58u8 {
+            if colon.is_none() {
+                colon = .Some(i)
+            } else {
+                needs_fallback = true
+                break
+            }
+        } else if b == 64u8 || b == 91u8 || b == 93u8 || b == 37u8 || b == 92u8 || b <= 32u8 || b >= 127u8 {
+            needs_fallback = true
+            break
+        } else if b >= 65u8 && b <= 90u8 && colon.is_none() {
+            has_upper = true
+        }
+    }
+
+    if !needs_fallback {
+        let host_end = colon ?? end
+        if host_end > scheme_len {
+            let slice = bytes[scheme_len..host_end]
+            let raw_host = std.text.from_utf8_slice(slice) ?? ""
+            if has_upper {
+                return .Some(slat_core.to_ascii_lower(raw_host))
+            }
+            return .Some(move raw_host)
+        }
+    }
+
+    match slat_privacy.parse_url(raw_url) {
+        .Some(u) => if u.host_str.is_empty() { .None } else { .Some(slat_core.to_ascii_lower(u.host_str)) },
+        .None => .None,
+    }
+}
