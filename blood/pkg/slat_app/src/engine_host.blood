@@ -423,6 +423,11 @@ priv fn RealEngineShared.snapshot_sorted(st: RealEngineShared) -> Vec<TrackedSla
 }
 
 /// Configuration passed into the background `run_engine_supervisor` task.
+priv enum OutboundItem {
+    Msg(slat_ipc.HostMsg),
+    PeerDisconnected(u64),
+}
+
 pub linear struct EngineSupervisorArgs {
     pub engine_bin: str
     pub socket_path: str
@@ -432,7 +437,7 @@ pub linear struct EngineSupervisorArgs {
     pub widevine_cdm_path: Option<str>
     pub wake_write_fd: i32
     pub shared: std.sync.Shared<std.sync.Mutex<RealEngineShared>>
-    pub out_ch: std.sync.Channel<slat_ipc.HostMsg>
+    priv out_ch: std.sync.Channel<OutboundItem>
     pub in_sink: std.sync.Sink<slat_ipc.EngineMsg>
     pub initial_listener: Option<slat_ipc.IpcListener>
 }
@@ -683,6 +688,7 @@ pub fn run_engine_supervisor(move args: EngineSupervisorArgs)
                                     }
                                 }
                                 conn_alive.store(false, .Release)
+                                let _ = out_ch.try_send(.PeerDisconnected(gen))
                                 rd.close()
                             }
                             .None => {},
@@ -690,8 +696,13 @@ pub fn run_engine_supervisor(move args: EngineSupervisorArgs)
                     }
 
                     while conn_alive.load(.Acquire) {
-                        match out_ch.recv_timeout(50_000_000u64) {
-                            .Ok(msg) => {
+                        let next_item: Option<OutboundItem> = try {
+                            .Some(out_ch.recv()?)
+                        } catch {
+                            std.sync.ChannelClosed {} => .None
+                        }
+                        match move next_item {
+                            .Some(.Msg(msg)) => {
                                 let is_shutdown = msg is .Shutdown
                                 let ok: bool = try {
                                     writer.send_host(msg)?
@@ -711,8 +722,12 @@ pub fn run_engine_supervisor(move args: EngineSupervisorArgs)
                                     break
                                 }
                             }
-                            .Err(.Timeout) => {}
-                            .Err(.Closed) => break,
+                            .Some(.PeerDisconnected(eof_gen)) => {
+                                if eof_gen == gen {
+                                    break
+                                }
+                            }
+                            .None => break,
                         }
                     }
                     conn_alive.store(false, .Release)
@@ -811,7 +826,7 @@ pub fn run_engine_supervisor(move args: EngineSupervisorArgs)
 pub linear struct RealEngineHost {
     priv mach_pipe: slat_ipc.MachSurfacePipe
     priv shared: std.sync.Shared<std.sync.Mutex<RealEngineShared>>
-    priv out_sink: std.sync.Sink<slat_ipc.HostMsg>
+    priv out_sink: std.sync.Sink<OutboundItem>
     priv in_ch: std.sync.Channel<slat_ipc.EngineMsg>
     priv wake_read_fd: i32
     priv wake_write_fd: i32
@@ -920,7 +935,7 @@ pub fn RealEngineHost.start_with_config(
         fail EngineStartError.SpawnFailed { binary: engine_bin.clone() }
     }
 
-    let out_ch = std.sync.Channel.unbounded<slat_ipc.HostMsg>()
+    let out_ch = std.sync.Channel.unbounded<OutboundItem>()
     let out_sink = out_ch.sink()
     let in_ch = std.sync.Channel.unbounded<slat_ipc.EngineMsg>()
     let in_sink = in_ch.sink()
@@ -989,7 +1004,7 @@ priv fn RealEngineHost.record_outbound(host: RealEngineHost, msg: slat_ipc.HostM
 
 pub fn RealEngineHost.send(host: RealEngineHost, move msg: slat_ipc.HostMsg) {
     host.record_outbound(msg)
-    let _ = host.out_sink.try_send(move msg)
+    let _ = host.out_sink.try_send(.Msg(move msg))
 }
 
 pub fn RealEngineHost.drain_events(host: RealEngineHost) -> Vec<slat_ipc.EngineMsg> {
@@ -1046,7 +1061,7 @@ pub fn RealEngineHost.shutdown(host: RealEngineHost) needs { SlatMacSys } {
         st.child_pid = -1i32
         p
     }
-    let _ = host.out_sink.try_send(slat_ipc.HostMsg.Shutdown)
+    let _ = host.out_sink.try_send(.Msg(slat_ipc.HostMsg.Shutdown))
     std.sync.Sink.close(host.out_sink)
     if pid > 0i32 {
         let _ = SlatMacSys.kill_wait_pid(pid)
