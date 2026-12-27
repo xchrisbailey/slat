@@ -956,3 +956,67 @@ test "hot-path indexed check_request stays accurate across 2000+ rules" {
         true,
     ).is_blocked()
 }
+
+test "fast regex, fallback regex alternation, prefix6 index, and snapshot roundtrip" {
+    let rules: Vec<str> = [
+        // FastRegex anchored with prefix6 left-bounded token (`ads042`)
+        "/^https?:\\/\\/ads042[a-z0-9-]*\\.regex-net\\.example\\/v[0-9]+\\//",
+        // Pure-literal regex demoted to plain literal substring
+        "/ads/banner/",
+        // Fallback regex with alternation `|` and non-disjoint `.*`
+        "/\\/(alpha|beta)\\/.*\\.js$$/$$script",
+        // Left-bounded wildcard prefix rule (`trackv2*`)
+        "||trackv2*.example-cdn.invalid/p.js$$script",
+        // $important rule overriding @@ exception with snapshot roundtrip
+        "||critical-ad.invalid^$$important,third-party",
+        "@@||critical-ad.invalid^",
+        // Multi-domain cosmetic rule + exception (tests 20-byte general cosmetic snapshot encoding)
+        "news.example.com,blog.example.org,~clean.news.example.com##.multi-promo",
+        "news.example.com#@#.multi-promo",
+    ]
+    let blocker = AdBlocker.from_rules(rules.view_of())
+    let snap = blocker.serialize_snapshot()
+    let restored = AdBlocker.from_snapshot_bytes(snap.view_of())?
+
+    // FastRegex hit & miss (including uppercase URL case-folding)
+    assert restored.check_request("https://ads042a.regex-net.example/v2/slot.js", "https://blog.example.org/", .Script, true).is_blocked()
+    assert restored.check_request("HTTPS://ADS042Z.REGEX-NET.EXAMPLE/V99/slot.js", "https://blog.example.org/", .Script, true).is_blocked()
+    assert !restored.check_request("https://ads043a.regex-net.example/v2/slot.js", "https://blog.example.org/", .Script, true).is_blocked()
+
+    // Pure-literal regex `/ads/banner/`
+    assert restored.check_request("https://site.example/ads/banner/top.png", "https://site.example/", .Image, true).is_blocked()
+    assert !restored.check_request("https://site.example/content/hero.png", "https://site.example/", .Image, true).is_blocked()
+
+    // Fallback regex with alternation + non-disjoint `.*`
+    assert restored.check_request("https://cdn.example/alpha/v1/loader.js", "https://site.example/", .Script, true).is_blocked()
+    assert restored.check_request("https://cdn.example/beta/deep/path/x.js", "https://site.example/", .Script, true).is_blocked()
+    assert !restored.check_request("https://cdn.example/gamma/v1/loader.js", "https://site.example/", .Script, true).is_blocked()
+    assert !restored.check_request("https://cdn.example/alpha/v1/loader.css", "https://site.example/", .Stylesheet, true).is_blocked()
+
+    // Prefix6 wildcard rule
+    assert restored.check_request("https://trackv299.example-cdn.invalid/p.js", "https://site.example/", .Script, true).is_blocked()
+    assert !restored.check_request("https://trackv199.example-cdn.invalid/p.js", "https://site.example/", .Script, true).is_blocked()
+
+    // $important beats @@ exception on third-party, allows first-party
+    assert restored.check_request("https://critical-ad.invalid/a.js", "https://site.example/", .Script, true).is_blocked()
+    assert !restored.check_request("https://critical-ad.invalid/a.js", "https://critical-ad.invalid/", .Script, true).is_blocked()
+
+    // Multi-domain cosmetic rule + exception roundtrip
+    let blog_cos = restored.url_cosmetic_resources("https://blog.example.org/p")
+    assert blog_cos.hide_selectors.contains(".multi-promo")
+    let news_cos = restored.url_cosmetic_resources("https://news.example.com/p")
+    assert !news_cos.hide_selectors.contains(".multi-promo")
+    assert news_cos.exceptions.contains(".multi-promo")
+    let clean_cos = restored.url_cosmetic_resources("https://clean.news.example.com/p")
+    assert !clean_cos.hide_selectors.contains(".multi-promo")
+
+    // Truncated snapshot must fail cleanly
+    let trunc_err = try {
+        let _ = AdBlocker.from_snapshot_bytes(snap.view_of()[0u64..(snap.len() - 4u64)])?
+        false
+    } catch {
+        PrivacyError.SnapshotDeserialize => true,
+        PrivacyError.Io(_) | PrivacyError.NoFilterLists(_) => false,
+    }
+    assert trunc_err
+}
