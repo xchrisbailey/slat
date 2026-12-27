@@ -1,16 +1,16 @@
-# ADR 0006: Side-by-Side 1:1 Slat Rewrite in Blood (`v0.0.23`) and 4-Tier Benchmarking
+# ADR 0006: Side-by-Side 1:1 Slat Rewrite in Blood (`v0.0.25`) and 4-Tier Benchmarking
 
 - **Status:** Accepted
 - **Date:** 2026-12-27
 
 ## Context
 
-Slat is a ~42.3k LOC Rust + `anomalyco/rune` + CEF 158 macOS daily-driver browser spanning 7 crates (`slat-core`, `slat-privacy`, `slat-ipc`, `slat-deadbolt`, `slat-engine`, `slat-app`, `slat-tear`). To evaluate `anomalyco/blood` (`v0.0.23`) on a full production desktop browser workload and generate a rigorous, apples-to-apples performance, memory, build-speed, and binary-size comparison against Rust Slat, we are executing a complete 1:1 rewrite of Slat in Blood.
+Slat is a ~42.3k LOC Rust + `anomalyco/rune` + CEF 158 macOS daily-driver browser spanning 7 crates (`slat-core`, `slat-privacy`, `slat-ipc`, `slat-deadbolt`, `slat-engine`, `slat-app`, `slat-tear`). To evaluate `anomalyco/blood` (`v0.0.25`) on a full production desktop browser workload and generate a rigorous, apples-to-apples performance, memory, build-speed, and binary-size comparison against Rust Slat, we are executing a complete 1:1 rewrite of Slat in Blood.
 
 ## Decision
 
 1. **Side-by-Side Workspace (`blood/workspace.blood`)**:
-   - Place the Blood rewrite in `blood/` inside `xchrisbailey/slat`, pinned to `toolchain: "0.0.23"`, mirroring every Rust crate under `blood/pkg/`:
+   - Place the Blood rewrite in `blood/` inside `xchrisbailey/slat`, pinned to `toolchain: "0.0.25"`, mirroring every Rust crate under `blood/pkg/`:
      - `slat_core`, `slat_privacy`, `slat_ipc`, `slat_deadbolt`, `slat_engine`, `slat_app`, `slat_verify` (port of `slat-tear`), and `slat_bench`.
    - Share binary/static assets directly with `crates/` rather than duplicating them:
      - Pinned `Chromium Embedded Framework.framework` (`scripts/cef-release.env`).

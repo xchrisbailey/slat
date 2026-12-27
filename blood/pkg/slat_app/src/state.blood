@@ -2469,7 +2469,7 @@ pub fn SlatApp.drain_deadbolt_events(
                     continue
                 }
                 app.passkey_prompt.busy = false
-                match move result {
+                match result {
                     .Ok(created) => {
                         app.passkey_prompt.open = false
                         if app.input_mode == .PasskeyPrompt { app.input_mode = .Normal }
@@ -2478,11 +2478,11 @@ pub fn SlatApp.drain_deadbolt_events(
                             slat_id,
                             request_id,
                             reply: .Created(slat_ipc.PasskeyCreatedPayload {
-                                credential_id: created.credential_id,
-                                client_data_json: created.client_data_json,
-                                attestation_object: created.attestation_object,
-                                authenticator_data: created.authenticator_data,
-                                public_key: created.public_key,
+                                credential_id: created.credential_id.clone(),
+                                client_data_json: created.client_data_json.clone(),
+                                attestation_object: created.attestation_object.clone(),
+                                authenticator_data: created.authenticator_data.clone(),
+                                public_key: created.public_key.clone(),
                             }),
                         })
                     }
@@ -2506,7 +2506,7 @@ pub fn SlatApp.drain_deadbolt_events(
             }
             .PasskeyAssertion { slat_id, request_id, conditional, result } => {
                 if conditional {
-                    match move result {
+                    match result {
                         .Ok(assertion) => {
                             app.remove_conditional_passkey(slat_id)
                             app.close_deadbolt_picker()
@@ -2515,11 +2515,11 @@ pub fn SlatApp.drain_deadbolt_events(
                                 slat_id,
                                 request_id,
                                 reply: .Assertion(slat_ipc.PasskeyAssertionPayload {
-                                    credential_id: assertion.credential_id,
-                                    client_data_json: assertion.client_data_json,
-                                    authenticator_data: assertion.authenticator_data,
-                                    signature: assertion.signature,
-                                    user_handle: assertion.user_handle,
+                                    credential_id: assertion.credential_id.clone(),
+                                    client_data_json: assertion.client_data_json.clone(),
+                                    authenticator_data: assertion.authenticator_data.clone(),
+                                    signature: assertion.signature.clone(),
+                                    user_handle: assertion.user_handle.clone(),
                                 }),
                             })
                         }
@@ -2529,7 +2529,7 @@ pub fn SlatApp.drain_deadbolt_events(
                     }
                 } else if app.passkey_prompt.open && app.passkey_prompt.request_id == request_id {
                     app.passkey_prompt.busy = false
-                    match move result {
+                    match result {
                         .Ok(assertion) => {
                             app.passkey_prompt.open = false
                             if app.input_mode == .PasskeyPrompt { app.input_mode = .Normal }
@@ -2538,11 +2538,11 @@ pub fn SlatApp.drain_deadbolt_events(
                                 slat_id,
                                 request_id,
                                 reply: .Assertion(slat_ipc.PasskeyAssertionPayload {
-                                    credential_id: assertion.credential_id,
-                                    client_data_json: assertion.client_data_json,
-                                    authenticator_data: assertion.authenticator_data,
-                                    signature: assertion.signature,
-                                    user_handle: assertion.user_handle,
+                                    credential_id: assertion.credential_id.clone(),
+                                    client_data_json: assertion.client_data_json.clone(),
+                                    authenticator_data: assertion.authenticator_data.clone(),
+                                    signature: assertion.signature.clone(),
+                                    user_handle: assertion.user_handle.clone(),
                                 }),
                             })
                         }

@@ -30,7 +30,7 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
 - `crates/slat-app`: native macOS Rune UI, Vimium/Hint/Deadbolt UX, crash recovery, and headless `--smoke` harness (`#![forbid(unsafe_code)]`).
 - `crates/slat-tear`: `tear-host` model-based & concurrent test suites (`ui-state-machine`, `engine-ipc-recovery`, `deadbolt-passkey-async`, `osr-frame-pipeline`, `#![forbid(unsafe_code)]`).
 
-### Blood Workspace (`blood/`, `toolchain = "0.0.23"`)
+### Blood Workspace (`blood/`, `toolchain = "0.0.25"`)
 - `blood/pkg/slat_core`: 1:1 domain state machine, Strip/Tile/Overview layout, Hints, KeyRouter, TOML config, and macOS `libsqlite3` WAL + FTS5 store.
 - `blood/pkg/slat_privacy`: pure-Blood EasyList/uBlock network + cosmetic adblock engine, `HttpsFirstPolicy`, tracking-param stripper, and Chromium 158 policy catalog.
 - `blood/pkg/slat_ipc`: wire-compatible `v2` NDJSON `AF_UNIX` transport and macOS Mach `IOSurface` receiver (`0x534C_4154`).
