@@ -1,0 +1,1127 @@
+namespace slat_deadbolt
+
+priv const MAX_DAEMON_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const READ_CHUNK_BYTES: u64 = 4096u64
+priv const RECONNECT_MIN_NS: i64 = 250_000_000i64
+priv const RECONNECT_MAX_NS: i64 = 5_000_000_000i64
+
+/// Resolved Deadbolt daemon filesystem locations.
+@derive(Eq, Show)
+pub struct DeadboltPaths {
+    pub socket: str
+    pub data: str
+}
+
+/// Constructs `DeadboltPaths` targeting an explicit `daemon.sock` path (for tests/overrides).
+pub fn DeadboltPaths.from_socket(socket: str) -> DeadboltPaths {
+    DeadboltPaths {
+        socket: socket.clone(),
+        data: "",
+    }
+}
+
+/// Discovers the default Deadbolt daemon socket path on macOS/Unix:
+/// 1. `$DEADBOLT_HOME/daemon.sock` when `DEADBOLT_HOME` is set and non-empty.
+/// 2. `$XDG_RUNTIME_DIR/deadbolt/daemon.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
+/// 3. `~/Library/Application Support/deadbolt/daemon.sock` on macOS (or active
+///    `$TMPDIR/deadbolt-<uid>/daemon.sock` if present when the Application Support socket is absent).
+pub fn DeadboltPaths.discover() -> DeadboltPaths needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DEADBOLT_HOME") is .Some(db_home) {
+        if !db_home.is_empty() {
+            return DeadboltPaths {
+                socket: "${db_home}/daemon.sock",
+                data: db_home,
+            }
+        }
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let default_data = if !home.is_empty() {
+        "${home}/.local/share/deadbolt"
+    } else {
+        ""
+    }
+
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg_rt) {
+        if !xdg_rt.is_empty() {
+            return DeadboltPaths {
+                socket: "${xdg_rt}/deadbolt/daemon.sock",
+                data: default_data,
+            }
+        }
+    }
+
+    let app_support = if !home.is_empty() {
+        "${home}/Library/Application Support/deadbolt/daemon.sock"
+    } else {
+        "/tmp/deadbolt/daemon.sock"
+    }
+
+    let app_exists: bool = try {
+        std.sys.Fs.exists(app_support)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if app_exists {
+        return DeadboltPaths {
+            socket: app_support,
+            data: default_data,
+        }
+    }
+
+    // Check `deadbolt_client::Paths::get()` Unix runtime fallback (`$TMPDIR/deadbolt-<uid>/daemon.sock`).
+    if std.os.current_euid() is .Some(uid) {
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let trimmed_tmp = strip_trailing_slash(tmp_base)
+        let runtime_sock = "${trimmed_tmp}/deadbolt-${uid}/daemon.sock"
+        let rt_exists: bool = try {
+            std.sys.Fs.exists(runtime_sock)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if rt_exists {
+            return DeadboltPaths {
+                socket: runtime_sock,
+                data: default_data,
+            }
+        }
+    }
+
+    DeadboltPaths {
+        socket: app_support,
+        data: default_data,
+    }
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    std.text.from_utf8_slice(b[0u64..end]) ?? s.clone()
+}
+
+// --- Shared watch state ---
+
+/// Shared thread-safe watch state linking a `LiveDeadboltBackend` and a
+/// background `run_deadbolt_watch_loop` task on `std.tasks.PoolTasks`.
+pub linear struct DeadboltWatchState {
+    priv paths: DeadboltPaths
+    priv status: VaultStatus
+    priv seq: u64
+    priv stopped: bool
+    priv sink: std.sync.Sink<VaultStatus>
+}
+
+/// Releases a shared `DeadboltWatchState` handle.
+pub fn release_watch_state(move handle: std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>) {
+    std.sync.Shared.release_mutex_with(move handle) { move st =>
+        match st {
+            DeadboltWatchState { paths: _, status: _, seq: _, stopped: _, sink } => {
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+priv fn publish_status_seq(
+    state: view std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>,
+    next: VaultStatus,
+) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.seq = st.seq + 1u64
+        if st.status != next {
+            st.status = next
+            let _ = st.sink.try_send(next)
+        }
+    }
+}
+
+priv fn probe_and_publish(
+    paths: DeadboltPaths,
+    state: view std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>,
+) -> VaultStatus needs { std.sys.Unix, std.sys.Net } {
+    for _attempt in 0u64..3u64 {
+        let before = std.sync.Shared.with_mutex(state) { mut st => st.seq }
+        let probed = probe_status(paths)
+        let done = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.seq == before {
+                st.seq = st.seq + 1u64
+                if st.status != probed {
+                    st.status = probed
+                    let _ = st.sink.try_send(probed)
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if done {
+            return probed
+        }
+    }
+    std.sync.Shared.with_mutex(state) { mut st => st.status }
+}
+
+// --- Pure-Blood Unix socket transport & Deadbolt v=48 JSON wire codec ---
+
+priv fn is_not_running_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound | .BrokenPipe => true,
+        .Other { code } => {
+            code == std.os.ECONNREFUSED
+                || code == std.os.ECONNRESET
+                || code == std.os.ECONNABORTED
+        },
+        _ => false,
+    }
+}
+
+priv fn map_io_error(e: std.sys.IoError) -> DeadboltError {
+    if is_not_running_io(e) {
+        return .NotRunning
+    }
+    .Ipc { message: "${e.kind}: ${e.path}" }
+}
+
+priv fn connect_verified(socket_path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+
+    // Verify peer runs as the current effective UID before transmitting a single byte.
+    if std.os.current_euid() is .Some(my_uid) {
+        let peer_res = try {
+            std.sys.Unix.peer(fd)?
+        }
+        match peer_res {
+            .Ok(peer) => {
+                if peer.uid() != my_uid {
+                    std.sys.Net.close_quiet(move fd)
+                    fail DeadboltError.UnverifiedDaemon {
+                        message: "Deadbolt daemon uid ${peer.uid()} does not match current user ${my_uid}",
+                    }
+                }
+            },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail DeadboltError.UnverifiedDaemon {
+                    message: "failed to read daemon peer credentials: ${e.kind}",
+                }
+            },
+        }
+    }
+
+    fd
+}
+
+priv fn find_nl(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_ndjson_line(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Net } fails { DeadboltError } {
+    while true {
+        let view_b: [u8] = buf.view_of()
+        if find_nl(view_b) is .Some(pos) {
+            let consumed = pos + 1u64
+            if consumed > MAX_DAEMON_LINE_BYTES {
+                buf.consume(consumed)
+                fail DeadboltError.Ipc { message: "daemon sent line exceeding ${MAX_DAEMON_LINE_BYTES} bytes" }
+            }
+            let end = if pos > 0u64 && view_b[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+            let decoded: Option<str> = try {
+                .Some(std.text.from_utf8_slice(view_b[0u64..end])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            buf.consume(consumed)
+            if decoded is .Some(s) {
+                return .Some(s)
+            }
+            fail DeadboltError.Ipc { message: "invalid UTF-8 line from Deadbolt daemon" }
+        }
+        if buf.len() > MAX_DAEMON_LINE_BYTES {
+            buf.clear()
+            fail DeadboltError.Ipc { message: "daemon sent line exceeding ${MAX_DAEMON_LINE_BYTES} bytes" }
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, READ_CHUNK_BYTES)?
+        } catch {
+            e => {
+                if e.is_interrupted() {
+                    continue
+                }
+                fail map_io_error(e)
+            }
+        }
+        if n == 0u64 {
+            if buf.is_empty() {
+                return .None
+            }
+            let rem_view: [u8] = buf.view_of()
+            let decoded: Option<str> = try {
+                .Some(std.text.from_utf8_slice(rem_view)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            buf.clear()
+            if decoded is .Some(s) {
+                return .Some(s)
+            }
+            fail DeadboltError.NotRunning
+        }
+    }
+    .None
+}
+
+priv fn send_request_line(
+    socket_path: str,
+    request_line: str,
+    touch_id_ready: bool,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let fd = connect_verified(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let wire_bytes: [u8] = request_line
+    try {
+        std.sys.Net.send(fd, wire_bytes)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let line_opt = read_ndjson_line(fd, mut rx_buf)?
+    let .Some(line) = line_opt else {
+        fail DeadboltError.NotRunning
+    }
+
+    let msg = try {
+        std.json.Value.parse(line)?
+    } catch {
+        err => fail DeadboltError.Ipc { message: "invalid JSON from daemon: ${err.format()}" }
+    }
+
+    let msg_type = json_str(msg, "type") ?? ""
+    if msg_type == "error" {
+        let code = json_str(msg, "code") ?? "failed"
+        let message = json_str(msg, "message") ?? "daemon error"
+        fail DeadboltError.from_daemon_error(code, message, touch_id_ready)
+    }
+    if msg_type == "ok" {
+        if msg.get_view("reply") is .Some(reply) {
+            return reply.to_owned()
+        }
+        fail DeadboltError.Ipc { message: "daemon `ok` message missing `reply`" }
+    }
+    fail DeadboltError.Ipc { message: "unexpected daemon message type `${msg_type}`" }
+}
+
+// --- JSON Value helpers ---
+
+priv fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn json_u32(obj: std.json.Value, key: str) -> Option<u32> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n <= 4294967295u64 {
+                return .Some(n.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_req_str(obj: std.json.Value, key: str, expected: str) -> str fails { DeadboltError } {
+    if json_str(obj, key) is .Some(s) {
+        return s
+    }
+    fail DeadboltError.UnexpectedReply { expected: expected.clone() }
+}
+
+priv fn json_req_bool(obj: std.json.Value, key: str, expected: str) -> bool fails { DeadboltError } {
+    if json_bool(obj, key) is .Some(b) {
+        return b
+    }
+    fail DeadboltError.UnexpectedReply { expected: expected.clone() }
+}
+
+priv fn parse_wire_login_ref(v: std.json.Value, expected: str) -> str fails { DeadboltError } {
+    let vault = json_req_str(v, "vault", expected)?
+    let item = json_req_str(v, "item", expected)?
+    "${vault}:${item}"
+}
+
+priv fn write_login_ref_field(mut w: std.json.Writer, key: str, lr: LoginRef) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("vault", lr.vault)
+    w.field_str("item", lr.item)
+    w.end_object()
+}
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(key, s),
+        .None => w.field_null(key),
+    }
+}
+
+priv fn write_opt_u64_field(mut w: std.json.Writer, key: str, v: Option<u64>) {
+    match v {
+        .Some(n) => w.field_u64(key, n),
+        .None => w.field_null(key),
+    }
+}
+
+priv fn build_status_request() -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "status")
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn build_watch_request() -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "watch")
+    w.field_bool("app", false)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Probes the Deadbolt daemon status once over `daemon.sock`.
+pub fn probe_status(paths: DeadboltPaths) -> VaultStatus needs { std.sys.Unix, std.sys.Net } {
+    let req = build_status_request()
+    let reply_res = try {
+        send_request_line(paths.socket, req, false)?
+    }
+    match reply_res {
+        .Ok(reply) => {
+            let tag = json_str(reply, "reply") ?? ""
+            if tag != "status" {
+                return .NotRunning
+            }
+            let protocol = json_u32(reply, "protocol") ?? 0u32
+            if protocol != PROTOCOL_VERSION {
+                return .ProtocolMismatch {
+                    expected: PROTOCOL_VERSION,
+                    found: protocol,
+                }
+            }
+            let ds = DaemonStatus {
+                pid: json_u32(reply, "pid") ?? 0u32,
+                version: json_str(reply, "version") ?? "",
+                protocol,
+                initialized: json_bool(reply, "initialized") ?? false,
+                unlocked: json_bool(reply, "unlocked") ?? false,
+                touch_id_ready: json_bool(reply, "touch_id_ready") ?? false,
+                quick_unlock_ready: json_bool(reply, "quick_unlock_ready") ?? false,
+            }
+            VaultStatus.from_daemon_status(ds)
+        },
+        .Err(.ProtocolMismatch { expected, found }) => .ProtocolMismatch { expected, found },
+        .Err(_) => .NotRunning,
+    }
+}
+
+// --- Background Watch Loop ---
+
+priv fn watch_is_stopped(state: view std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>) -> bool {
+    std.sync.Shared.with_mutex(state) { mut st => st.stopped }
+}
+
+/// Runs the persistent Deadbolt `{"v":48,"cmd":"watch","app":false}` subscription
+/// loop with exponential reconnect (`250ms..5s`) until `LiveDeadboltBackend.stop()`
+/// is called or the enclosing task scope is cancelled.
+pub fn run_deadbolt_watch_loop(
+    state: view std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>,
+) needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let paths = std.sync.Shared.with_mutex(state) { mut st => st.paths.clone() }
+    let delay_ns: i64 = RECONNECT_MIN_NS
+    let watch_req = build_watch_request()
+
+    while !watch_is_stopped(state) {
+        let fd_res = try {
+            connect_verified(paths.socket)?
+        }
+        match fd_res {
+            .Ok(fd) => {
+                let send_res = try {
+                    let wire: [u8] = watch_req
+                    std.sys.Net.send(fd, wire)?
+                }
+                match send_res {
+                    .Ok(()) => {
+                        let rx_buf = std.bytes.Bytes.with_capacity(512u64)
+                        let watching = false
+                        while !watch_is_stopped(state) {
+                            let line_res = try {
+                                read_ndjson_line(fd, mut rx_buf)?
+                            }
+                            match line_res {
+                                .Ok(.Some(line)) => {
+                                    let parsed_opt: Option<std.json.Value> = try {
+                                        .Some(std.json.Value.parse(line)?)
+                                    } catch {
+                                        std.json.Bad { .. } => .None,
+                                    }
+                                    let .Some(msg) = parsed_opt else { break }
+                                    let msg_type = json_str(msg, "type") ?? ""
+                                    if msg_type == "change" {
+                                        let ch = json_str(msg, "change") ?? ""
+                                        if ch == "watching" {
+                                            watching = true
+                                            delay_ns = RECONNECT_MIN_NS
+                                            let _ = probe_and_publish(paths, state)
+                                        } else if ch == "locked" || ch == "unlocked" || ch == "resync" || ch == "vaults" {
+                                            let _ = probe_and_publish(paths, state)
+                                        } else if ch == "stopping" {
+                                            publish_status_seq(state, .NotRunning)
+                                            break
+                                        }
+                                    } else if msg_type == "error" {
+                                        let code = json_str(msg, "code") ?? ""
+                                        if code == "version" || !watching {
+                                            let _ = probe_and_publish(paths, state)
+                                        }
+                                        break
+                                    }
+                                },
+                                .Ok(.None) => {
+                                    let _ = probe_and_publish(paths, state)
+                                    break
+                                },
+                                .Err(_) => {
+                                    let _ = probe_and_publish(paths, state)
+                                    break
+                                },
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        let _ = probe_and_publish(paths, state)
+                    },
+                }
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(.NotRunning) => {
+                publish_status_seq(state, .NotRunning)
+            },
+            .Err(_) => {
+                let _ = probe_and_publish(paths, state)
+            },
+        }
+
+        if watch_is_stopped(state) {
+            break
+        }
+        let sleep_res = try {
+            std.tasks.sleep(std.time.Duration { ns: delay_ns })?
+        }
+        if sleep_res is .Err(_) {
+            break
+        }
+        let doubled = delay_ns * 2i64
+        delay_ns = if doubled > RECONNECT_MAX_NS { RECONNECT_MAX_NS } else { doubled }
+    }
+}
+
+// --- LiveDeadboltBackend ---
+
+/// Pure-Blood client speaking Deadbolt's `daemon.sock` (`v=48`) NDJSON protocol.
+pub linear struct LiveDeadboltBackend {
+    priv paths: DeadboltPaths
+    priv state: std.sync.Shared<std.sync.Mutex<DeadboltWatchState>>
+    priv status_ch: std.sync.Channel<VaultStatus>
+}
+
+/// Connects using discovered default paths and performs an initial status probe.
+pub fn LiveDeadboltBackend.connect_default() -> LiveDeadboltBackend needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    LiveDeadboltBackend.connect(DeadboltPaths.discover())
+}
+
+/// Connects using explicit `paths` and performs an initial status probe.
+pub fn LiveDeadboltBackend.connect(paths: DeadboltPaths) -> LiveDeadboltBackend needs { std.sys.Unix, std.sys.Net } {
+    let initial = probe_status(paths)
+    LiveDeadboltBackend.with_initial(paths, initial)
+}
+
+/// Creates a `LiveDeadboltBackend` immediately in `VaultStatus.NotRunning` without probing.
+pub fn LiveDeadboltBackend.spawn(paths: DeadboltPaths) -> LiveDeadboltBackend {
+    LiveDeadboltBackend.with_initial(paths, .NotRunning)
+}
+
+priv fn LiveDeadboltBackend.with_initial(paths: DeadboltPaths, initial: VaultStatus) -> LiveDeadboltBackend {
+    let status_ch = std.sync.Channel.unbounded<VaultStatus>()
+    let sink = status_ch.sink()
+    let state = std.sync.Shared.new_mutex(DeadboltWatchState {
+        paths: paths.clone(),
+        status: initial,
+        seq: 0u64,
+        stopped: false,
+        sink: move sink,
+    })
+    LiveDeadboltBackend {
+        paths: paths.clone(),
+        state: move state,
+        status_ch: move status_ch,
+    }
+}
+
+/// Returns a cloned `Shared` watch handle suitable for sharing into a `fork` task
+/// running `run_deadbolt_watch_loop`. Release via `release_watch_state`.
+pub fn LiveDeadboltBackend.watch_state(b: LiveDeadboltBackend) -> std.sync.Shared<std.sync.Mutex<DeadboltWatchState>> {
+    std.sync.Shared.share(b.state)
+}
+
+/// Signals any running `run_deadbolt_watch_loop` to exit cleanly.
+pub fn LiveDeadboltBackend.stop(b: LiveDeadboltBackend) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        st.stopped = true
+    }
+}
+
+/// Signals stop and releases all linear resources held by this backend.
+pub fn LiveDeadboltBackend.close(move b: LiveDeadboltBackend) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        st.stopped = true
+        std.sync.Sink.close(st.sink)
+    }
+    match b {
+        LiveDeadboltBackend { paths: _, state, status_ch } => {
+            release_watch_state(move state)
+            std.sync.Channel.release(move status_ch)
+        }
+    }
+}
+
+/// Returns the configured `DeadboltPaths`.
+pub fn LiveDeadboltBackend.paths(b: LiveDeadboltBackend) -> DeadboltPaths {
+    b.paths.clone()
+}
+
+/// Returns the latest known `VaultStatus` without blocking.
+pub fn LiveDeadboltBackend.status(b: LiveDeadboltBackend) -> VaultStatus {
+    std.sync.Shared.with_mutex(b.state) { mut st => st.status }
+}
+
+/// Returns the monotonic status transition sequence number.
+pub fn LiveDeadboltBackend.status_seq(b: LiveDeadboltBackend) -> u64 {
+    std.sync.Shared.with_mutex(b.state) { mut st => st.seq }
+}
+
+/// Waits up to `timeout_ns` for the next published `VaultStatus` transition.
+pub fn LiveDeadboltBackend.recv_status_timeout(b: LiveDeadboltBackend, timeout_ns: u64) -> Option<VaultStatus> {
+    match b.status_ch.recv_timeout(timeout_ns) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Re-probes the daemon and publishes the refreshed status.
+pub fn LiveDeadboltBackend.refresh_status(b: LiveDeadboltBackend) -> VaultStatus needs { std.sys.Unix, std.sys.Net } {
+    probe_and_publish(b.paths, b.state)
+}
+
+priv fn LiveDeadboltBackend.current_touch_id_ready(b: LiveDeadboltBackend) -> bool {
+    match b.status() {
+        .Locked { touch_id_ready } => touch_id_ready,
+        _ => false,
+    }
+}
+
+priv fn LiveDeadboltBackend.call_rpc(
+    b: LiveDeadboltBackend,
+    request_line: str,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let tid_ready = b.current_touch_id_ready()
+    try {
+        send_request_line(b.paths.socket, request_line, tid_ready)?
+    } catch {
+        DeadboltError.NotRunning => {
+            publish_status_seq(b.state, .NotRunning)
+            fail DeadboltError.NotRunning
+        },
+        DeadboltError.ProtocolMismatch { expected, found } => {
+            let actual = if found == 0u32 {
+                match probe_status(b.paths) {
+                    .ProtocolMismatch { expected: _, found: f } => f,
+                    _ => found,
+                }
+            } else {
+                found
+            }
+            publish_status_seq(b.state, .ProtocolMismatch { expected, found: actual })
+            fail DeadboltError.ProtocolMismatch { expected, found: actual }
+        },
+        DeadboltError.Locked { touch_id_ready } => {
+            let refreshed = b.refresh_status()
+            if refreshed is .Locked { touch_id_ready: refreshed_tid } {
+                fail DeadboltError.Locked { touch_id_ready: refreshed_tid }
+            }
+            fail DeadboltError.Locked { touch_id_ready }
+        },
+        other => fail other,
+    }
+}
+
+priv fn LiveDeadboltBackend.activate_app(b: LiveDeadboltBackend) -> UnlockOutcome needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "app-activate")
+    w.field_null("token")
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag == "activated" {
+        return .AppActivated { app_running: true }
+    }
+    if tag == "no-app" {
+        return .AppActivated { app_running: false }
+    }
+    fail DeadboltError.UnexpectedReply { expected: "activated or no-app" }
+}
+
+/// Requests unlock without ever collecting vault passphrases inside Slat:
+/// uses `unlock-biometric` when `touch_id_ready == true`, else `app-activate`.
+pub fn LiveDeadboltBackend.unlock(b: LiveDeadboltBackend) -> UnlockOutcome needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let st = b.refresh_status()
+    match st {
+        .Ready => .Unlocked,
+        .NotRunning => fail DeadboltError.NotRunning,
+        .ProtocolMismatch { expected, found } => fail DeadboltError.ProtocolMismatch { expected, found },
+        .Locked { touch_id_ready: true } => {
+            let w = std.json.Writer.with_capacity(96u64)
+            w.begin_object()
+            w.field_u64("v", PROTOCOL_VERSION.to_u64())
+            w.field_str("cmd", "unlock-biometric")
+            w.field_null("timeout_secs")
+            w.end_object()
+            w.newline()
+            let bio_res = try {
+                b.call_rpc(w.finish())?
+            }
+            match bio_res {
+                .Ok(reply) => {
+                    let tag = json_str(reply, "reply") ?? ""
+                    if tag == "done" || tag == "unlocked" {
+                        publish_status_seq(b.state, .Ready)
+                        return .Unlocked
+                    }
+                    fail DeadboltError.UnexpectedReply { expected: "done" }
+                },
+                .Err(.Cancelled) => fail DeadboltError.Cancelled,
+                .Err(_) => b.activate_app()?,
+            }
+        },
+        .Locked { touch_id_ready: false } => b.activate_app()?,
+    }
+}
+
+/// Lists saved logins matching `origin` (without secret values).
+pub fn LiveDeadboltBackend.list_logins(b: LiveDeadboltBackend, origin: str) -> Vec<LoginSummary> needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-logins")
+    w.field_str("origin", canonical)
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "site-logins" {
+        fail DeadboltError.UnexpectedReply { expected: "site-logins" }
+    }
+    let .Some(arr) = reply.get_view("logins") else {
+        fail DeadboltError.UnexpectedReply { expected: "site-logins" }
+    }
+    if !arr.is_array() {
+        fail DeadboltError.UnexpectedReply { expected: "site-logins" }
+    }
+    let out = Vec.with_capacity<LoginSummary>(arr.len())
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            let .Some(login_obj) = item.get_view("login") else {
+                fail DeadboltError.UnexpectedReply { expected: "site-logins" }
+            }
+            let login_ref = parse_wire_login_ref(login_obj, "site-logins")?
+            let urls: Vec<str> = []
+            if item.get_view("urls") is .Some(u_arr) {
+                if u_arr.is_array() {
+                    for j in 0u64..u_arr.len() {
+                        if u_arr.at_view(j) is .Some(uv) {
+                            if uv.as_str() is .Some(us) {
+                                urls.push(us)
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(LoginSummary {
+                login_ref,
+                vault: json_req_str(item, "vault", "site-logins")?,
+                title: json_req_str(item, "title", "site-logins")?,
+                username: json_str(item, "username"),
+                has_password: json_req_bool(item, "has_password", "site-logins")?,
+                has_otp: json_req_bool(item, "has_otp", "site-logins")?,
+                urls: move urls,
+            })
+        }
+    }
+    move out
+}
+
+/// Fetches username, password, and current OTP code for `login_ref` on `origin`.
+pub fn LiveDeadboltBackend.fill_login(b: LiveDeadboltBackend, origin: str, login_ref: str) -> FillValues needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let parsed_ref = LoginRef.parse(login_ref)?
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-fill")
+    w.field_str("origin", canonical)
+    write_login_ref_field(mut w, "login", parsed_ref)
+    w.key("want")
+    w.begin_array()
+    w.str("username")
+    w.str("password")
+    w.str("totp")
+    w.end_array()
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "site-fill" {
+        fail DeadboltError.UnexpectedReply { expected: "site-fill" }
+    }
+    let .Some(vals) = reply.get_view("values") else {
+        fail DeadboltError.UnexpectedReply { expected: "site-fill" }
+    }
+    FillValues {
+        username: json_str(vals, "username"),
+        password: json_str(vals, "password"),
+        otp: json_str(vals, "totp"),
+    }
+}
+
+/// Generates a site-compliant password candidate for `origin` (`site-generate`).
+pub fn LiveDeadboltBackend.generate_password(
+    b: LiveDeadboltBackend,
+    origin: str,
+    field_rules: GenerateRules,
+) -> GeneratedPassword needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-generate")
+    w.field_str("origin", canonical)
+    write_opt_str_field(mut w, "rules", field_rules.rules)
+    write_opt_u64_field(mut w, "min_length", field_rules.min_length)
+    write_opt_u64_field(mut w, "max_length", field_rules.max_length)
+    write_opt_str_field(mut w, "allowed", field_rules.allowed)
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "site-generated" {
+        fail DeadboltError.UnexpectedReply { expected: "site-generated" }
+    }
+    GeneratedPassword {
+        id: json_req_str(reply, "id", "site-generated")?,
+        password: json_req_str(reply, "password", "site-generated")?,
+    }
+}
+
+/// Marks a generated password candidate as kept in the page (`site-generate-keep`).
+pub fn LiveDeadboltBackend.keep_generated_password(
+    b: LiveDeadboltBackend,
+    origin: str,
+    id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-generate-keep")
+    w.field_str("origin", canonical)
+    w.field_str("id", id)
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "done" {
+        fail DeadboltError.UnexpectedReply { expected: "done" }
+    }
+}
+
+/// Drops an unused generated password candidate (`site-generate-drop`).
+pub fn LiveDeadboltBackend.drop_generated_password(
+    b: LiveDeadboltBackend,
+    origin: str,
+    id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-generate-drop")
+    w.field_str("origin", canonical)
+    w.field_str("id", id)
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "done" {
+        fail DeadboltError.UnexpectedReply { expected: "done" }
+    }
+}
+
+/// Checks a submitted login against saved Deadbolt credentials (`site-check`).
+pub fn LiveDeadboltBackend.check_submitted(
+    b: LiveDeadboltBackend,
+    origin: str,
+    username: Option<str>,
+    password: str,
+) -> SubmitCheckResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    if password.is_empty() {
+        return .Ignored
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-check")
+    w.field_str("origin", canonical)
+    write_opt_str_field(mut w, "username", username)
+    w.key("password")
+    w.begin_object()
+    w.field_str("typed", password)
+    w.end_object()
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "site-check" {
+        fail DeadboltError.UnexpectedReply { expected: "site-check" }
+    }
+    let st = json_req_str(reply, "status", "site-check")?
+    if st == "same" {
+        return .Match
+    }
+    if st == "new" {
+        return .New
+    }
+    if st == "update" {
+        if reply.get_view("matches") is .Some(arr) {
+            if arr.is_array() && arr.len() > 0u64 {
+                if arr.at_view(0u64) is .Some(first) {
+                    let lr = parse_wire_login_ref(first, "site-check")?
+                    return .Changed { login_ref: lr }
+                }
+            }
+        }
+        return .New
+    }
+    fail DeadboltError.UnexpectedReply { expected: "site-check" }
+}
+
+/// Saves a new login or updates an existing `login_ref` in Deadbolt (`site-save`).
+pub fn LiveDeadboltBackend.save_login(
+    b: LiveDeadboltBackend,
+    params: SaveLoginParams,
+) -> SavedLogin needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let validated_url = validate_eligible_url(params.url)?
+    let parsed_ref: Option<LoginRef> = match params.login_ref {
+        .Some(raw) => .Some(LoginRef.parse(raw)?),
+        .None => .None,
+    }
+    let w = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "site-save")
+    w.field_str("origin", canonical)
+    match parsed_ref {
+        .Some(lr) => write_login_ref_field(mut w, "login", lr),
+        .None => w.field_null("login"),
+    }
+    w.field_str("title", params.title)
+    w.field_str("url", validated_url)
+    w.field_str("username", params.username)
+    w.key("password")
+    w.begin_object()
+    w.field_str("typed", params.password)
+    w.end_object()
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "site-saved" {
+        fail DeadboltError.UnexpectedReply { expected: "site-saved" }
+    }
+    let .Some(login_obj) = reply.get_view("login") else {
+        fail DeadboltError.UnexpectedReply { expected: "site-saved" }
+    }
+    SavedLogin {
+        login_ref: parse_wire_login_ref(login_obj, "site-saved")?,
+        created: json_req_bool(reply, "created", "site-saved")?,
+    }
+}
+
+/// Lists saved passkeys matching `origin` / `rp_id` (`passkey-list`).
+pub fn LiveDeadboltBackend.list_passkeys(
+    b: LiveDeadboltBackend,
+    origin: str,
+    rp_id: Option<str>,
+) -> PasskeyListResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(origin)?
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "passkey-list")
+    w.field_str("origin", canonical)
+    write_opt_str_field(mut w, "rp_id", rp_id)
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "passkeys" {
+        fail DeadboltError.UnexpectedReply { expected: "passkeys" }
+    }
+    let .Some(arr) = reply.get_view("passkeys") else {
+        fail DeadboltError.UnexpectedReply { expected: "passkeys" }
+    }
+    if !arr.is_array() {
+        fail DeadboltError.UnexpectedReply { expected: "passkeys" }
+    }
+    let passkeys = Vec.with_capacity<PasskeySummary>(arr.len())
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            let .Some(pk_obj) = item.get_view("passkey") else {
+                fail DeadboltError.UnexpectedReply { expected: "passkeys" }
+            }
+            passkeys.push(PasskeySummary {
+                passkey_ref: parse_wire_login_ref(pk_obj, "passkeys")?,
+                vault: json_req_str(item, "vault", "passkeys")?,
+                credential_id: json_req_str(item, "credential_id", "passkeys")?,
+                username: json_str(item, "username"),
+                created: json_str(item, "created"),
+            })
+        }
+    }
+    PasskeyListResult {
+        rp_id: json_req_str(reply, "rp_id", "passkeys")?,
+        passkeys: move passkeys,
+        can_verify: json_req_bool(reply, "can_verify", "passkeys")?,
+        can_verify_passphrase: json_bool(reply, "can_verify_passphrase") ?? false,
+    }
+}
+
+/// Creates and stores a new passkey in Deadbolt (`passkey-create`).
+pub fn LiveDeadboltBackend.create_passkey(
+    b: LiveDeadboltBackend,
+    params: PasskeyCreateParams,
+) -> PasskeyCreatedResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let w = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "passkey-create")
+    w.field_str("origin", canonical)
+    write_opt_str_field(mut w, "rp_id", params.rp_id)
+    w.field_str("challenge", params.challenge)
+    w.field_str("user_id", params.user_id)
+    w.field_str("user_name", params.user_name)
+    w.field_str("user_display_name", params.user_display_name)
+    w.key("exclude")
+    w.begin_array()
+    for ex in params.exclude {
+        w.str(ex)
+    }
+    w.end_array()
+    w.field_str("verify", params.verify.as_wire())
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "passkey-created" {
+        fail DeadboltError.UnexpectedReply { expected: "passkey-created" }
+    }
+    let .Some(pk_obj) = reply.get_view("passkey") else {
+        fail DeadboltError.UnexpectedReply { expected: "passkey-created" }
+    }
+    PasskeyCreatedResult {
+        passkey_ref: parse_wire_login_ref(pk_obj, "passkey-created")?,
+        credential_id: json_req_str(reply, "credential_id", "passkey-created")?,
+        client_data_json: json_req_str(reply, "client_data_json", "passkey-created")?,
+        attestation_object: json_req_str(reply, "attestation_object", "passkey-created")?,
+        authenticator_data: json_req_str(reply, "authenticator_data", "passkey-created")?,
+        public_key: json_req_str(reply, "public_key", "passkey-created")?,
+        verified: json_req_bool(reply, "verified", "passkey-created")?,
+    }
+}
+
+/// Signs a WebAuthn assertion using a stored passkey (`passkey-get`).
+pub fn LiveDeadboltBackend.get_passkey(
+    b: LiveDeadboltBackend,
+    params: PasskeyGetParams,
+) -> PasskeyAssertionResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    let canonical = normalize_eligible_origin(params.origin)?
+    let parsed_ref = LoginRef.parse(params.passkey_ref)?
+    let w = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_u64("v", PROTOCOL_VERSION.to_u64())
+    w.field_str("cmd", "passkey-get")
+    w.field_str("origin", canonical)
+    write_opt_str_field(mut w, "rp_id", params.rp_id)
+    write_login_ref_field(mut w, "passkey", parsed_ref)
+    w.field_str("challenge", params.challenge)
+    w.field_str("verify", params.verify.as_wire())
+    w.end_object()
+    w.newline()
+    let reply = b.call_rpc(w.finish())?
+    let tag = json_str(reply, "reply") ?? ""
+    if tag != "passkey-assertion" {
+        fail DeadboltError.UnexpectedReply { expected: "passkey-assertion" }
+    }
+    PasskeyAssertionResult {
+        credential_id: json_req_str(reply, "credential_id", "passkey-assertion")?,
+        client_data_json: json_req_str(reply, "client_data_json", "passkey-assertion")?,
+        authenticator_data: json_req_str(reply, "authenticator_data", "passkey-assertion")?,
+        signature: json_req_str(reply, "signature", "passkey-assertion")?,
+        user_handle: json_req_str(reply, "user_handle", "passkey-assertion")?,
+        verified: json_req_bool(reply, "verified", "passkey-assertion")?,
+    }
+}

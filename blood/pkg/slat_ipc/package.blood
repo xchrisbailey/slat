@@ -4,4 +4,13 @@ Package {
     deps: [
         Dep { name: "slat_core", allow_ffi: true }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["slat_mach_*", "slat_ipc_*"]
+        macos: Link {
+            c_sources: ["native/slat_mach.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["IOSurface", "CoreFoundation"]
+        }
+    } }
 }

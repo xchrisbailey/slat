@@ -1,0 +1,356 @@
+namespace slat_ipc
+
+/// Default per-line frame cap (4 MiB) to bound memory on malformed or runaway streams.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv const READ_CHUNK_BYTES: u64 = 4096u64
+
+/// Thin FFI helper for duplicating an open socket fd with `FD_CLOEXEC`.
+pub shareable extern service SlatIpcFdSys {
+    fn dup_fd(fd: i32) -> i32 = "slat_ipc_dup_fd"
+}
+
+/// Errors produced by `AF_UNIX` NDJSON framing or transport operations.
+@derive(Eq, Show)
+pub enum IpcError {
+    Io { message: str },
+    Protocol { err: ProtocolError },
+    LineTooLarge { len: u64, max: u64 },
+    TruncatedFrame,
+}
+
+priv fn io_err(e: std.sys.IoError) -> IpcError {
+    IpcError.Io { message: "${e.kind}: ${e.path}" }
+}
+
+/// Returns `$HOME/Library/Caches/slat/engine-<pid>.sock` when `$HOME` is set and non-empty.
+pub fn default_socket_path(pid: u32) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some("${home}/Library/Caches/slat/engine-${pid}.sock")
+        }
+    }
+    .None
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if bytes[i] == 47u8 {
+            if i == 0u64 {
+                return .Some("/")
+            }
+            return .Some(std.text.from_utf8_slice(bytes[0u64..i]) ?? "")
+        }
+    }
+    .None
+}
+
+/// Bound `AF_UNIX` listener that creates parent directories, unlinks stale sockets on bind,
+/// and removes the socket path on `close`.
+pub linear struct IpcListener {
+    priv fd: std.os.Fd
+    priv path: str
+}
+
+/// Binds a Unix domain socket at `path`, creating parent directories and unlinking any stale file.
+pub fn IpcListener.bind(path: str) -> IpcListener needs { std.sys.Fs, std.sys.Unix } fails { IpcError } {
+    if parent_dir_of(path) is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail io_err(e)
+            }
+        }
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => {
+            if e.kind != .NotFound {
+                fail io_err(e)
+            }
+        }
+    }
+    let fd = try {
+        std.sys.Unix.listen(path, 16i32)?
+    } catch {
+        e => fail io_err(e)
+    }
+    IpcListener { fd: move fd, path: path.clone() }
+}
+
+/// Returns the filesystem path of the bound socket.
+pub fn IpcListener.path(listener: IpcListener) -> str {
+    listener.path.clone()
+}
+
+/// Accepts a raw Unix stream file descriptor.
+pub fn IpcListener.accept_raw(listener: IpcListener) -> std.os.Fd needs { std.sys.Unix } fails { IpcError } {
+    try {
+        std.sys.Unix.accept(listener.fd)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+/// Accepts a connection and splits it into independent NDJSON reader and writer halves.
+pub fn IpcListener.accept(listener: IpcListener) -> (IpcReader, IpcWriter) needs { std.sys.Unix, std.sys.Net, SlatIpcFdSys } fails { IpcError } {
+    let stream = listener.accept_raw()?
+    split_stream(move stream)?
+}
+
+/// Closes the listener socket and removes the socket file from disk.
+pub fn IpcListener.close(move listener: IpcListener) needs { std.sys.Net, std.sys.Fs } {
+    match listener {
+        IpcListener { fd, path } => {
+            std.sys.Net.close_quiet(move fd)
+            let _: bool = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+/// Connects to an `AF_UNIX` socket and returns the raw stream descriptor.
+pub fn connect_raw(path: str) -> std.os.Fd needs { std.sys.Unix } fails { IpcError } {
+    try {
+        std.sys.Unix.connect(path)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+/// Connects to an `AF_UNIX` socket and splits it into independent NDJSON reader and writer halves.
+pub fn connect(path: str) -> (IpcReader, IpcWriter) needs { std.sys.Unix, std.sys.Net, SlatIpcFdSys } fails { IpcError } {
+    let stream = connect_raw(path)?
+    split_stream(move stream)?
+}
+
+/// Splits an open Unix stream fd into independent `IpcReader` and `IpcWriter` halves.
+pub fn split_stream(move stream: std.os.Fd) -> (IpcReader, IpcWriter) needs { std.sys.Net, SlatIpcFdSys } fails { IpcError } {
+    let raw = stream.borrow().raw_fd()
+    let duped = SlatIpcFdSys.dup_fd(raw)
+    if duped < 0i32 {
+        std.sys.Net.close_quiet(move stream)
+        fail IpcError.Io { message: "failed to dup Unix stream fd" }
+    }
+    let write_fd = std.os.from_raw(duped)
+    (IpcReader.new(move stream), IpcWriter.new(move write_fd))
+}
+
+/// Buffered NDJSON line reader over an `AF_UNIX` stream enforcing a max line cap and clean EOF.
+pub linear struct IpcReader {
+    priv fd: std.os.Fd
+    priv pending: std.bytes.Bytes
+    priv max_line_bytes: u64
+}
+
+pub fn IpcReader.new(move fd: std.os.Fd) -> IpcReader {
+    IpcReader {
+        fd: move fd,
+        pending: std.bytes.Bytes.with_capacity(1024u64),
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+    }
+}
+
+pub fn IpcReader.with_max_line_bytes(move r: IpcReader, max_line_bytes: u64) -> IpcReader {
+    match r {
+        IpcReader { fd, pending, max_line_bytes: _ } => IpcReader {
+            fd: move fd,
+            pending: move pending,
+            max_line_bytes,
+        }
+    }
+}
+
+pub fn IpcReader.max_line_bytes(r: IpcReader) -> u64 {
+    r.max_line_bytes
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn all_ascii_ws(bytes: [u8]) -> bool {
+    for b in bytes {
+        if !slat_core.is_ascii_ws(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads the next non-blank NDJSON line (without trailing `\n`), returning `.None` on clean EOF.
+pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net } fails { IpcError } {
+    while true {
+        let pend_view: [u8] = r.pending.view_of()
+        if find_newline(pend_view) is .Some(nl_pos) {
+            let consumed = nl_pos + 1u64
+            if consumed > r.max_line_bytes {
+                r.pending.consume(consumed)
+                fail IpcError.LineTooLarge { len: consumed, max: r.max_line_bytes }
+            }
+            let line_slice = pend_view[0u64..nl_pos]
+            if all_ascii_ws(line_slice) {
+                r.pending.consume(consumed)
+                continue
+            }
+            let decoded: Option<str> = try {
+                .Some(std.text.from_utf8_slice(line_slice)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            r.pending.consume(consumed)
+            if decoded is .Some(line_str) {
+                return .Some(line_str)
+            }
+            fail IpcError.Io { message: "invalid UTF-8 in NDJSON frame" }
+        }
+
+        if r.pending.len() > r.max_line_bytes {
+            let oversize = r.pending.len()
+            r.pending.clear()
+            fail IpcError.LineTooLarge { len: oversize, max: r.max_line_bytes }
+        }
+
+        let n = try {
+            std.sys.Net.recv_upto(r.fd, mut r.pending, READ_CHUNK_BYTES)?
+        } catch {
+            e => {
+                if e.is_interrupted() {
+                    continue
+                }
+                fail io_err(e)
+            }
+        }
+        if n == 0u64 {
+            if r.pending.is_empty() {
+                return .None
+            }
+            let rem_view: [u8] = r.pending.view_of()
+            if all_ascii_ws(rem_view) {
+                r.pending.clear()
+                return .None
+            }
+            r.pending.clear()
+            fail IpcError.TruncatedFrame
+        }
+    }
+    .None
+}
+
+/// Reads and decodes the next `HostMsg` from the stream, returning `.None` on clean EOF.
+pub fn IpcReader.recv_host(mut r: IpcReader) -> Option<HostMsg> needs { std.sys.Net } fails { IpcError } {
+    if r.recv_line()? is .Some(line) {
+        let msg = try {
+            HostMsg.from_ndjson_line(line)?
+        } catch {
+            err => fail IpcError.Protocol { err }
+        }
+        return .Some(msg)
+    }
+    .None
+}
+
+/// Reads and decodes the next `EngineMsg` from the stream, returning `.None` on clean EOF.
+pub fn IpcReader.recv_engine(mut r: IpcReader) -> Option<EngineMsg> needs { std.sys.Net } fails { IpcError } {
+    if r.recv_line()? is .Some(line) {
+        let msg = try {
+            EngineMsg.from_ndjson_line(line)?
+        } catch {
+            err => fail IpcError.Protocol { err }
+        }
+        return .Some(msg)
+    }
+    .None
+}
+
+/// Closes the reader's socket descriptor.
+pub fn IpcReader.close(move r: IpcReader) needs { std.sys.Net } {
+    match r {
+        IpcReader { fd, pending: _, max_line_bytes: _ } => {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// NDJSON writer enforcing a maximum line cap and writing `\n`-terminated frames.
+pub linear struct IpcWriter {
+    priv fd: std.os.Fd
+    priv max_line_bytes: u64
+}
+
+pub fn IpcWriter.new(move fd: std.os.Fd) -> IpcWriter {
+    IpcWriter {
+        fd: move fd,
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+    }
+}
+
+pub fn IpcWriter.with_max_line_bytes(move w: IpcWriter, max_line_bytes: u64) -> IpcWriter {
+    match w {
+        IpcWriter { fd, max_line_bytes: _ } => IpcWriter {
+            fd: move fd,
+            max_line_bytes,
+        }
+    }
+}
+
+pub fn IpcWriter.max_line_bytes(w: IpcWriter) -> u64 {
+    w.max_line_bytes
+}
+
+/// Sends a raw `\n`-terminated NDJSON line, enforcing `max_line_bytes`.
+pub fn IpcWriter.send_line(w: IpcWriter, line: str) needs { std.sys.Net } fails { IpcError } {
+    let bytes: [u8] = line
+    if bytes.len() > w.max_line_bytes {
+        fail IpcError.LineTooLarge { len: bytes.len(), max: w.max_line_bytes }
+    }
+    try {
+        std.sys.Net.send(w.fd, bytes)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+/// Serializes and sends a `HostMsg`.
+pub fn IpcWriter.send_host(w: IpcWriter, msg: HostMsg) needs { std.sys.Net } fails { IpcError } {
+    let line = msg.to_ndjson_line()
+    w.send_line(line)?
+}
+
+/// Serializes and sends an `EngineMsg`.
+pub fn IpcWriter.send_engine(w: IpcWriter, msg: EngineMsg) needs { std.sys.Net } fails { IpcError } {
+    let line = msg.to_ndjson_line()
+    w.send_line(line)?
+}
+
+/// Half-closes the write direction of the Unix socket so the peer observes a clean EOF.
+pub fn IpcWriter.shutdown(w: IpcWriter) needs { std.sys.Net } fails { IpcError } {
+    try {
+        std.sys.Net.shutdown_write(w.fd)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+/// Closes the writer's socket descriptor.
+pub fn IpcWriter.close(move w: IpcWriter) needs { std.sys.Net } {
+    match w {
+        IpcWriter { fd, max_line_bytes: _ } => {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}

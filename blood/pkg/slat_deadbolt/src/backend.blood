@@ -1,0 +1,140 @@
+namespace slat_deadbolt
+
+/// Unified Deadbolt backend abstraction supporting both the live `daemon.sock`
+/// client (`LiveDeadboltBackend`) and the deterministic in-memory test double
+/// (`MockDeadboltBackend`).
+pub linear struct DeadboltBackend {
+    priv live: Option<LiveDeadboltBackend>
+    priv mock: Option<MockDeadboltBackend>
+}
+
+pub fn DeadboltBackend.from_live(move live: LiveDeadboltBackend) -> DeadboltBackend {
+    DeadboltBackend { live: .Some(move live), mock: .None }
+}
+
+pub fn DeadboltBackend.from_mock(move mock: MockDeadboltBackend) -> DeadboltBackend {
+    DeadboltBackend { live: .None, mock: .Some(move mock) }
+}
+
+pub fn DeadboltBackend.close(move b: DeadboltBackend) {
+    match b {
+        DeadboltBackend { live, mock } => {
+            match live {
+                .Some(l) => LiveDeadboltBackend.close(move l),
+                .None => {},
+            }
+            match mock {
+                .Some(m) => MockDeadboltBackend.close(move m),
+                .None => {},
+            }
+        }
+    }
+}
+
+pub fn DeadboltBackend.status(b: DeadboltBackend) -> VaultStatus {
+    if b.live is .Some(live) { return live.status() }
+    if b.mock is .Some(mock) { return mock.status() }
+    .NotRunning
+}
+
+pub fn DeadboltBackend.status_seq(b: DeadboltBackend) -> u64 {
+    if b.live is .Some(live) { return live.status_seq() }
+    if b.mock is .Some(mock) { return mock.status_seq() }
+    0u64
+}
+
+pub fn DeadboltBackend.unlock(b: DeadboltBackend) -> UnlockOutcome needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.unlock()? }
+    if b.mock is .Some(mock) { return mock.unlock()? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.list_logins(b: DeadboltBackend, origin: str) -> Vec<LoginSummary> needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.list_logins(origin)? }
+    if b.mock is .Some(mock) { return mock.list_logins(origin)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.fill_login(b: DeadboltBackend, origin: str, login_ref: str) -> FillValues needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.fill_login(origin, login_ref)? }
+    if b.mock is .Some(mock) { return mock.fill_login(origin, login_ref)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.generate_password(
+    b: DeadboltBackend,
+    origin: str,
+    field_rules: GenerateRules,
+) -> GeneratedPassword needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.generate_password(origin, field_rules)? }
+    if b.mock is .Some(mock) { return mock.generate_password(origin, field_rules)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.keep_generated_password(
+    b: DeadboltBackend,
+    origin: str,
+    id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { live.keep_generated_password(origin, id)?; return }
+    if b.mock is .Some(mock) { mock.keep_generated_password(origin, id)?; return }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.drop_generated_password(
+    b: DeadboltBackend,
+    origin: str,
+    id: str,
+) needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { live.drop_generated_password(origin, id)?; return }
+    if b.mock is .Some(mock) { mock.drop_generated_password(origin, id)?; return }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.check_submitted(
+    b: DeadboltBackend,
+    origin: str,
+    username: Option<str>,
+    password: str,
+) -> SubmitCheckResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.check_submitted(origin, username, password)? }
+    if b.mock is .Some(mock) { return mock.check_submitted(origin, username, password)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.save_login(
+    b: DeadboltBackend,
+    params: SaveLoginParams,
+) -> SavedLogin needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.save_login(params)? }
+    if b.mock is .Some(mock) { return mock.save_login(params)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.list_passkeys(
+    b: DeadboltBackend,
+    origin: str,
+    rp_id: Option<str>,
+) -> PasskeyListResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.list_passkeys(origin, rp_id)? }
+    if b.mock is .Some(mock) { return mock.list_passkeys(origin, rp_id)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.create_passkey(
+    b: DeadboltBackend,
+    params: PasskeyCreateParams,
+) -> PasskeyCreatedResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.create_passkey(params)? }
+    if b.mock is .Some(mock) { return mock.create_passkey(params)? }
+    fail DeadboltError.NotRunning
+}
+
+pub fn DeadboltBackend.get_passkey(
+    b: DeadboltBackend,
+    params: PasskeyGetParams,
+) -> PasskeyAssertionResult needs { std.sys.Unix, std.sys.Net } fails { DeadboltError } {
+    if b.live is .Some(live) { return live.get_passkey(params)? }
+    if b.mock is .Some(mock) { return mock.get_passkey(params)? }
+    fail DeadboltError.NotRunning
+}

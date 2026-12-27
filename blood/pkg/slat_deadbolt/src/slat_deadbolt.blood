@@ -3,6 +3,60 @@ namespace slat_deadbolt
 /// Deadbolt daemon control protocol version (`DAEMON_PROTOCOL_VERSION`).
 pub const PROTOCOL_VERSION: u32 = 48u32
 
-test "slat_deadbolt bootstrap" {
-    assert PROTOCOL_VERSION == 48u32
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let has_upper = for b in bytes {
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        out.push_byte(ascii_lower_byte(b))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_lower_hex_str(s: str, expected_len: u64) -> bool {
+    let b: [u8] = s
+    if b.len() != expected_len {
+        return false
+    }
+    for c in b {
+        let is_digit = c >= 48u8 && c <= 57u8
+        let is_hex = c >= 97u8 && c <= 102u8
+        if !is_digit && !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_hex_padded(val: u64, width: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(width)
+    buf.push_hex(val, width, std.enc.Case.Lower)
+    buf.to_str() ?? ""
 }

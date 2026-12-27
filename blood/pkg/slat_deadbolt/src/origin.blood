@@ -1,0 +1,177 @@
+namespace slat_deadbolt
+
+/// Returns `true` if `origin` satisfies Deadbolt's autofill eligibility rules.
+pub fn is_eligible_origin(origin: str) -> bool {
+    let res = try { normalize_eligible_origin(origin)? }
+    res is .Ok(_)
+}
+
+/// Validates `origin` against Deadbolt's eligibility rules and returns its
+/// canonical ASCII Web Origin (`scheme://host[:port]`).
+pub fn normalize_eligible_origin(origin: str) -> str fails { DeadboltError } {
+    let url = parse_eligible_url(origin)?
+    if !url.userinfo.is_empty() {
+        fail DeadboltError.IneligibleOrigin { origin: origin.clone() }
+    }
+    url.origin()
+}
+
+/// Validates a full page URL (e.g. for `save_login`) against Deadbolt's
+/// scheme and host eligibility rules, preserving path/query while trimming
+/// surrounding whitespace.
+pub fn validate_eligible_url(raw_url: str) -> str fails { DeadboltError } {
+    let trimmed = raw_url.trim()
+    let _ = parse_eligible_url(trimmed)?
+    trimmed.clone()
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    let bytes: [u8] = s
+    if !bytes.is_empty() && bytes[bytes.len() - 1u64] == 46u8 {
+        return std.text.from_utf8_slice(bytes[0u64..(bytes.len() - 1u64)]) ?? s.clone()
+    }
+    s.clone()
+}
+
+priv fn has_nonempty_subdomain_prefix(host: str, suffix: str) -> bool {
+    let hb: [u8] = host
+    let sb: [u8] = suffix
+    if hb.len() <= sb.len() || !host.ends_with(suffix) {
+        return false
+    }
+    let prefix_len = hb.len() - sb.len()
+    prefix_len > 0u64 && hb[0u64] != 46u8 && hb[prefix_len - 1u64] != 46u8
+}
+
+priv fn is_local_http_host(bare_host: str) -> bool {
+    if bare_host == "localhost" || bare_host == "127.0.0.1" {
+        return true
+    }
+    has_nonempty_subdomain_prefix(bare_host, ".localhost")
+        || has_nonempty_subdomain_prefix(bare_host, ".test")
+}
+
+priv fn parse_eligible_url(raw: str) -> std.url.Url fails { DeadboltError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || eq_ignore_ascii_case(trimmed, "null")
+        || has_whitespace_or_control(trimmed)
+    {
+        fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+    }
+
+    let url = try {
+        std.url.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+    }
+
+    if url.scheme != "https" && url.scheme != "http" {
+        fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+    }
+
+    let host = to_ascii_lower(url.host)
+    if host.is_empty() {
+        fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+    }
+
+    // Reject malformed domain dots like `.` or `..` (IPv6 literals start with `[`).
+    let host_bytes: [u8] = host
+    if host_bytes[0u64] != 91u8 {
+        let bare = strip_trailing_dot(host)
+        if bare.is_empty() || bare.starts_with(".") || bare.contains("..") {
+            fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+        }
+        if url.scheme == "http" && !is_local_http_host(bare) {
+            fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+        }
+    } else if url.scheme == "http" {
+        // Plain `http://[::1]` is rejected just like Rust `origin.rs`.
+        fail DeadboltError.IneligibleOrigin { origin: raw.clone() }
+    }
+
+    url
+}
+
+priv fn normalized_host(u: std.url.Url) -> Option<str> {
+    let lowered = to_ascii_lower(u.host)
+    let bare = strip_trailing_dot(lowered)
+    if bare.is_empty() {
+        return .None
+    }
+    .Some(bare)
+}
+
+priv fn is_subdomain(host: str, parent: str) -> bool {
+    let hb: [u8] = host
+    let pb: [u8] = parent
+    if hb.len() <= pb.len() + 1u64 || !host.ends_with(parent) {
+        return false
+    }
+    let dot_idx = hb.len() - pb.len() - 1u64
+    hb[dot_idx] == 46u8
+}
+
+/// Checks whether a saved login URL matches the site of an eligible `canonical_origin`
+/// (exact host or subdomain relationship).
+pub fn url_matches_origin(saved_url: str, canonical_origin: str) -> bool {
+    let origin_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(canonical_origin)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(origin_url) = origin_opt else { return false }
+    let .Some(origin_host) = normalized_host(origin_url) else { return false }
+
+    let trimmed = saved_url.trim()
+    let to_parse = if trimmed.contains("://") {
+        trimmed.clone()
+    } else {
+        "https://${trimmed}"
+    }
+    let saved_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(to_parse)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(saved_url_parsed) = saved_opt else { return false }
+    let .Some(saved_host) = normalized_host(saved_url_parsed) else { return false }
+
+    origin_host == saved_host
+        || is_subdomain(origin_host, saved_host)
+        || is_subdomain(saved_host, origin_host)
+}
+
+/// Resolves and validates a WebAuthn RP ID against `canonical_origin`.
+pub fn resolve_rp_id(canonical_origin: str, rp_id: Option<str>) -> str fails { DeadboltError } {
+    let origin_url = try {
+        std.url.parse(canonical_origin)?
+    } catch {
+        std.Malformed { .. } => fail DeadboltError.DomainMismatch
+    }
+    let .Some(origin_host) = normalized_host(origin_url) else {
+        fail DeadboltError.DomainMismatch
+    }
+    let candidate = match rp_id {
+        .Some(r) => {
+            let clean = strip_trailing_dot(to_ascii_lower(r.trim()))
+            if clean.is_empty() { origin_host.clone() } else { clean }
+        },
+        .None => origin_host.clone(),
+    }
+    let valid = candidate == origin_host || is_subdomain(origin_host, candidate)
+    if !valid {
+        fail DeadboltError.DomainMismatch
+    }
+    candidate
+}

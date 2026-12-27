@@ -1,0 +1,628 @@
+namespace slat_ipc
+
+priv fn sample_modifiers() -> slat_core.Modifiers {
+    slat_core.Modifiers {
+        cmd: true,
+        shift: false,
+        ctrl: true,
+        opt: false,
+    }
+}
+
+priv fn count_byte(s: str, target: u8) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0u64
+    for c in b {
+        if c == target {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn str_ends_with_newline(s: str) -> bool {
+    let b: [u8] = s
+    !b.is_empty() && b[b.len() - 1u64] == 10u8
+}
+
+test "wire tag golden formats and protocol version" {
+    assert PROTOCOL_VERSION == 2u32
+
+    let ready = EngineMsg.Ready { version: PROTOCOL_VERSION }
+    assert ready.to_ndjson_line() == "{\"ready\":{\"version\":2}}\n"
+
+    let reload = HostMsg.ReloadFilters
+    assert reload.to_ndjson_line() == "\"reload_filters\"\n"
+
+    let shutdown = HostMsg.Shutdown
+    assert shutdown.to_ndjson_line() == "\"shutdown\"\n"
+
+    // SlatId must serialize as a bare JSON integer matching Rust `SlatId(u64)`, never `{"raw":42}`.
+    let close = HostMsg.CloseSlat { slat_id: slat_core.SlatId.new(42u64) }
+    assert close.to_ndjson_line() == "{\"close_slat\":{\"slat_id\":42}}\n"
+
+    let passkey_caps = HostMsg.PasskeyReply {
+        slat_id: slat_core.SlatId.new(42u64),
+        request_id: 1u64,
+        reply: PasskeyReplyPayload.Capabilities { ready: true },
+    }
+    assert passkey_caps.to_ndjson_line() == "{\"passkey_reply\":{\"slat_id\":42,\"request_id\":1,\"reply\":{\"capabilities\":{\"ready\":true}}}}\n"
+
+    let passkey_fb = HostMsg.PasskeyReply {
+        slat_id: slat_core.SlatId.new(42u64),
+        request_id: 2u64,
+        reply: PasskeyReplyPayload.Fallback,
+    }
+    assert passkey_fb.to_ndjson_line() == "{\"passkey_reply\":{\"slat_id\":42,\"request_id\":2,\"reply\":\"fallback\"}}\n"
+}
+
+test "decode tolerates missing defaulted optional fields and crlf" {
+    let hello_json = "{\"hello\":{\"mach_service\":\"dev.slat.frames.1.1\",\"profile_dir\":\"/p\",\"filter_dir\":\"/f\"}}\r\n"
+    let hello = HostMsg.from_ndjson_line(hello_json)?
+    assert hello == .Hello {
+        mach_service: "dev.slat.frames.1.1",
+        profile_dir: "/p",
+        filter_dir: "/f",
+        widevine_cdm_path: .None,
+    }
+
+    let create_json = "{\"create_slat\":{\"slat_id\":9,\"url\":\"https://slat.dev\",\"width_pt\":800.0,\"height_pt\":600.0,\"scale\":2.0}}\n"
+    let created = HostMsg.from_ndjson_line(create_json)?
+    assert created == .CreateSlat {
+        slat_id: slat_core.SlatId.new(9u64),
+        url: "https://slat.dev",
+        width_pt: 800.0f32,
+        height_pt: 600.0f32,
+        scale: 2.0f32,
+        container_id: .None,
+    }
+}
+
+test "ipc listener unlinks stale socket file on bind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "su")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock_path = dir.join("stale.sock")?
+        std.sys.Fs.write(sock_path, [120u8])?
+        assert std.sys.Fs.exists(sock_path)?
+
+        let listener = IpcListener.bind(sock_path)?
+        assert listener.path() == sock_path
+        IpcListener.close(move listener)
+        assert !(std.sys.Fs.exists(sock_path)?)
+    }
+}
+
+test "host_msg all 36 cases ndjson round trip" {
+    let s1 = slat_core.SlatId.new(42u64)
+    let mods = sample_modifiers()
+    let cases: Vec<HostMsg> = [
+        HostMsg.Hello {
+            mach_service: "dev.slat.frames.1234.1",
+            profile_dir: "/tmp/slat/profile",
+            filter_dir: "/tmp/slat/filters",
+            widevine_cdm_path: .Some("/tmp/slat/widevine"),
+        },
+        HostMsg.CreateSlat {
+            slat_id: s1,
+            url: "https://example.com",
+            width_pt: 1200.0f32,
+            height_pt: 800.0f32,
+            scale: 2.0f32,
+            container_id: .Some("work"),
+        },
+        HostMsg.CloseSlat { slat_id: s1 },
+        HostMsg.Navigate { slat_id: s1, url: "https://github.com" },
+        HostMsg.GoBack { slat_id: s1 },
+        HostMsg.GoForward { slat_id: s1 },
+        HostMsg.Reload { slat_id: s1 },
+        HostMsg.Stop { slat_id: s1 },
+        HostMsg.SetVisibility {
+            slat_id: s1,
+            visible: true,
+            width_pt: 900.0f32,
+            height_pt: 700.0f32,
+            scale: 2.0f32,
+        },
+        HostMsg.PointerEvent {
+            slat_id: s1,
+            kind: .Down,
+            x: 120.5f32,
+            y: 240.25f32,
+            button: .Some(.Left),
+            click_count: 1u32,
+            modifiers: mods,
+        },
+        HostMsg.PointerEvent {
+            slat_id: s1,
+            kind: .Leave,
+            x: 0.0f32,
+            y: 0.0f32,
+            button: .None,
+            click_count: 0u32,
+            modifiers: slat_core.Modifiers {},
+        },
+        HostMsg.WheelEvent {
+            slat_id: s1,
+            x: 50.0f32,
+            y: 60.0f32,
+            delta_x: -4.5f32,
+            delta_y: 12.0f32,
+            modifiers: mods,
+        },
+        HostMsg.KeyEvent {
+            slat_id: s1,
+            kind: .KeyDown,
+            key: "k",
+            text: .Some("k"),
+            key_code: 75u32,
+            native_key_code: 40u32,
+            modifiers: mods,
+            is_repeat: false,
+        },
+        HostMsg.FocusSlat { slat_id: s1, focused: true },
+        HostMsg.SetZoom { slat_id: s1, zoom_level: 1.25 },
+        HostMsg.SetSiteShield { host: "example.com", enabled: false },
+        HostMsg.ReloadFilters,
+        HostMsg.ScrollBy { slat_id: s1, dx: 0.0f32, dy: 220.0f32 },
+        HostMsg.ScrollTo { slat_id: s1, edge: .Top },
+        HostMsg.ScrollTo { slat_id: s1, edge: .Bottom },
+        HostMsg.BlurActiveInput { slat_id: s1 },
+        HostMsg.ScanHints { slat_id: s1 },
+        HostMsg.ActivateHint { slat_id: s1, target_id: 99u64, new_slat: true },
+        HostMsg.Find { slat_id: s1, query: "slat", forward: true, match_case: false },
+        HostMsg.StopFind { slat_id: s1 },
+        HostMsg.FillCredentials {
+            slat_id: s1,
+            frame_id: "frame-main",
+            username: "alice",
+            password: "correct-horse-battery-staple",
+            otp: .Some("123456"),
+        },
+        HostMsg.PasskeyReply {
+            slat_id: s1,
+            request_id: 1u64,
+            reply: PasskeyReplyPayload.Capabilities { ready: true },
+        },
+        HostMsg.PasskeyReply {
+            slat_id: s1,
+            request_id: 2u64,
+            reply: PasskeyReplyPayload.Created(PasskeyCreatedPayload {
+                credential_id: "cred-1",
+                client_data_json: "cdj",
+                attestation_object: "ao",
+                authenticator_data: "ad",
+                public_key: "pk",
+            }),
+        },
+        HostMsg.PasskeyReply {
+            slat_id: s1,
+            request_id: 3u64,
+            reply: PasskeyReplyPayload.Assertion(PasskeyAssertionPayload {
+                credential_id: "cred-1",
+                client_data_json: "cdj",
+                authenticator_data: "ad",
+                signature: "sig",
+                user_handle: "uh",
+            }),
+        },
+        HostMsg.PasskeyReply {
+            slat_id: s1,
+            request_id: 4u64,
+            reply: PasskeyReplyPayload.Fallback,
+        },
+        HostMsg.PasskeyReply {
+            slat_id: s1,
+            request_id: 5u64,
+            reply: PasskeyReplyPayload.Error {
+                name: "NotAllowedError",
+                message: "cancelled",
+            },
+        },
+        HostMsg.EditAction { slat_id: s1, command: .Copy },
+        HostMsg.CancelDownload { download_id: 11u64 },
+        HostMsg.OpenDevTools {
+            slat_id: s1,
+            devtools_slat_id: slat_core.SlatId.new(2u64),
+            width_pt: 700.0f32,
+            height_pt: 600.0f32,
+            scale: 2.0f32,
+            inspect_x: .Some(120.0f32),
+            inspect_y: .Some(240.0f32),
+        },
+        HostMsg.CloseDevTools { slat_id: s1 },
+        HostMsg.Shutdown,
+    ]
+
+    assert cases.len() == 36u64
+    for msg in cases {
+        let line = msg.to_ndjson_line()
+        assert str_ends_with_newline(line)
+        assert count_byte(line, 10u8) == 1u64
+        let decoded = HostMsg.from_ndjson_line(line)?
+        assert decoded == msg
+    }
+}
+
+test "engine_msg all 21 cases ndjson round trip" {
+    let s1 = slat_core.SlatId.new(7u64)
+    let cases: Vec<EngineMsg> = [
+        EngineMsg.Ready { version: PROTOCOL_VERSION },
+        EngineMsg.SlatMeta {
+            slat_id: s1,
+            url: "https://example.org",
+            title: "Example Domain",
+            is_loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+        },
+        EngineMsg.SlatOpenRequested {
+            source_slat_id: s1,
+            url: "https://example.org/new",
+        },
+        EngineMsg.SlatCursor { slat_id: s1, cursor: .Pointer },
+        EngineMsg.SlatInputFocus { slat_id: s1, focused: true },
+        EngineMsg.SlatBlockedCount { slat_id: s1, total_blocked: 18u64 },
+        EngineMsg.HintsScanned {
+            slat_id: s1,
+            hints: [slat_core.HintTarget {
+                id: 1u64,
+                x: 10.0f32,
+                y: 20.0f32,
+                width: 80.0f32,
+                height: 24.0f32,
+                tag: "a",
+            }],
+        },
+        EngineMsg.LoginFormDetected {
+            slat_id: s1,
+            frame_id: "main",
+            origin: "https://accounts.example.org",
+            has_username: true,
+            has_password: true,
+            is_new_password: false,
+        },
+        EngineMsg.LoginSubmitted {
+            slat_id: s1,
+            origin: "https://accounts.example.org",
+            url: "https://accounts.example.org/login",
+            title: "Sign in",
+            username: "alice",
+            password: "secret",
+        },
+        EngineMsg.FindResult { slat_id: s1, count: 5u32, active_ordinal: 2u32 },
+        EngineMsg.DownloadStarted {
+            download_id: 11u64,
+            url: "https://example.org/archive.tar.gz",
+            filename: "archive.tar.gz",
+            total_bytes: .Some(4096u64),
+        },
+        EngineMsg.DownloadProgress {
+            download_id: 11u64,
+            received_bytes: 2048u64,
+            total_bytes: .Some(4096u64),
+        },
+        EngineMsg.DownloadDone {
+            download_id: 11u64,
+            path: "/tmp/Downloads/archive.tar.gz",
+            success: true,
+            error: .None,
+        },
+        EngineMsg.DownloadDone {
+            download_id: 12u64,
+            path: "/tmp/Downloads/failed.bin",
+            success: false,
+            error: .Some("network reset"),
+        },
+        EngineMsg.SlatCrashed { slat_id: s1 },
+        EngineMsg.FrameAck { slat_id: s1, frame_id: 101u64 },
+        EngineMsg.PasskeyCapabilitiesRequested {
+            slat_id: s1,
+            request_id: 1u64,
+            origin: "https://github.com",
+        },
+        EngineMsg.PasskeyCreateRequested {
+            slat_id: s1,
+            request_id: 2u64,
+            origin: "https://github.com",
+            rp_id: .Some("github.com"),
+            challenge: "Y2hhbGxlbmdl",
+            user_id: "dXNlci0x",
+            user_name: "octocat",
+            user_display_name: "The Octocat",
+            algorithms: .Some([.Some(-7i32), .Some(-257i32)]),
+            exclude: ["cred-0"],
+            user_verification: .Some("preferred"),
+            attachment: .Some("platform"),
+            attestation: .Some("none"),
+            has_unsupported_extensions: false,
+        },
+        EngineMsg.PasskeyGetRequested {
+            slat_id: s1,
+            request_id: 3u64,
+            origin: "https://github.com",
+            rp_id: .Some("github.com"),
+            challenge: "Y2hhbGxlbmdl",
+            allow: .Some([.Some("cred-1")]),
+            user_verification: .Some("required"),
+            mediation: .Some("conditional"),
+            has_unsupported_extensions: false,
+        },
+        EngineMsg.PasskeyCancelled { slat_id: s1, request_id: 3u64 },
+        EngineMsg.ContextMenuRequested(ContextMenuContext {
+            slat_id: s1,
+            x: 140.0f32,
+            y: 260.0f32,
+            link_url: .Some("https://example.org/docs"),
+            src_url: .None,
+            has_image: false,
+            selection_text: .Some("example"),
+            is_editable: false,
+            page_url: .Some("https://example.org"),
+            frame_url: .Some("https://example.org"),
+            can_go_back: true,
+            can_go_forward: false,
+        }),
+    ]
+
+    assert cases.len() == 21u64
+    for msg in cases {
+        let line = msg.to_ndjson_line()
+        assert str_ends_with_newline(line)
+        assert count_byte(line, 10u8) == 1u64
+        let decoded = EngineMsg.from_ndjson_line(line)?
+        assert decoded == msg
+    }
+}
+
+test "default_socket_path uses pid and caches dir" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert default_socket_path(4242u32) == .Some("/Users/tester/Library/Caches/slat/engine-4242.sock")
+        std.sys.Env.Test.unset("HOME")
+        assert default_socket_path(4242u32) == .None
+    }
+}
+
+test "bidirectional unix ndjson and clean eof" {
+    provide { std.sys.Host, SlatIpcFdSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "si")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock_path = dir.join("n/e.sock")?
+        {
+            let listener = IpcListener.bind(sock_path)?
+            defer IpcListener.close(move listener)
+
+            let client_path = sock_path.clone()
+            scope {
+                let engine_task = fork {
+                    let (host_rx, engine_tx) = connect(client_path)?
+                    defer IpcReader.close(move host_rx)
+                    defer IpcWriter.close(move engine_tx)
+
+                    let hello = host_rx.recv_host()?
+                    assert hello == .Some(HostMsg.Hello {
+                        mach_service: "dev.slat.frames.999.1",
+                        profile_dir: "/tmp/p",
+                        filter_dir: "/tmp/f",
+                        widevine_cdm_path: .None,
+                    })
+
+                    engine_tx.send_engine(EngineMsg.Ready { version: PROTOCOL_VERSION })?
+
+                    let nav = host_rx.recv_host()?
+                    assert nav == .Some(HostMsg.Navigate {
+                        slat_id: slat_core.SlatId.new(1u64),
+                        url: "https://example.com",
+                    })
+
+                    engine_tx.send_engine(EngineMsg.SlatCursor {
+                        slat_id: slat_core.SlatId.new(1u64),
+                        cursor: .Pointer,
+                    })?
+
+                    let sd = host_rx.recv_host()?
+                    assert sd == .Some(HostMsg.Shutdown)
+
+                    assert host_rx.recv_host()? == .None
+                    engine_tx.shutdown()?
+                }
+
+                let host_res = try {
+                    let (engine_rx, host_tx) = listener.accept()?
+                    defer IpcReader.close(move engine_rx)
+                    defer IpcWriter.close(move host_tx)
+
+                    host_tx.send_host(HostMsg.Hello {
+                        mach_service: "dev.slat.frames.999.1",
+                        profile_dir: "/tmp/p",
+                        filter_dir: "/tmp/f",
+                        widevine_cdm_path: .None,
+                    })?
+
+                    let ready = engine_rx.recv_engine()?
+                    assert ready == .Some(EngineMsg.Ready { version: PROTOCOL_VERSION })
+
+                    host_tx.send_host(HostMsg.Navigate {
+                        slat_id: slat_core.SlatId.new(1u64),
+                        url: "https://example.com",
+                    })?
+
+                    let cursor = engine_rx.recv_engine()?
+                    assert cursor == .Some(EngineMsg.SlatCursor {
+                        slat_id: slat_core.SlatId.new(1u64),
+                        cursor: .Pointer,
+                    })
+
+                    host_tx.send_host(HostMsg.Shutdown)?
+                    host_tx.shutdown()?
+
+                    assert engine_rx.recv_engine()? == .None
+                }
+                match host_res {
+                    .Ok(()) => { std.tasks.Task.join(move engine_task)? },
+                    .Err(e) => { std.tasks.Task.cancel(move engine_task); fail e },
+                }
+            }
+        }
+
+        let still_exists = std.sys.Fs.exists(sock_path)?
+        assert !still_exists
+    }
+}
+
+test "enforces max line cap on reader and writer" {
+    provide { std.sys.Host, SlatIpcFdSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "sc")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock_path = dir.join("c.sock")?
+        let listener = IpcListener.bind(sock_path)?
+        defer IpcListener.close(move listener)
+
+        let client_path = sock_path.clone()
+        scope {
+            let peer = fork {
+                let (rx0, tx0) = connect(client_path)?
+                let rx = rx0.with_max_line_bytes(32u64)
+                let tx = tx0.with_max_line_bytes(16u64)
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move tx)
+
+                let read_res = try { rx.recv_host()? }
+                assert read_res is .Err(.LineTooLarge { .. })
+
+                let write_res = try { tx.send_engine(EngineMsg.Ready { version: PROTOCOL_VERSION })? }
+                assert write_res is .Err(.LineTooLarge { .. })
+            }
+
+            let host_res = try {
+                let (rx, host_tx) = listener.accept()?
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move host_tx)
+
+                host_tx.send_host(HostMsg.Navigate {
+                    slat_id: slat_core.SlatId.new(99u64),
+                    url: "https://example.com/very/long/path/exceeding/32/bytes",
+                })?
+            }
+            match host_res {
+                .Ok(()) => { std.tasks.Task.join(move peer)? },
+                .Err(e) => { std.tasks.Task.cancel(move peer); fail e },
+            }
+        }
+    }
+}
+
+test "truncated frame at eof returns error" {
+    provide { std.sys.Host, SlatIpcFdSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "st")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock_path = dir.join("t.sock")?
+        let listener = IpcListener.bind(sock_path)?
+        defer IpcListener.close(move listener)
+
+        let client_path = sock_path.clone()
+        scope {
+            let writer = fork {
+                let fd = std.sys.Unix.connect(client_path)?
+                defer std.sys.Net.close_quiet(move fd)
+                let partial: [u8] = "{\"ready\":{\"version\""
+                std.sys.Net.send(fd, partial)?
+                std.sys.Net.shutdown_write(fd)?
+            }
+
+            let host_res = try {
+                let (rx, tx) = listener.accept()?
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move tx)
+
+                let trunc_res = try { rx.recv_engine()? }
+                assert trunc_res is .Err(.TruncatedFrame)
+            }
+            match host_res {
+                .Ok(()) => { std.tasks.Task.join(move writer)? },
+                .Err(e) => { std.tasks.Task.cancel(move writer); fail e },
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "mach pipe lifecycle and surface registry" {
+    provide { SlatMachSys } {
+        let pipe = MachSurfacePipe.open()?
+        let pid = std.os.current_pid()
+        let expected_prefix = "dev.slat.frames.${pid}."
+        assert pipe.service_name().starts_with(expected_prefix)
+
+        let slat = slat_core.SlatId.new(10u64)
+        assert !pipe.has_slat(slat)
+        assert pipe.register_slat(slat)
+        assert pipe.has_slat(slat)
+        assert pipe.unregister_slat(slat)
+        assert !pipe.has_slat(slat)
+
+        MachSurfacePipe.close(move pipe)
+    }
+}
+
+@target(os: "macos")
+test "mach pipe live iosurface loopback transfer with wakeup fd" {
+    provide { std.sys.Host, SlatMachSys } {
+        let (wake_rx, wake_tx) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move wake_rx)
+        defer std.sys.Net.close_quiet(move wake_tx)
+
+        let pipe = MachSurfacePipe.open_with_wakeup(wake_tx.borrow().raw_fd())?
+        defer MachSurfacePipe.close(move pipe)
+
+        let sender = MachSurfaceSender.connect(pipe.service_name())?
+        defer MachSurfaceSender.close(move sender)
+        assert sender.raw_port() != 0u64
+
+        let slat = slat_core.SlatId.new(77u64)
+        assert pipe.register_slat(slat)
+        assert pipe.revision(slat) == 0u64
+
+        let surface = SlatMachSys.test_create_iosurface(16i32, 12i32)
+        assert surface != 0u64
+        defer SlatMachSys.surface_release(surface)
+
+        sender.send_iosurface(surface, slat, 1u64, 16u32, 12u32, 200u32)?
+
+        // Block on the wakeup socket pair until the Mach receiver thread delivers the frame.
+        let wake_buf = std.bytes.Bytes.with_capacity(8u64)
+        let wake_n = std.sys.Net.recv_upto(wake_rx, mut wake_buf, 8u64)?
+        assert wake_n >= 1u64
+        assert pipe.revision(slat) >= 1u64
+
+        // Take ownership of the received IOSurfaceRef and verify dimensions match 16x12.
+        match pipe.take_latest(slat) {
+            .Some(frame) => {
+                assert frame.slat_id == slat
+                assert frame.frame_id == 1u64
+                assert frame.width == 16u32
+                assert frame.height == 12u32
+                assert frame.scale_x100 == 200u32
+                assert frame.surface_width() == 16u32
+                assert frame.surface_height() == 12u32
+                ReceivedSurfaceFrame.release(move frame)
+            },
+            .None => {
+                assert false
+            },
+        }
+
+        // Subsequent take_latest with no new frame returns None.
+        match pipe.take_latest(slat) {
+            .Some(extra) => {
+                ReceivedSurfaceFrame.release(move extra)
+                assert false
+            },
+            .None => {},
+        }
+
+        // Sending to an unregistered Slat succeeds on the Mach channel without crashing or leaking.
+        sender.send_iosurface(surface, slat_core.SlatId.new(999u64), 2u64, 16u32, 12u32, 200u32)?
+    }
+}
