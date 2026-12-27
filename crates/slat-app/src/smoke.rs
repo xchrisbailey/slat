@@ -7,7 +7,9 @@ use crate::views::omnibar::OmnibarEntry;
 use crate::views::passkey_ui::PasskeyPromptKind;
 use crate::views::settings_panel::SettingsTab;
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
-use slat_core::{Config, InputMode, LayoutMode, Store, WidthPreset};
+use slat_core::{
+    Config, InputMode, LayoutMode, RailPosition, Store, ThemePreset, UiFontSize, WidthPreset,
+};
 use slat_deadbolt::{DeadboltBackend, MockDeadboltBackend, MockLogin, VaultStatus};
 use slat_ipc::{ContextMenuContext, EngineMsg, HostMsg, PasskeyReplyPayload};
 use std::collections::VecDeque;
@@ -989,6 +991,70 @@ pub fn run_all() -> Result<(), String> {
     restored_rt.frame(1.0 / 60.0);
     assert_no_overflow(&restored_rt, "restored session frame")?;
 
+    // 8. Switchable ThemePresets (all 5) & RailPositions (Top / Left expanded & collapsed) with zero overflow.
+    for preset in ThemePreset::ALL {
+        restored_rt.update(|app, tx| {
+            app.set_theme_preset(preset, Some(tx));
+        });
+        restored_rt.frame(1.0 / 60.0);
+        assert_no_overflow(&restored_rt, &format!("preset {preset:?} default rail"))?;
+
+        for rail in RailPosition::ALL {
+            restored_rt.update(|app, _tx| {
+                app.set_rail_position(rail);
+            });
+            restored_rt.frame(1.0 / 60.0);
+            assert_no_overflow(&restored_rt, &format!("preset {preset:?} rail {rail:?}"))?;
+
+            if rail == RailPosition::Left {
+                restored_rt.update(|app, _tx| app.toggle_sidebar_collapsed());
+                restored_rt.frame(1.0 / 60.0);
+                assert_no_overflow(
+                    &restored_rt,
+                    &format!("preset {preset:?} left rail collapsed"),
+                )?;
+                restored_rt.update(|app, _tx| app.toggle_sidebar_collapsed());
+                restored_rt.frame(1.0 / 60.0);
+                assert_no_overflow(
+                    &restored_rt,
+                    &format!("preset {preset:?} left rail expanded"),
+                )?;
+            }
+        }
+
+        // Open Omnibar, Overview, and Settings -> Appearance (Large text) under each preset.
+        restored_rt.update(|app, _tx| {
+            app.open_omnibar(crate::state::OmnibarMode::SpaceSwitcher, ":");
+        });
+        restored_rt.frame(1.0 / 60.0);
+        assert_no_overflow(&restored_rt, &format!("preset {preset:?} omnibar"))?;
+
+        restored_rt.update(|app, _tx| {
+            app.omnibar.open = false;
+            app.open_overview();
+        });
+        restored_rt.frame(1.0 / 60.0);
+        assert_no_overflow(&restored_rt, &format!("preset {preset:?} overview"))?;
+
+        restored_rt.update(|app, _tx| {
+            app.close_overview();
+            app.set_font_size(UiFontSize::Large);
+            app.open_settings_tab(SettingsTab::Appearance);
+        });
+        restored_rt.frame(1.0 / 60.0);
+        assert_no_overflow(
+            &restored_rt,
+            &format!("preset {preset:?} settings appearance large"),
+        )?;
+
+        restored_rt.update(|app, _tx| {
+            app.settings.open = false;
+            app.set_font_size(UiFontSize::Regular);
+            app.input_mode = InputMode::Normal;
+        });
+        restored_rt.frame(1.0 / 60.0);
+    }
+
     Ok(())
 }
 
@@ -997,7 +1063,7 @@ pub fn run() -> ExitCode {
     match run_all() {
         Ok(()) => {
             println!(
-                "[slat-smoke] PASS: all 7 headless UI & integration scenarios (incl. Space Overview) passed with 0 overflow warnings"
+                "[slat-smoke] PASS: all 8 headless UI & integration scenarios (incl. Space Overview & Theme Presets) passed with 0 overflow warnings"
             );
             ExitCode::SUCCESS
         }

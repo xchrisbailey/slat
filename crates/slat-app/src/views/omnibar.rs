@@ -52,7 +52,15 @@ pub fn build_entries(state: &SlatApp) -> Vec<OmnibarEntry> {
             (":overview", "Zoom out Space Overview grid"),
             (":shield", "Toggle adblock shield for current site"),
             (":update-filters", "Reload local filter lists"),
-            (":theme <system|light|dark>", "Set UI theme"),
+            (
+                ":theme <classic|neo-tokyo|macos|studio|aurora|light|dark|system>",
+                "Switch UI theme preset or light/dark mode",
+            ),
+            (
+                ":rail <top|left>",
+                "Switch Space rail between Top and Left sidebar",
+            ),
+            (":sidebar", "Collapse or expand Left Space sidebar"),
             (":downloads", "Open Downloads manager"),
             (":devtools", "Toggle DevTools for focused Slat"),
             (
@@ -354,12 +362,108 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
         );
     }
 
+    let q_is_cmd = state.omnibar.query.text.trim().starts_with(':');
+    let quick_chips = row()
+        .key("omnibar-mode-chips")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .child(
+            el().key("omnibar-chip-all")
+                .role("button")
+                .px(8.0)
+                .py(2.5)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(
+                    if !q_is_cmd && state.omnibar.mode != OmnibarMode::SpaceSwitcher {
+                        palette.pill_bg
+                    } else {
+                        palette.well
+                    },
+                )
+                .hover_fill(palette.surface_hover)
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                    app.omnibar.mode = OmnibarMode::NavigateCurrent;
+                    if app.omnibar.query.text.trim().starts_with(':') {
+                        app.omnibar.query = rune::TextEdit::new("");
+                    }
+                    app.omnibar.selected = 0;
+                    app.refresh_omnibar_hits();
+                })
+                .child(text("All").font(tag_style).color(
+                    if !q_is_cmd && state.omnibar.mode != OmnibarMode::SpaceSwitcher {
+                        palette.pill_fg
+                    } else {
+                        palette.fg_muted
+                    },
+                )),
+        )
+        .child(
+            el().key("omnibar-chip-spaces")
+                .role("button")
+                .px(8.0)
+                .py(2.5)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(
+                    if !q_is_cmd && state.omnibar.mode == OmnibarMode::SpaceSwitcher {
+                        palette.pill_bg
+                    } else {
+                        palette.well
+                    },
+                )
+                .hover_fill(palette.surface_hover)
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                    app.omnibar.mode = OmnibarMode::SpaceSwitcher;
+                    if app.omnibar.query.text.trim().starts_with(':') {
+                        app.omnibar.query = rune::TextEdit::new("");
+                    }
+                    app.omnibar.selected = 0;
+                    app.refresh_omnibar_hits();
+                })
+                .child(text("Spaces & Slats").font(tag_style).color(
+                    if !q_is_cmd && state.omnibar.mode == OmnibarMode::SpaceSwitcher {
+                        palette.pill_fg
+                    } else {
+                        palette.fg_muted
+                    },
+                )),
+        )
+        .child(
+            el().key("omnibar-chip-commands")
+                .role("button")
+                .px(8.0)
+                .py(2.5)
+                .radius(999.0)
+                .shrink_by(0.0)
+                .fill(if q_is_cmd {
+                    palette.pill_bg
+                } else {
+                    palette.well
+                })
+                .hover_fill(palette.surface_hover)
+                .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
+                    app.omnibar.query = rune::TextEdit::new(":");
+                    app.omnibar.selected = 0;
+                })
+                .child(text("Commands").font(tag_style).color(if q_is_cmd {
+                    palette.pill_fg
+                } else {
+                    palette.fg_muted
+                })),
+        )
+        .child(el().grow(1.0).min_w(0.0))
+        .child(chrome::kbd_pill("↵", palette))
+        .child(chrome::kbd_pill("esc", palette));
+
     let mut dialog_col = col()
         .key("omnibar-dialog")
         .role("dialog")
         .w(580.0)
         .max_w(580.0)
-        .max_h(420.0)
+        .max_h(440.0)
         .padding(12.0)
         .gap(8.0)
         .modal_tx(true, |app: &mut SlatApp, _tx: &mut Tx| {
@@ -367,7 +471,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette) -> El {
             app.input_mode = slat_core::InputMode::Normal;
         })
         .on_key(handle_key)
-        .child(input);
+        .child(input)
+        .child(quick_chips);
 
     if has_entries {
         dialog_col = dialog_col.child(chrome::hairline_h(palette));

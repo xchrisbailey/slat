@@ -2,16 +2,18 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{Color, El, Family, Transition, Tx, el, text};
+use rune::{BackdropBlur, Color, El, Family, Transition, Tx, el, text};
+use slat_core::InputMode;
 
 /// Applies a frosted translucent modal surface, continuous corners, specular rim,
 /// multi-layer drop shadows, and a centered scale transition.
 pub fn apply_modal_surface(dialog: El, palette: &ThemePalette) -> El {
+    let blur = BackdropBlur::new(24.0).saturate(palette.backdrop_saturate);
     let mut styled = dialog
         .continuous_corners()
         .radius(14.0)
         .clip_rounded(14.0)
-        .backdrop_blur(24.0)
+        .backdrop_blur(blur)
         .fill(palette.surface_glass)
         .border(1.0, palette.border_elevated)
         .transition(Transition::scale(0.97));
@@ -24,17 +26,27 @@ pub fn apply_modal_surface(dialog: El, palette: &ThemePalette) -> El {
 /// Applies a compact floating surface (e.g. find bar, download toast, pagination pill)
 /// with continuous corners, backdrop blur, elevated border, and multi-layer shadow.
 pub fn apply_floating_surface(panel: El, palette: &ThemePalette, radius: f32) -> El {
+    let blur = BackdropBlur::new(20.0).saturate(palette.backdrop_saturate);
     let mut styled = panel
         .continuous_corners()
         .radius(radius)
         .clip_rounded(radius)
-        .backdrop_blur(20.0)
+        .backdrop_blur(blur)
         .fill(palette.surface_glass)
         .border(1.0, palette.border_elevated);
     for shadow in palette.floating_shadows() {
         styled = styled.box_shadow(shadow);
     }
     styled
+}
+
+/// Returns the user-facing mode label matching the active theme preset's tone.
+pub fn mode_label(mode: InputMode, palette: &ThemePalette) -> &'static str {
+    if palette.friendly_labels {
+        mode.friendly_label()
+    } else {
+        mode.label()
+    }
 }
 
 /// Borderless 24x24 icon close button with subtle hover/press wash and press scale feedback.

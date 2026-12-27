@@ -49,8 +49,18 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
             .continuous_corners()
             .center_y()
             .fill(palette.hint_bg)
-            .border(1.0, palette.hint_fg)
+            .border(1.0, palette.hint_border)
             .box_shadow(badge_shadow);
+        if let Some(glow) = palette.hint_glow {
+            badge = badge.box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 10.0,
+                spread: 0.0,
+                color: glow,
+                inset: false,
+            });
+        }
 
         if !matched.is_empty() {
             badge = badge.child(
