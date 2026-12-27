@@ -263,18 +263,14 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32, win_w:
             .workspace
             .active_space()
             .focused()
-            .and_then(|s| {
-                url::Url::parse(&s.url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-            })
+            .map(|s| chrome::url_host(&s.url))
             .filter(|h| !h.is_empty());
 
         let (prompt_text, shortcut_hint) = if neo_style {
-            ("Search or jump…".to_string(), "⌘K")
+            ("Search or jump…", "⌘K")
         } else {
             (
-                focused_host.unwrap_or_else(|| "Search or enter address".to_string()),
+                focused_host.as_deref().unwrap_or("Search or enter address"),
                 "⌘L",
             )
         };

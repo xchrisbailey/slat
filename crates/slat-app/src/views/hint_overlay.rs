@@ -30,7 +30,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
         .size(surface_w, surface_h)
         .clip_soft(0.0);
 
-    for (entry, matched_len) in session.visible_entries() {
+    for (entry, matched_len) in session.iter_visible() {
         let label = &entry.label;
         let est_w = (label.len() as f32 * 8.0 + 12.0).max(22.0);
         let est_h = 20.0_f32;
@@ -63,18 +63,10 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, focused_rect: SlatRect) -> 
         }
 
         if !matched.is_empty() {
-            badge = badge.child(
-                text(matched.to_string())
-                    .font(hint_style)
-                    .color(palette.hint_matched),
-            );
+            badge = badge.child(text(matched).font(hint_style).color(palette.hint_matched));
         }
         if !rest.is_empty() {
-            badge = badge.child(
-                text(rest.to_string())
-                    .font(hint_style)
-                    .color(palette.hint_fg),
-            );
+            badge = badge.child(text(rest).font(hint_style).color(palette.hint_fg));
         }
         overlay = overlay.child(badge);
     }

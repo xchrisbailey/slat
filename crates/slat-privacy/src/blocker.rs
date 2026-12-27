@@ -2,6 +2,7 @@ use adblock::Engine;
 use adblock::lists::{FilterFormat, FilterSet, ParseOptions};
 use adblock::request::Request;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -294,8 +295,9 @@ impl AdBlocker {
             source_url
         };
 
-        if let Some(host) = extract_normalized_host(effective_source)
-            && self.allowlisted_hosts.contains(&host)
+        if !self.allowlisted_hosts.is_empty()
+            && let Some(host) = extract_normalized_host_cow(effective_source)
+            && self.allowlisted_hosts.contains(host.as_ref())
         {
             return BlockDecision::Allow;
         }
@@ -330,8 +332,9 @@ impl AdBlocker {
         if !shield_enabled {
             return CosmeticResources::default();
         }
-        if let Some(host) = extract_normalized_host(url)
-            && self.allowlisted_hosts.contains(&host)
+        if !self.allowlisted_hosts.is_empty()
+            && let Some(host) = extract_normalized_host_cow(url)
+            && self.allowlisted_hosts.contains(host.as_ref())
         {
             return CosmeticResources::default();
         }
@@ -457,22 +460,79 @@ fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn extract_normalized_host(raw_url: &str) -> Option<String> {
+fn extract_normalized_host_cow(raw_url: &str) -> Option<Cow<'_, str>> {
+    let bytes = raw_url.as_bytes();
+    let scheme_len = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        let parsed = Url::parse(raw_url).ok()?;
+        return parsed.host_str().map(|h| Cow::Owned(normalize_host(h)));
+    };
+
+    let rest = &raw_url[scheme_len..];
+    let rest_bytes = rest.as_bytes();
+    let mut end = rest_bytes.len();
+    let mut colon = None;
+    let mut needs_fallback = false;
+    let mut has_upper = false;
+    for (i, &b) in rest_bytes.iter().enumerate() {
+        match b {
+            b'/' | b'?' | b'#' => {
+                end = i;
+                break;
+            }
+            b':' => {
+                if colon.is_none() {
+                    colon = Some(i);
+                } else {
+                    needs_fallback = true;
+                    break;
+                }
+            }
+            b'@' | b'[' | b']' | b'%' | b'\\' | 0..=0x20 | 0x7f..=u8::MAX => {
+                needs_fallback = true;
+                break;
+            }
+            b'A'..=b'Z' if colon.is_none() => {
+                has_upper = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !needs_fallback {
+        let host_end = colon.unwrap_or(end);
+        let host = &rest[..host_end];
+        if !host.is_empty() && !host.ends_with('.') {
+            if !has_upper {
+                return Some(Cow::Borrowed(host));
+            }
+            return Some(Cow::Owned(host.to_ascii_lowercase()));
+        }
+    }
+
     let parsed = Url::parse(raw_url).ok()?;
-    parsed.host_str().map(normalize_host)
+    parsed.host_str().map(|h| Cow::Owned(normalize_host(h)))
 }
 
 fn build_stylesheet(selectors: &[String]) -> String {
     if selectors.is_empty() {
         return String::new();
     }
-    let mut out = String::new();
+    const SUFFIX: &str = " { display: none !important; }";
+    let cap: usize = selectors
+        .iter()
+        .map(|s| s.len() + SUFFIX.len() + 1)
+        .sum::<usize>();
+    let mut out = String::with_capacity(cap);
     for (idx, selector) in selectors.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str(selector);
-        out.push_str(" { display: none !important; }");
+        out.push_str(SUFFIX);
     }
     out
 }

@@ -190,9 +190,10 @@ wrap_render_handler! {
             };
 
             // SAFETY: `info.shared_texture_io_surface` is non-null and provided live by CEF
-            // during `on_accelerated_paint`.
+            // during `on_accelerated_paint`. `MachSurfacePipe` pushes directly into
+            // `rune::NativeSurface` and wakes Rune's compositor without needing an NDJSON ack.
             #[allow(unsafe_code)]
-            let sent = unsafe {
+            let _ = unsafe {
                 mach_tx.send_surface(
                     self.slat_id,
                     info.shared_texture_io_surface,
@@ -201,12 +202,6 @@ wrap_render_handler! {
                     scale_x100,
                 )
             };
-            if let Ok(frame_id) = sent {
-                (self.emit)(EngineMsg::FrameAck {
-                    slat_id: self.slat_id,
-                    frame_id,
-                });
-            }
         }
     }
 }

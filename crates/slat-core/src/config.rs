@@ -803,12 +803,15 @@ impl KeymapOverrides {
     }
 
     pub fn lookup_bare(&self, key: &str) -> Option<Action> {
+        if self.bare.is_empty() {
+            return None;
+        }
         let name = self.bare.get(key)?;
         Self::action_from_id(name)
     }
 
     pub fn lookup_cmd(&self, key: &str, mods: Modifiers) -> Option<Action> {
-        if !mods.cmd {
+        if !mods.cmd || self.cmd.is_empty() {
             return None;
         }
         let normalized = Self::normalize_cmd_key(key, mods.shift);
@@ -821,6 +824,9 @@ impl KeymapOverrides {
     }
 
     pub fn is_action_rebound(&self, action_id: &str) -> bool {
+        if self.bare.is_empty() && self.cmd.is_empty() {
+            return false;
+        }
         if self.has_override_for(action_id) {
             return true;
         }

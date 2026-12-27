@@ -449,9 +449,12 @@ impl SlatApp {
 
     pub fn flush_persistence(&mut self) {
         if self.dirty {
-            let mut snapshot = self.workspace.clone();
-            let ephemeral: HashSet<SlatId> = self.devtools_by_target.values().copied().collect();
-            if !ephemeral.is_empty() {
+            if self.devtools_by_target.is_empty() {
+                let _ = self.store.save_workspace(&self.workspace);
+            } else {
+                let mut snapshot = self.workspace.clone();
+                let ephemeral: HashSet<SlatId> =
+                    self.devtools_by_target.values().copied().collect();
                 for sp in &mut snapshot.spaces {
                     sp.slats.retain(|s| !ephemeral.contains(&s.id));
                     if let Some(f) = sp.focused_slat
@@ -460,8 +463,8 @@ impl SlatApp {
                         sp.focused_slat = sp.slats.first().map(|s| s.id);
                     }
                 }
+                let _ = self.store.save_workspace(&snapshot);
             }
-            let _ = self.store.save_workspace(&snapshot);
             self.dirty = false;
             self.dirty_since = None;
         }
@@ -498,41 +501,49 @@ impl SlatApp {
         let active_space_id = self.workspace.active_space;
         let (rects, _) = self.active_layout_rects(vw, vh);
 
-        let mut desired: HashMap<SlatId, (bool, f32, f32)> = HashMap::new();
         for rect in rects {
-            let awake = rect.visible || rect.preload;
-            let content_h = (rect.height - SLAT_HEADER_HEIGHT).max(1.0);
-            desired.insert(rect.slat_id, (awake, rect.width.max(1.0), content_h));
-        }
-
-        for space in &self.workspace.spaces {
-            if space.id == active_space_id {
-                continue;
-            }
-            for slat in &space.slats {
-                desired.entry(slat.id).or_insert((
-                    false,
-                    vw.max(1.0),
-                    (vh - SLAT_HEADER_HEIGHT).max(1.0),
-                ));
-            }
-        }
-
-        for (slat_id, (visible, w_pt, h_pt)) in desired {
+            let visible = rect.visible || rect.preload;
+            let w_pt = rect.width.max(1.0);
+            let h_pt = (rect.height - SLAT_HEADER_HEIGHT).max(1.0);
             let key = (
                 visible,
                 w_pt.round().max(1.0) as u32,
                 h_pt.round().max(1.0) as u32,
             );
-            if self.visibility_cache.get(&slat_id) != Some(&key) {
-                self.visibility_cache.insert(slat_id, key);
+            if self.visibility_cache.get(&rect.slat_id) != Some(&key) {
+                self.visibility_cache.insert(rect.slat_id, key);
                 self.engine.send(HostMsg::SetVisibility {
-                    slat_id,
+                    slat_id: rect.slat_id,
                     visible,
                     width_pt: w_pt,
                     height_pt: h_pt,
                     scale,
                 });
+            }
+        }
+
+        let inactive_w = vw.max(1.0);
+        let inactive_h = (vh - SLAT_HEADER_HEIGHT).max(1.0);
+        let inactive_key = (
+            false,
+            inactive_w.round().max(1.0) as u32,
+            inactive_h.round().max(1.0) as u32,
+        );
+        for space in &self.workspace.spaces {
+            if space.id == active_space_id {
+                continue;
+            }
+            for slat in &space.slats {
+                if self.visibility_cache.get(&slat.id) != Some(&inactive_key) {
+                    self.visibility_cache.insert(slat.id, inactive_key);
+                    self.engine.send(HostMsg::SetVisibility {
+                        slat_id: slat.id,
+                        visible: false,
+                        width_pt: inactive_w,
+                        height_pt: inactive_h,
+                        scale,
+                    });
+                }
             }
         }
     }
@@ -1235,9 +1246,12 @@ impl SlatApp {
             return false;
         }
         let now = now_epoch_secs();
+        let mut changed = false;
         for ev in events {
             match ev {
-                EngineMsg::Ready { .. } => {}
+                EngineMsg::Ready { .. }
+                | EngineMsg::SlatCursor { .. }
+                | EngineMsg::FrameAck { .. } => {}
                 EngineMsg::SlatMeta {
                     slat_id,
                     url,
@@ -1246,6 +1260,7 @@ impl SlatApp {
                     can_go_back,
                     can_go_forward,
                 } => {
+                    changed = true;
                     if let Some(slat) = self.workspace.slat_mut(slat_id) {
                         if !url.is_empty() {
                             slat.url = url.clone();
@@ -1264,9 +1279,11 @@ impl SlatApp {
                     }
                 }
                 EngineMsg::SlatOpenRequested { url, .. } => {
+                    changed = true;
                     self.open_slat(&url);
                 }
                 EngineMsg::SlatInputFocus { slat_id, focused } => {
+                    changed = true;
                     let is_focused_slat =
                         self.workspace.active_space().focused_slat == Some(slat_id);
                     if let Some(slat) = self.workspace.slat_mut(slat_id) {
@@ -1286,6 +1303,7 @@ impl SlatApp {
                     slat_id,
                     total_blocked,
                 } => {
+                    changed = true;
                     if let Some(slat) = self.workspace.slat_mut(slat_id) {
                         slat.blocked_count = total_blocked.min(u32::MAX as u64) as u32;
                     }
@@ -1295,6 +1313,7 @@ impl SlatApp {
                     count,
                     active_ordinal,
                 } => {
+                    changed = true;
                     self.find_bar.count = count;
                     self.find_bar.active_ordinal = active_ordinal;
                 }
@@ -1304,6 +1323,7 @@ impl SlatApp {
                     filename,
                     total_bytes,
                 } => {
+                    changed = true;
                     self.downloads.push(DownloadToast {
                         download_id,
                         filename: filename.clone(),
@@ -1332,6 +1352,7 @@ impl SlatApp {
                     received_bytes,
                     total_bytes,
                 } => {
+                    changed = true;
                     if let Some(item) = self
                         .downloads
                         .iter_mut()
@@ -1358,6 +1379,7 @@ impl SlatApp {
                     success,
                     error,
                 } => {
+                    changed = true;
                     if let Some(item) = self
                         .downloads
                         .iter_mut()
@@ -1391,12 +1413,14 @@ impl SlatApp {
                     }
                 }
                 EngineMsg::SlatCrashed { slat_id } => {
+                    changed = true;
                     if let Some(slat) = self.workspace.slat_mut(slat_id) {
                         slat.crashed = true;
                         slat.is_loading = false;
                     }
                 }
                 EngineMsg::HintsScanned { slat_id, hints } => {
+                    changed = true;
                     if self.workspace.active_space().focused_slat == Some(slat_id)
                         && self.input_mode == InputMode::Hint
                     {
@@ -1412,6 +1436,7 @@ impl SlatApp {
                     has_password,
                     is_new_password,
                 } => {
+                    changed = true;
                     self.login_forms.insert(
                         slat_id,
                         LoginFormContext {
@@ -1431,6 +1456,7 @@ impl SlatApp {
                     username,
                     password,
                 } => {
+                    changed = true;
                     self.check_submitted_login(slat_id, origin, url, title, username, password);
                 }
                 EngineMsg::PasskeyCapabilitiesRequested {
@@ -1438,6 +1464,7 @@ impl SlatApp {
                     request_id,
                     origin,
                 } => {
+                    changed = true;
                     let ready = matches!(
                         self.vault_status,
                         VaultStatus::Ready | VaultStatus::Locked { .. }
@@ -1464,6 +1491,7 @@ impl SlatApp {
                     attestation,
                     has_unsupported_extensions,
                 } => {
+                    changed = true;
                     self.handle_passkey_create_request(
                         slat_id,
                         request_id,
@@ -1492,6 +1520,7 @@ impl SlatApp {
                     mediation,
                     has_unsupported_extensions,
                 } => {
+                    changed = true;
                     self.handle_passkey_get_request(
                         slat_id,
                         request_id,
@@ -1508,15 +1537,16 @@ impl SlatApp {
                     slat_id,
                     request_id,
                 } => {
+                    changed = true;
                     self.handle_passkey_cancelled(slat_id, request_id);
                 }
                 EngineMsg::ContextMenuRequested(ctx) => {
+                    changed = true;
                     self.open_context_menu(ctx);
                 }
-                EngineMsg::SlatCursor { .. } | EngineMsg::FrameAck { .. } => {}
             }
         }
-        true
+        changed
     }
 
     fn authoritative_form_context(&self, slat_id: SlatId) -> (String, String) {
@@ -4581,10 +4611,27 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
     let workspace_w = (win_w - rail_left_w).max(1.0);
     let workspace_h = (win_h - rail_top_h).max(1.0);
 
+    let collapsed = state.config.rail_position == RailPosition::Left
+        && (state.config.sidebar_collapsed || win_w < 680.0);
+    let need_layout_rects =
+        !state.overview.open || (state.config.rail_position == RailPosition::Left && !collapsed);
+    let (layout_rects, pagination_pill) = if need_layout_rects {
+        state.active_layout_rects(workspace_w, workspace_h)
+    } else {
+        (Vec::new(), None)
+    };
+
     let main_area = if state.overview.open {
         views::overview::view(state, &palette, workspace_w, workspace_h)
     } else {
-        views::workspace::view(state, &palette, workspace_w, workspace_h)
+        views::workspace::view(
+            state,
+            &palette,
+            &layout_rects,
+            pagination_pill.as_deref(),
+            workspace_w,
+            workspace_h,
+        )
     };
 
     let active_space_idx = state
@@ -4607,30 +4654,26 @@ fn view(state: &SlatApp, cx: &mut Cx<SlatApp>) -> El {
                 win_w,
             ))
             .child(main_area),
-        RailPosition::Left => {
-            let collapsed = state.config.sidebar_collapsed || win_w < 680.0;
-            row()
-                .key("slat-shell")
-                .w_full()
-                .h_full()
-                .fill(palette.bg)
-                .child(views::space_sidebar::view(
-                    state,
-                    &palette,
-                    cx.titlebar_inset(),
-                    collapsed,
-                    workspace_w,
-                    workspace_h,
-                ))
-                .child(
-                    col()
-                        .key("slat-main-slot")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .child(main_area),
-                )
-        }
+        RailPosition::Left => row()
+            .key("slat-shell")
+            .w_full()
+            .h_full()
+            .fill(palette.bg)
+            .child(views::space_sidebar::view(
+                state,
+                &palette,
+                cx.titlebar_inset(),
+                collapsed,
+                &layout_rects,
+            ))
+            .child(
+                col()
+                    .key("slat-main-slot")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .child(main_area),
+            ),
     };
 
     if let Some((top, bottom)) = palette.shell_gradient_for_space(active_space_idx) {
@@ -7238,5 +7281,61 @@ mod tests {
             assert_eq!(loaded.rail_position, RailPosition::Left);
             assert!(loaded.sidebar_collapsed);
         }
+    }
+
+    #[test]
+    fn drain_engine_events_skips_ui_rebuild_for_frame_ack_and_cursor() {
+        let rt_tokio = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open_in_memory().unwrap();
+        let engine = MockEngineHost::new();
+        let incoming = engine.incoming_handle();
+        let deadbolt: Arc<dyn DeadboltBackend> =
+            Arc::new(MockDeadboltBackend::new(VaultStatus::Ready));
+        let mut app = SlatApp::with_backends(
+            rt_tokio,
+            Config::default(),
+            store,
+            Box::new(engine),
+            deadbolt,
+        );
+        // Drain initial CreateSlat metadata events.
+        let _ = app.drain_engine_events();
+        let sid = app.workspace.active_space().focused_slat.unwrap();
+
+        {
+            let mut q = incoming.lock().unwrap();
+            q.push_back(EngineMsg::Ready { version: 2 });
+            q.push_back(EngineMsg::FrameAck {
+                slat_id: sid,
+                frame_id: 42,
+            });
+            q.push_back(EngineMsg::SlatCursor {
+                slat_id: sid,
+                cursor: slat_ipc::CursorKind::Hand,
+            });
+        }
+        assert!(
+            !app.drain_engine_events(),
+            "no-op engine messages must not trigger UI rebuilds"
+        );
+
+        incoming
+            .lock()
+            .unwrap()
+            .push_back(EngineMsg::SlatBlockedCount {
+                slat_id: sid,
+                total_blocked: 7,
+            });
+        assert!(
+            app.drain_engine_events(),
+            "state-mutating engine messages must trigger UI rebuilds"
+        );
+        assert_eq!(app.workspace.slat(sid).unwrap().1.blocked_count, 7);
     }
 }

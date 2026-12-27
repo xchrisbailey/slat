@@ -28,16 +28,14 @@ pub fn overview_grid_bounds(workspace_w: f32, workspace_h: f32) -> (f32, f32) {
     (grid_vw, grid_vh)
 }
 
-fn hint_badge(label: &str, matched_len: usize, palette: &ThemePalette, active: bool) -> El {
-    let hint_style = palette.text_style(10.5, 700.0, Family::Mono);
-    let badge_shadow = Shadow {
-        x: 0.0,
-        y: 1.0,
-        blur: 3.0,
-        spread: 0.0,
-        color: oklcha(0.0, 0.0, 0.0, 0.22),
-        inset: false,
-    };
+fn hint_badge(
+    label: &str,
+    matched_len: usize,
+    palette: &ThemePalette,
+    hint_style: rune::TextStyle,
+    badge_shadow: Shadow,
+    active: bool,
+) -> El {
     let split = matched_len.min(label.len());
     let (matched, rest) = label.split_at(split);
 
@@ -64,14 +62,10 @@ fn hint_badge(label: &str, matched_len: usize, palette: &ThemePalette, active: b
         .box_shadow(badge_shadow);
 
     if !matched.is_empty() {
-        badge = badge.child(
-            text(matched.to_string())
-                .font(hint_style)
-                .color(palette.hint_matched),
-        );
+        badge = badge.child(text(matched).font(hint_style).color(palette.hint_matched));
     }
     if !rest.is_empty() {
-        badge = badge.child(text(rest.to_string()).font(hint_style).color(if active {
+        badge = badge.child(text(rest).font(hint_style).color(if active {
             palette.hint_fg
         } else {
             palette.fg_subtle
@@ -323,21 +317,35 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     }),
             );
 
+        let hint_style = palette.text_style(10.5, 700.0, Family::Mono);
+        let badge_shadow = Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 3.0,
+            spread: 0.0,
+            color: oklcha(0.0, 0.0, 0.0, 0.22),
+            inset: false,
+        };
+        let focused_shadow = palette.slat_shadow(true);
+        let unfocused_shadow = palette.slat_shadow(false);
+
         for (idx, card) in layout.cards.into_iter().enumerate() {
-            let Some(slat) = space.slats.iter().find(|s| s.id == card.slat_id) else {
+            let Some(slat) = space
+                .slats
+                .get(idx)
+                .filter(|s| s.id == card.slat_id)
+                .or_else(|| space.slats.iter().find(|s| s.id == card.slat_id))
+            else {
                 continue;
             };
             let sid = slat.id;
-            let host = url::Url::parse(&slat.url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default();
+            let host = chrome::url_host(&slat.url);
             let is_https = slat.url.starts_with("https://");
             let is_devtools = state.devtools_target_for(sid).is_some();
             let title_text = if slat.title.is_empty() {
-                slat.url.clone()
+                slat.url.as_str()
             } else {
-                slat.title.clone()
+                slat.title.as_str()
             };
             let is_selected = idx == state.overview.selected_index;
 
@@ -345,7 +353,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                 .overview
                 .session
                 .as_ref()
-                .and_then(|s| s.entry_for(sid))
+                .and_then(|s| s.entry_at(idx, sid))
                 .map(|(entry, m, ml)| (entry.label.as_str(), m, ml))
                 .unwrap_or(("", true, 0));
 
@@ -379,6 +387,8 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     label,
                     matched_len,
                     palette,
+                    hint_style,
+                    badge_shadow,
                     matches_prefix,
                 ));
             }
@@ -391,7 +401,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                     .center_y()
                     .clip_x()
                     .child(
-                        text(title_text.clone())
+                        text(title_text)
                             .font(card_title_style)
                             .color(if is_selected || card.focused {
                                 palette.fg
@@ -408,7 +418,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                             .clip_x()
                             .child(text("·").font(card_title_style).color(palette.fg_subtle))
                             .child(
-                                text(host.clone())
+                                text(host.as_ref())
                                     .font(card_host_style)
                                     .color(palette.fg_subtle)
                                     .truncate(),
@@ -451,7 +461,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                 .child(header_left_group)
                 .child(close_btn);
 
-            let preview = card_preview_body(state, slat, &host, &title_text, palette, sid);
+            let preview = card_preview_body(state, slat, &host, title_text, palette, sid);
 
             let border_color = if is_selected {
                 palette.accent
@@ -473,7 +483,11 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                 .clip_rounded(radius)
                 .fill(palette.surface)
                 .border(border_w, border_color)
-                .box_shadow(palette.slat_shadow(card.focused || is_selected))
+                .box_shadow(if card.focused || is_selected {
+                    focused_shadow
+                } else {
+                    unfocused_shadow
+                })
                 .child(card_header)
                 .child(preview);
 

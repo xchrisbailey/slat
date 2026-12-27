@@ -4,6 +4,7 @@ use crate::bridge::{BridgeState, MsgSink, install_isolated_world_for_frame};
 use cef::*;
 use slat_ipc::{EngineMsg, SlatId};
 use slat_privacy::{AdBlocker, BlockDecision, HttpsFirstPolicy, ResourceType, SEC_GPC_HEADER};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ pub enum BrowseDecision {
 pub enum ResourceDecision {
     Allow {
         gpc_header: (&'static str, &'static str),
+        shield_enabled: bool,
     },
     Block {
         total_blocked: u64,
@@ -66,17 +68,22 @@ impl RequestPolicyEngine {
     }
 
     pub fn is_shield_enabled_for_url(&self, raw_url: &str) -> bool {
-        let Ok(parsed) = url::Url::parse(raw_url) else {
+        if self.disabled_shield_hosts.is_empty() {
+            return true;
+        }
+        let Some(host_lower) = extract_lower_host_cow(raw_url) else {
             return true;
         };
-        let Some(host) = parsed.host_str() else {
-            return true;
-        };
-        let host_lower = host.to_ascii_lowercase();
-        !self
-            .disabled_shield_hosts
-            .iter()
-            .any(|entry| host_lower == *entry || host_lower.ends_with(&format!(".{entry}")))
+        let host_str = host_lower.as_ref();
+        if self.disabled_shield_hosts.contains(host_str) {
+            return false;
+        }
+        for (idx, b) in host_str.bytes().enumerate() {
+            if b == b'.' && self.disabled_shield_hosts.contains(&host_str[idx + 1..]) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn disabled_shield_hosts_csv(&self) -> String {
@@ -128,6 +135,7 @@ impl RequestPolicyEngine {
         {
             BlockDecision::Allow => ResourceDecision::Allow {
                 gpc_header: SEC_GPC_HEADER,
+                shield_enabled,
             },
             BlockDecision::Block { .. } => {
                 let count = self.blocked_counts.entry(slat_id).or_insert(0);
@@ -216,6 +224,67 @@ pub fn map_cef_resource_type(rt: cef::ResourceType) -> ResourceType {
     }
 }
 
+fn extract_lower_host_cow(raw_url: &str) -> Option<Cow<'_, str>> {
+    let bytes = raw_url.as_bytes();
+    let scheme_len = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        let parsed = url::Url::parse(raw_url).ok()?;
+        return parsed
+            .host_str()
+            .map(|h| Cow::Owned(h.to_ascii_lowercase()));
+    };
+
+    let rest = &raw_url[scheme_len..];
+    let rest_bytes = rest.as_bytes();
+    let mut end = rest_bytes.len();
+    let mut colon = None;
+    let mut needs_fallback = false;
+    let mut has_upper = false;
+    for (i, &b) in rest_bytes.iter().enumerate() {
+        match b {
+            b'/' | b'?' | b'#' => {
+                end = i;
+                break;
+            }
+            b':' => {
+                if colon.is_none() {
+                    colon = Some(i);
+                } else {
+                    needs_fallback = true;
+                    break;
+                }
+            }
+            b'@' | b'[' | b']' | b'%' | b'\\' | 0..=0x20 | 0x7f..=u8::MAX => {
+                needs_fallback = true;
+                break;
+            }
+            b'A'..=b'Z' if colon.is_none() => {
+                has_upper = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !needs_fallback {
+        let host = &rest[..colon.unwrap_or(end)];
+        if !host.is_empty() {
+            return Some(if has_upper {
+                Cow::Owned(host.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(host)
+            });
+        }
+    }
+
+    let parsed = url::Url::parse(raw_url).ok()?;
+    parsed
+        .host_str()
+        .map(|h| Cow::Owned(h.to_ascii_lowercase()))
+}
+
 wrap_resource_request_handler! {
     pub struct SlatResourceRequestHandler {
         pub slat_id: SlatId,
@@ -247,12 +316,10 @@ wrap_resource_request_handler! {
             };
 
             match decision {
-                ResourceDecision::Allow { gpc_header } => {
-                    let shield_enabled = self
-                        .policy
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_shield_enabled_for_url(&source_url);
+                ResourceDecision::Allow {
+                    gpc_header,
+                    shield_enabled,
+                } => {
                     if shield_enabled {
                         let ref_url = CefString::from(&request.referrer_url()).to_string();
                         if let Some(hardened) = slat_privacy::hardened_referrer(&url, &ref_url) {
@@ -287,6 +354,7 @@ wrap_request_handler! {
         pub slat_id: SlatId,
         pub policy: Arc<Mutex<RequestPolicyEngine>>,
         pub emit: MsgSink,
+        pub resource_handler: ResourceRequestHandler,
     }
 
     impl RequestHandler {
@@ -331,11 +399,7 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            Some(SlatResourceRequestHandler::new(
-                self.slat_id,
-                Arc::clone(&self.policy),
-                Arc::clone(&self.emit),
-            ))
+            Some(self.resource_handler.clone())
         }
 
         fn on_render_process_terminated(
@@ -525,7 +589,8 @@ mod tests {
                 ResourceType::Script
             ),
             ResourceDecision::Allow {
-                gpc_header: ("Sec-GPC", "1")
+                gpc_header: ("Sec-GPC", "1"),
+                shield_enabled: true,
             }
         );
 
@@ -539,7 +604,8 @@ mod tests {
                 ResourceType::Script
             ),
             ResourceDecision::Allow {
-                gpc_header: ("Sec-GPC", "1")
+                gpc_header: ("Sec-GPC", "1"),
+                shield_enabled: false,
             }
         );
 
@@ -570,5 +636,18 @@ mod tests {
                 url: "https://docs.rs/slat".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn shield_host_matching_respects_subdomain_boundaries() {
+        let mut engine = RequestPolicyEngine::new(AdBlocker::with_baseline());
+        assert!(engine.is_shield_enabled_for_url("https://example.org/page"));
+
+        engine.set_site_shield("example.org", false);
+        assert!(!engine.is_shield_enabled_for_url("https://example.org/page"));
+        assert!(!engine.is_shield_enabled_for_url("HTTPS://SUB.Example.ORG:8443/a"));
+        assert!(!engine.is_shield_enabled_for_url("https://a.b.example.org/"));
+        assert!(engine.is_shield_enabled_for_url("https://notexample.org/"));
+        assert!(engine.is_shield_enabled_for_url("about:blank"));
     }
 }

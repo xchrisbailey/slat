@@ -12,8 +12,14 @@ use slat_core::{Action, InputMode, LayoutMode, SlatId, SlatRect};
 use slat_ipc::HostMsg;
 use slat_ipc::protocol::{MouseButton, PointerEventKind};
 
-pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
-    let (rects, pagination_pill) = state.active_layout_rects(vw, vh);
+pub fn view(
+    state: &SlatApp,
+    palette: &ThemePalette,
+    rects: &[SlatRect],
+    pagination_pill: Option<&str>,
+    vw: f32,
+    vh: f32,
+) -> El {
     let space = state.workspace.active_space();
     let title_style = palette.text_style(12.0, 500.0, Family::Sans);
     let compact_style = palette.text_style(11.0, 500.0, Family::Sans);
@@ -42,23 +48,28 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
         });
 
     let mut focused_rect_for_hints = None;
-    for rect in rects.into_iter().filter(|r| r.visible) {
+    for (idx, &rect) in rects.iter().enumerate() {
+        if !rect.visible {
+            continue;
+        }
         if rect.focused {
             focused_rect_for_hints = Some(rect);
         }
-        let Some(slat) = space.slats.iter().find(|s| s.id == rect.slat_id) else {
+        let Some(slat) = space
+            .slats
+            .get(idx)
+            .filter(|s| s.id == rect.slat_id)
+            .or_else(|| space.slats.iter().find(|s| s.id == rect.slat_id))
+        else {
             continue;
         };
         let sid = slat.id;
-        let host = url::Url::parse(&slat.url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default();
+        let host = chrome::url_host(&slat.url);
         let is_https = slat.url.starts_with("https://");
         let title_text = if slat.title.is_empty() {
-            slat.url.clone()
+            slat.url.as_str()
         } else {
-            slat.title.clone()
+            slat.title.as_str()
         };
 
         let is_devtools = state.devtools_target_for(sid).is_some();
@@ -134,7 +145,7 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, vw: f32, vh: f32) -> El {
                             .clip_x()
                             .child(text("·").font(title_style).color(palette.fg_subtle))
                             .child(
-                                text(host)
+                                text(host.as_ref())
                                     .font(badge_style)
                                     .color(palette.fg_subtle)
                                     .truncate(),

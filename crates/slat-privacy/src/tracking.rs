@@ -185,15 +185,114 @@ pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
     Some(out)
 }
 
-/// Applies strict-origin cross-origin referrer hardening and HTTPS->HTTP downgrade clearing.
-///
-/// Returns `Some(updated_referrer)` only when the outgoing `referrer_url` must be replaced (with
-/// `""` meaning clear completely). Returns `None` for same-origin requests or empty referrers.
-pub fn hardened_referrer(request_url: &str, referrer_url: &str) -> Option<String> {
-    let trimmed = referrer_url.trim();
-    if trimmed.is_empty() {
+struct FastHttpOrigin<'a> {
+    is_https: bool,
+    scheme_is_lower: bool,
+    host: &'a str,
+    host_has_upper: bool,
+    port: Option<u16>,
+    auth_end: usize,
+}
+
+/// Zero-allocation fast-path parser for canonical ASCII `http://` / `https://` DNS origins.
+/// Returns `None` for any edge case (non-HTTP(S), IPv4/IPv6, userinfo, percent-escapes,
+/// non-ASCII, default/leading-zero ports, or unusual syntax) so the caller falls back to `url::Url`.
+fn parse_fast_http_origin(raw: &str) -> Option<FastHttpOrigin<'_>> {
+    let bytes = raw.as_bytes();
+    let (is_https, scheme_len, scheme_is_lower) =
+        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+            (true, 8, &bytes[..8] == b"https://")
+        } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+            (false, 7, &bytes[..7] == b"http://")
+        } else {
+            return None;
+        };
+
+    let mut auth_end = bytes.len();
+    let mut colon_pos: Option<usize> = None;
+    let mut host_has_upper = false;
+    let mut last_dot: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate().skip(scheme_len) {
+        match b {
+            b'/' | b'?' | b'#' => {
+                auth_end = i;
+                break;
+            }
+            b':' => {
+                if colon_pos.is_some() {
+                    return None;
+                }
+                colon_pos = Some(i);
+            }
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => {}
+            b'A'..=b'Z' => {
+                if colon_pos.is_none() {
+                    host_has_upper = true;
+                } else {
+                    return None;
+                }
+            }
+            b'.' => {
+                if colon_pos.is_some() {
+                    return None;
+                }
+                last_dot = Some(i);
+            }
+            _ => return None,
+        }
+    }
+
+    let host_end = colon_pos.unwrap_or(auth_end);
+    if host_end <= scheme_len {
         return None;
     }
+    let host = &raw[scheme_len..host_end];
+    // Defer IPv4 (or numeric last-label) & trailing-dot edge cases to WHATWG `url::Url`.
+    let last_label_start = match last_dot {
+        Some(dot) if dot + 1 < host_end => dot + 1,
+        Some(_) => return None,
+        None => scheme_len,
+    };
+    if !bytes[last_label_start].is_ascii_alphabetic() {
+        return None;
+    }
+
+    let port = if let Some(cpos) = colon_pos {
+        let port_bytes = &bytes[cpos + 1..auth_end];
+        if port_bytes.is_empty() || port_bytes[0] == b'0' || port_bytes.len() > 5 {
+            return None;
+        }
+        let mut p: u32 = 0;
+        for &b in port_bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            p = p * 10 + u32::from(b - b'0');
+        }
+        if p > u32::from(u16::MAX) {
+            return None;
+        }
+        let p = p as u16;
+        if (is_https && p == 443) || (!is_https && p == 80) {
+            return None;
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    Some(FastHttpOrigin {
+        is_https,
+        scheme_is_lower,
+        host,
+        host_has_upper,
+        port,
+        auth_end,
+    })
+}
+
+fn hardened_referrer_url_fallback(request_url: &str, trimmed: &str) -> Option<String> {
     let Ok(req) = Url::parse(request_url) else {
         return Some(String::new());
     };
@@ -225,6 +324,57 @@ pub fn hardened_referrer(request_url: &str, referrer_url: &str) -> Option<String
     } else {
         Some(origin_ref)
     }
+}
+
+/// Applies strict-origin cross-origin referrer hardening and HTTPS->HTTP downgrade clearing.
+///
+/// Returns `Some(updated_referrer)` only when the outgoing `referrer_url` must be replaced (with
+/// `""` meaning clear completely). Returns `None` for same-origin requests or empty referrers.
+pub fn hardened_referrer(request_url: &str, referrer_url: &str) -> Option<String> {
+    let trimmed = referrer_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let (Some(req), Some(ref_o)) = (
+        parse_fast_http_origin(request_url),
+        parse_fast_http_origin(trimmed),
+    ) {
+        if ref_o.is_https && !req.is_https {
+            return Some(String::new());
+        }
+        if ref_o.is_https == req.is_https
+            && ref_o.port == req.port
+            && ref_o.host.eq_ignore_ascii_case(req.host)
+        {
+            return None;
+        }
+        if ref_o.scheme_is_lower && !ref_o.host_has_upper && &trimmed[ref_o.auth_end..] == "/" {
+            return None;
+        }
+        let scheme = if ref_o.is_https {
+            "https://"
+        } else {
+            "http://"
+        };
+        let mut out = String::with_capacity(scheme.len() + ref_o.host.len() + 7);
+        out.push_str(scheme);
+        if ref_o.host_has_upper {
+            for b in ref_o.host.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            out.push_str(ref_o.host);
+        }
+        if let Some(port) = ref_o.port {
+            use std::fmt::Write as _;
+            let _ = write!(out, ":{port}");
+        }
+        out.push('/');
+        return if out == trimmed { None } else { Some(out) };
+    }
+
+    hardened_referrer_url_fallback(request_url, trimmed)
 }
 
 #[cfg(test)]
@@ -357,6 +507,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn pbt_hardened_referrer_fast_path_matches_url_reference() {
+        let scheme = pbt_gen::one_of([
+            pbt_gen::constant("https"),
+            pbt_gen::constant("http"),
+            pbt_gen::constant("HTTPS"),
+            pbt_gen::constant("HTTP"),
+            pbt_gen::constant("about"),
+        ]);
+        let host = pbt_gen::one_of([
+            pbt_gen::constant("example.com"),
+            pbt_gen::constant("Example.COM"),
+            pbt_gen::constant("cdn.assets.net"),
+            pbt_gen::constant("127.0.0.1"),
+            pbt_gen::constant("[::1]"),
+            pbt_gen::constant("localhost"),
+        ]);
+        let port = pbt_gen::one_of([
+            pbt_gen::constant(""),
+            pbt_gen::constant(":80"),
+            pbt_gen::constant(":443"),
+            pbt_gen::constant(":8080"),
+            pbt_gen::constant(":08080"),
+        ]);
+        let path = pbt_gen::one_of([
+            pbt_gen::constant(""),
+            pbt_gen::constant("/"),
+            pbt_gen::constant("/a/b?q=1#top"),
+            pbt_gen::constant("/static/app.js"),
+        ]);
+        let url_gen = pbt_gen::tuple((scheme, host, port, path)).map(|(s, h, p, path)| {
+            if s == "about" {
+                "about:blank".to_string()
+            } else {
+                format!("{s}://{h}{p}{path}")
+            }
+        });
+
+        property(
+            pbt_gen::tuple((url_gen.clone(), url_gen)),
+            |_cx, (req, refr)| {
+                let actual = hardened_referrer(&req, &refr);
+                let expected = hardened_referrer_url_fallback(&req, refr.trim());
+                prop_assert_eq!(actual, expected);
+            },
+        )
+        .check();
     }
 
     #[test]
