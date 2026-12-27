@@ -19,6 +19,7 @@ use slat_engine::render::{
 };
 use slat_engine::request::{
     RequestPolicyEngine, SlatLifeSpanHandler, SlatLoadHandler, SlatRequestHandler,
+    SlatResourceRequestHandler,
 };
 use slat_ipc::protocol::{
     KeyEventKind, MouseButton, PROTOCOL_VERSION, PointerEventKind, ScrollEdge,
@@ -1182,6 +1183,11 @@ impl EngineRuntime {
                 slat_id,
                 Arc::clone(&self.policy),
                 Arc::clone(&self.emit),
+                SlatResourceRequestHandler::new(
+                    slat_id,
+                    Arc::clone(&self.policy),
+                    Arc::clone(&self.emit),
+                ),
             ),
             life_span_handler: SlatLifeSpanHandler::new(
                 slat_id,
@@ -1251,8 +1257,11 @@ impl EngineRuntime {
     }
 }
 
-fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc::Sender<EngineMsg> {
-    let (out_tx, out_rx) = mpsc::channel::<EngineMsg>();
+fn spawn_ipc_thread(
+    socket_path: PathBuf,
+    in_tx: mpsc::Sender<HostMsg>,
+) -> tokio::sync::mpsc::UnboundedSender<EngineMsg> {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<EngineMsg>();
     std::thread::Builder::new()
         .name("slat-engine-ipc".to_string())
         .spawn(move || {
@@ -1270,10 +1279,9 @@ fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc:
                     return;
                 };
 
-                let writer_task = tokio::task::spawn_blocking(move || {
-                    let handle = tokio::runtime::Handle::current();
-                    while let Ok(msg) = out_rx.recv() {
-                        if handle.block_on(writer.send(&msg)).is_err() {
+                let writer_task = tokio::spawn(async move {
+                    while let Some(msg) = out_rx.recv().await {
+                        if writer.send(&msg).await.is_err() {
                             break;
                         }
                     }
@@ -1299,6 +1307,7 @@ fn spawn_ipc_thread(socket_path: PathBuf, in_tx: mpsc::Sender<HostMsg>) -> mpsc:
                     }
                 }
 
+                writer_task.abort();
                 let _ = writer_task.await;
             });
         })
@@ -1314,7 +1323,10 @@ fn url_matches_host(raw_url: &str, target_host: &str) -> bool {
         return false;
     };
     let lower = host.to_ascii_lowercase();
-    lower == target_host || lower.ends_with(&format!(".{target_host}"))
+    lower == target_host
+        || (lower.len() > target_host.len()
+            && lower.ends_with(target_host)
+            && lower.as_bytes()[lower.len() - target_host.len() - 1] == b'.')
 }
 
 fn generate_session_farble_seed() -> String {
