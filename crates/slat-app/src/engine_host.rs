@@ -465,8 +465,13 @@ impl RealEngineHost {
                                     {
                                         st.url = url.clone();
                                     }
+                                    let should_wake = !matches!(
+                                        msg,
+                                        EngineMsg::FrameAck { .. } | EngineMsg::SlatCursor { .. }
+                                    );
                                     let _ = in_tx.send(msg);
-                                    if let Ok(guard) = waker_clone.lock()
+                                    if should_wake
+                                        && let Ok(guard) = waker_clone.lock()
                                         && let Some(ref w) = *guard
                                     {
                                         w();

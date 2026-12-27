@@ -5,6 +5,21 @@
 
 use rune::{Color, ColorScheme, Family, Shadow, SystemMaterial, TextStyle, oklch, oklcha};
 use slat_core::{AccentColor, CornerRadius, ThemeMode, ThemePreset, UiFontSize};
+use std::cell::Cell;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThemeCacheKey {
+    preset: ThemePreset,
+    mode: ThemeMode,
+    accent: AccentColor,
+    font_size: UiFontSize,
+    corner_radius: CornerRadius,
+    system_dark: bool,
+}
+
+thread_local! {
+    static THEME_PALETTE_CACHE: Cell<Option<(ThemeCacheKey, ThemePalette)>> = const { Cell::new(None) };
+}
 
 /// Visual focus indicator treatment for the active Slat card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,8 +393,21 @@ impl ThemePalette {
         corner_radius: CornerRadius,
         system_dark: bool,
     ) -> Self {
+        let key = ThemeCacheKey {
+            preset,
+            mode,
+            accent,
+            font_size,
+            corner_radius,
+            system_dark,
+        };
+        if let Some(cached) =
+            THEME_PALETTE_CACHE.with(|c| c.get().and_then(|(k, v)| (k == key).then_some(v)))
+        {
+            return cached;
+        }
         let dark = preset.resolve_dark(mode, system_dark);
-        match preset {
+        let palette = match preset {
             ThemePreset::Classic => Self::classic(dark, accent, font_size, corner_radius),
             ThemePreset::NeoTokyo => Self::neo_tokyo(dark, accent, font_size, corner_radius),
             ThemePreset::MacOsGlass => Self::macos_glass(dark, accent, font_size, corner_radius),
@@ -387,7 +415,9 @@ impl ThemePalette {
             ThemePreset::SpatialAurora => {
                 Self::spatial_aurora(dark, accent, font_size, corner_radius)
             }
-        }
+        };
+        THEME_PALETTE_CACHE.with(|c| c.set(Some((key, palette))));
+        palette
     }
 
     fn classic(

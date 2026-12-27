@@ -8,17 +8,10 @@ use crate::views::chrome;
 use crate::views::settings_panel::SettingsTab;
 use crate::views::space_rail::{layout_glyph, overview_glyph};
 use rune::{Color, El, Family, PointerEvent, ScrollSpec, Tx, col, el, row, text};
-use slat_core::{Action, InputMode, LayoutMode, SlatId};
+use slat_core::{Action, InputMode, LayoutMode, SlatRect};
 use slat_deadbolt::VaultStatus;
 
-fn host_of(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn slat_monogram(title: &str, host: &str) -> String {
+fn slat_monogram(title: &str, host: &str) -> char {
     let source = if !title.trim().is_empty() {
         title.trim()
     } else if !host.is_empty() {
@@ -29,8 +22,8 @@ fn slat_monogram(title: &str, host: &str) -> String {
     source
         .chars()
         .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "S".to_string())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('S')
 }
 
 pub fn view(
@@ -38,8 +31,7 @@ pub fn view(
     palette: &ThemePalette,
     titlebar_inset: f32,
     collapsed: bool,
-    workspace_w: f32,
-    workspace_h: f32,
+    rects: &[SlatRect],
 ) -> El {
     if collapsed {
         return collapsed_view(state, palette, titlebar_inset);
@@ -49,13 +41,6 @@ pub fn view(
     let compact_style = palette.text_style(11.0, 500.0, Family::Sans);
     let badge_style = palette.text_style(10.0, 600.0, Family::Mono);
     let section_style = palette.text_style(10.0, 600.0, Family::Sans);
-
-    let (rects, _) = state.active_layout_rects(workspace_w, workspace_h);
-    let visible_ids: Vec<SlatId> = rects
-        .iter()
-        .filter(|r| r.visible)
-        .map(|r| r.slat_id)
-        .collect();
 
     // Top header band reserving space for macOS traffic lights when present.
     let top_left_pad = if titlebar_inset > 0.0 {
@@ -292,18 +277,23 @@ pub fn view(
     for (idx, slat) in active_space.slats.iter().enumerate() {
         let sid = slat.id;
         let focused = active_space.focused_slat == Some(sid);
-        let in_view = visible_ids.contains(&sid);
-        let host = host_of(&slat.url);
+        let in_view = rects
+            .get(idx)
+            .filter(|r| r.slat_id == sid)
+            .map(|r| r.visible)
+            .unwrap_or_else(|| rects.iter().any(|r| r.slat_id == sid && r.visible));
+        let host = chrome::url_host(&slat.url);
         let title = if slat.title.is_empty() {
             if host.is_empty() {
-                slat.url.clone()
+                slat.url.as_str()
             } else {
-                host.clone()
+                host.as_ref()
             }
         } else {
-            slat.title.clone()
+            slat.title.as_str()
         };
-        let mono = slat_monogram(&slat.title, &host);
+        let mut mono_buf = [0u8; 4];
+        let mono_str = slat_monogram(&slat.title, &host).encode_utf8(&mut mono_buf);
         let badge_tint = palette.space_dot_color(idx);
 
         let bracket = el()
@@ -326,7 +316,7 @@ pub fn view(
             .center()
             .shrink_by(0.0)
             .fill(if focused { badge_tint } else { palette.well })
-            .child(text(mono).font(badge_style).color(if focused {
+            .child(text(&*mono_str).font(badge_style).color(if focused {
                 palette.accent_fg
             } else {
                 palette.fg_muted
@@ -346,7 +336,7 @@ pub fn view(
         );
         if !host.is_empty() {
             text_col = text_col.child(
-                text(host)
+                text(host.as_ref())
                     .font(badge_style)
                     .color(palette.fg_subtle)
                     .truncate(),

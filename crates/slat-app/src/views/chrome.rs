@@ -4,6 +4,72 @@ use crate::state::SlatApp;
 use crate::theme::ThemePalette;
 use rune::{BackdropBlur, Color, El, Family, Transition, Tx, el, text};
 use slat_core::InputMode;
+use std::borrow::Cow;
+
+/// Fast-path host extractor for display in chrome headers, sidebars, and overview cards.
+/// Avoids full WHATWG `url::Url::parse` and heap allocation for standard ASCII `http(s)://` URLs.
+pub fn url_host(raw_url: &str) -> Cow<'_, str> {
+    let bytes = raw_url.as_bytes();
+    let scheme_len = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return url::Url::parse(raw_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(""));
+    };
+
+    let rest = &raw_url[scheme_len..];
+    let rest_bytes = rest.as_bytes();
+    let mut end = rest_bytes.len();
+    let mut colon = None;
+    let mut needs_fallback = false;
+    let mut has_upper = false;
+    for (i, &b) in rest_bytes.iter().enumerate() {
+        match b {
+            b'/' | b'?' | b'#' => {
+                end = i;
+                break;
+            }
+            b':' => {
+                if colon.is_none() {
+                    colon = Some(i);
+                } else {
+                    needs_fallback = true;
+                    break;
+                }
+            }
+            b'@' | b'[' | b']' | b'%' | b'\\' | 0..=0x20 | 0x7f..=u8::MAX => {
+                needs_fallback = true;
+                break;
+            }
+            b'A'..=b'Z' if colon.is_none() => {
+                has_upper = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !needs_fallback {
+        let host = &rest[..colon.unwrap_or(end)];
+        if !host.is_empty() {
+            return if has_upper {
+                Cow::Owned(host.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(host)
+            };
+        }
+    }
+
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(""))
+}
 
 /// Applies a frosted translucent modal surface, continuous corners, specular rim,
 /// multi-layer drop shadows, and a centered scale transition.
@@ -110,4 +176,32 @@ pub fn kbd_pill(label: &str, palette: &ThemePalette) -> El {
                 .font(kbd_style)
                 .color(palette.fg_muted),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_host_fast_path_matches_url_parse() {
+        let cases = [
+            "https://example.com/path?a=1#frag",
+            "HTTPS://Docs.Example.ORG:8443/reference",
+            "http://localhost:3000/dashboard",
+            "http://127.0.0.1:8080/health",
+            "http://[::1]:5173/",
+            "https://user:pass@example.com/secret",
+            "about:blank",
+            "devtools://inspector",
+            "not a url",
+            "",
+        ];
+        for raw in cases {
+            let expected = url::Url::parse(raw)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            assert_eq!(url_host(raw).as_ref(), expected, "mismatch for {raw:?}");
+        }
+    }
 }
