@@ -36,10 +36,11 @@ fi
 
 if [[ "$VERIFY_BUGS" -eq 1 ]]; then
   if [[ -f "$BLOOD_DIR/pkg/slat_verify/src/planted_bugs.blood" || -f "$BLOOD_DIR/pkg/slat_verify/planted_bugs.blood" ]]; then
-    echo "==> blood run slat_verify.verify_bugs"
-    blood run slat_verify.verify_bugs
+    echo "==> blood run slat_verify.main (verify_bugs)"
+    blood run slat_verify.main
   else
-    echo "note: slat_verify planted-bug suite not yet implemented (Phase 7)"
+    echo "error: slat_verify planted-bug suite not found" >&2
+    exit 1
   fi
   exit 0
 fi
@@ -52,6 +53,9 @@ blood lint
 
 echo "==> blood test"
 blood test
+
+echo "==> blood test slat_verify --seeds 100"
+blood test slat_verify --seeds 100
 
 if [[ -f "$BLOOD_DIR/pkg/slat_app/src/smoke.blood" || -f "$BLOOD_DIR/pkg/slat_app/smoke.blood" ]]; then
   echo "==> blood run slat_app.main -- --smoke"

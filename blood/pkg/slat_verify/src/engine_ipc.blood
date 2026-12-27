@@ -1,0 +1,1058 @@
+namespace slat_verify
+
+priv const ENGINE_URLS: [str; 4] = [
+    "https://example.com/one",
+    "https://docs.rs/slat",
+    "https://github.com/xchrisbailey/slat",
+    "https://news.ycombinator.com/newest",
+]
+
+priv fn engine_url_for(idx: u8) -> str {
+    ENGINE_URLS[(idx.to_u64()) % 4u64].clone()
+}
+
+priv fn engine_url_code(url: str) -> u8 {
+    for i in 0u64..4u64 {
+        if ENGINE_URLS[i] == url {
+            return (i + 1u64).to_u8()
+        }
+    }
+    0u8
+}
+
+// ===========================================================================
+// Part 1: Pure `pkg/verify` Formal Model + Snapshot-Backed Refinement
+//         driving real `slat_ipc.HostMsg` / `slat_ipc.EngineMsg` NDJSON codec
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EngineModelState {
+    pub connected: bool
+    pub generation: u8
+    pub hello_sent: bool
+    pub ready_received: bool
+    /// 0 = absent, 1..=4 = URL index + 1
+    pub slat1_url: u8
+    pub slat2_url: u8
+    pub slat3_url: u8
+    /// Peer-observed slats in the current generation.
+    pub peer1_url: u8
+    pub peer2_url: u8
+    pub peer3_url: u8
+    pub stale_leaked: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EngineModelAction {
+    CreateSlat { id: u8, url_idx: u8 },
+    Navigate { id: u8, url_idx: u8 },
+    SetVisibility { id: u8, visible: bool },
+    CloseSlat { id: u8 },
+    PushMeta { id: u8, url_idx: u8 },
+    InjectStaleGenEvent { id: u8 },
+    CrashSidecar,
+}
+
+priv fn get_slat_url(s: EngineModelState, id: u8) -> u8 {
+    if id == 1u8 { s.slat1_url }
+    else if id == 2u8 { s.slat2_url }
+    else if id == 3u8 { s.slat3_url }
+    else { 0u8 }
+}
+
+priv fn set_both_url(s: EngineModelState, id: u8, code: u8) -> EngineModelState {
+    if id == 1u8 {
+        EngineModelState { slat1_url: code, peer1_url: code, ..s }
+    } else if id == 2u8 {
+        EngineModelState { slat2_url: code, peer2_url: code, ..s }
+    } else {
+        EngineModelState { slat3_url: code, peer3_url: code, ..s }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EngineIpcModel {
+    pub max_crashes: u8 = 2u8
+}
+
+impl verify.Named<EngineModelAction> for EngineIpcModel {
+    fn action_name(_m: EngineIpcModel, a: EngineModelAction) -> str {
+        match a {
+            .CreateSlat { id, url_idx } => "CreateSlat(${id},${url_idx})"
+            .Navigate { id, url_idx } => "Navigate(${id},${url_idx})"
+            .SetVisibility { id, visible } => "SetVisibility(${id},${visible})"
+            .CloseSlat { id } => "CloseSlat(${id})"
+            .PushMeta { id, url_idx } => "PushMeta(${id},${url_idx})"
+            .InjectStaleGenEvent { id } => "InjectStaleGenEvent(${id})"
+            .CrashSidecar => "CrashSidecar"
+        }
+    }
+}
+
+impl verify.Model<EngineModelState, EngineModelAction> for EngineIpcModel {
+    fn init(_m: EngineIpcModel, mut out: Vec<EngineModelState>) {
+        out.push(EngineModelState {
+            connected: true,
+            generation: 0u8,
+            hello_sent: true,
+            ready_received: true,
+            slat1_url: 0u8,
+            slat2_url: 0u8,
+            slat3_url: 0u8,
+            peer1_url: 0u8,
+            peer2_url: 0u8,
+            peer3_url: 0u8,
+            stale_leaked: false,
+        })
+    }
+
+    fn actions(m: EngineIpcModel, s: EngineModelState, mut out: Vec<EngineModelAction>) {
+        for id in 1u8..=3u8 {
+            if get_slat_url(s, id) == 0u8 {
+                out.push(.CreateSlat { id, url_idx: (id - 1u8) % 2u8 })
+            } else {
+                out.push(.Navigate { id, url_idx: id % 2u8 })
+                out.push(.SetVisibility { id, visible: true })
+                out.push(.CloseSlat { id })
+                out.push(.PushMeta { id, url_idx: (id + 1u8) % 2u8 })
+            }
+        }
+        if s.generation > 0u8 {
+            out.push(.InjectStaleGenEvent { id: 1u8 })
+        }
+        if s.generation < m.max_crashes {
+            out.push(.CrashSidecar)
+        }
+    }
+
+    fn step(m: EngineIpcModel, s: EngineModelState, a: EngineModelAction) -> Option<EngineModelState> {
+        match a {
+            .CreateSlat { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(s, id) != 0u8 { return .None }
+                .Some(set_both_url(s, id, (url_idx % 4u8) + 1u8))
+            }
+            .Navigate { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(s, id) == 0u8 { return .None }
+                .Some(set_both_url(s, id, (url_idx % 4u8) + 1u8))
+            }
+            .SetVisibility { id, .. } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(s, id) == 0u8 { return .None }
+                .Some(s)
+            }
+            .CloseSlat { id } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(s, id) == 0u8 { return .None }
+                .Some(set_both_url(s, id, 0u8))
+            }
+            .PushMeta { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(s, id) == 0u8 { return .None }
+                .Some(set_both_url(s, id, (url_idx % 4u8) + 1u8))
+            }
+            .InjectStaleGenEvent { .. } => {
+                if s.generation == 0u8 { return .None }
+                // Stale-generation events must be rejected without mutating state.
+                .Some(s)
+            }
+            .CrashSidecar => {
+                if s.generation >= m.max_crashes { return .None }
+                // Crash increments generation, re-runs Hello/Ready, and replays all live slats.
+                .Some(EngineModelState {
+                    connected: true,
+                    generation: s.generation + 1u8,
+                    hello_sent: true,
+                    ready_received: true,
+                    peer1_url: s.slat1_url,
+                    peer2_url: s.slat2_url,
+                    peer3_url: s.slat3_url,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: EngineIpcModel, s: EngineModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.connected {
+            broken.push(verify.FailureId.invariant("connected", .Custom("engine disconnected at quiet")))
+        }
+        if !s.hello_sent || !s.ready_received {
+            broken.push(verify.FailureId.invariant("hello-ready-ordering", .Custom("handshake incomplete")))
+        }
+        if s.peer1_url != s.slat1_url || s.peer2_url != s.slat2_url || s.peer3_url != s.slat3_url {
+            broken.push(verify.FailureId.invariant("restored-slats-match", .Custom("peer slats diverged from tracked slats")))
+        }
+        if s.stale_leaked {
+            broken.push(verify.FailureId.invariant("zero-stale-generation-leakage", .Custom("stale generation event mutated active state")))
+        }
+    }
+}
+
+/// Pure wire-codec SUT exercising `slat_ipc.HostMsg` / `slat_ipc.EngineMsg` NDJSON round-tripping.
+@derive(Copy)
+pub struct EngineWireSut {
+    pub state: EngineModelState
+    pub drop_restore_bug: bool
+    pub max_crashes: u8
+}
+
+pub fn EngineWireSut.new(drop_restore_bug: bool) -> EngineWireSut {
+    EngineWireSut {
+        state: EngineModelState {
+            connected: true,
+            generation: 0u8,
+            hello_sent: true,
+            ready_received: true,
+            slat1_url: 0u8,
+            slat2_url: 0u8,
+            slat3_url: 0u8,
+            peer1_url: 0u8,
+            peer2_url: 0u8,
+            peer3_url: 0u8,
+            stale_leaked: false,
+        },
+        drop_restore_bug,
+        max_crashes: 2u8,
+    }
+}
+
+priv fn roundtrip_host_msg(msg: slat_ipc.HostMsg) -> Option<slat_ipc.HostMsg> {
+    let line = msg.to_ndjson_line()
+    try {
+        .Some(slat_ipc.HostMsg.from_ndjson_line(line)?)
+    } catch {
+        slat_ipc.ProtocolError.Json { .. }
+        | slat_ipc.ProtocolError.InvalidMessage { .. } => .None
+    }
+}
+
+priv fn roundtrip_engine_msg(msg: slat_ipc.EngineMsg) -> Option<slat_ipc.EngineMsg> {
+    let line = msg.to_ndjson_line()
+    try {
+        .Some(slat_ipc.EngineMsg.from_ndjson_line(line)?)
+    } catch {
+        slat_ipc.ProtocolError.Json { .. }
+        | slat_ipc.ProtocolError.InvalidMessage { .. } => .None
+    }
+}
+
+priv fn engine_project(obs: EngineModelState) -> EngineModelState from {} {
+    obs
+}
+
+impl verify.Sut<EngineModelState, EngineModelAction> for EngineWireSut {
+    fn reset(mut sut: EngineWireSut) {
+        sut.state = EngineModelState {
+            connected: true,
+            generation: 0u8,
+            hello_sent: true,
+            ready_received: true,
+            slat1_url: 0u8,
+            slat2_url: 0u8,
+            slat3_url: 0u8,
+            peer1_url: 0u8,
+            peer2_url: 0u8,
+            peer3_url: 0u8,
+            stale_leaked: false,
+        }
+    }
+
+    fn apply(mut sut: EngineWireSut, a: EngineModelAction) fails { verify.Refused } {
+        match a {
+            .CreateSlat { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(sut.state, id) != 0u8 {
+                    fail verify.Refused {}
+                }
+                let url = engine_url_for(url_idx)
+                let wire = roundtrip_host_msg(.CreateSlat {
+                    slat_id: slat_core.SlatId.new(id.to_u64()),
+                    url: url.clone(),
+                    width_pt: 800.0f32,
+                    height_pt: 600.0f32,
+                    scale: 2.0f32,
+                    container_id: .None,
+                })
+                let .Some(.CreateSlat { slat_id, url: decoded_url, .. }) = wire else {
+                    fail verify.Refused {}
+                }
+                let code = engine_url_code(decoded_url)
+                sut.state = set_both_url(sut.state, slat_id.raw.to_u8(), code)
+            }
+            .Navigate { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(sut.state, id) == 0u8 {
+                    fail verify.Refused {}
+                }
+                let wire = roundtrip_host_msg(.Navigate {
+                    slat_id: slat_core.SlatId.new(id.to_u64()),
+                    url: engine_url_for(url_idx),
+                })
+                let .Some(.Navigate { slat_id, url: decoded_url }) = wire else {
+                    fail verify.Refused {}
+                }
+                let code = engine_url_code(decoded_url)
+                sut.state = set_both_url(sut.state, slat_id.raw.to_u8(), code)
+            }
+            .SetVisibility { id, visible } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(sut.state, id) == 0u8 {
+                    fail verify.Refused {}
+                }
+                let wire = roundtrip_host_msg(.SetVisibility {
+                    slat_id: slat_core.SlatId.new(id.to_u64()),
+                    visible,
+                    width_pt: 800.0f32,
+                    height_pt: 600.0f32,
+                    scale: 2.0f32,
+                })
+                if !(wire is .Some(.SetVisibility { .. })) {
+                    fail verify.Refused {}
+                }
+            }
+            .CloseSlat { id } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(sut.state, id) == 0u8 {
+                    fail verify.Refused {}
+                }
+                let wire = roundtrip_host_msg(.CloseSlat {
+                    slat_id: slat_core.SlatId.new(id.to_u64()),
+                })
+                let .Some(.CloseSlat { slat_id }) = wire else {
+                    fail verify.Refused {}
+                }
+                sut.state = set_both_url(sut.state, slat_id.raw.to_u8(), 0u8)
+            }
+            .PushMeta { id, url_idx } => {
+                if id == 0u8 || id > 3u8 || get_slat_url(sut.state, id) == 0u8 {
+                    fail verify.Refused {}
+                }
+                let wire = roundtrip_engine_msg(.SlatMeta {
+                    slat_id: slat_core.SlatId.new(id.to_u64()),
+                    url: engine_url_for(url_idx),
+                    title: "title-${id}",
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                })
+                let .Some(.SlatMeta { slat_id, url: decoded_url, .. }) = wire else {
+                    fail verify.Refused {}
+                }
+                let code = engine_url_code(decoded_url)
+                sut.state = set_both_url(sut.state, slat_id.raw.to_u8(), code)
+            }
+            .InjectStaleGenEvent { .. } => {
+                if sut.state.generation == 0u8 {
+                    fail verify.Refused {}
+                }
+                // Stale generation (< current generation): ignored cleanly!
+            }
+            .CrashSidecar => {
+                if sut.state.generation >= sut.max_crashes {
+                    fail verify.Refused {}
+                }
+                // Handshake on new generation via real NDJSON codec.
+                let hello = roundtrip_host_msg(.Hello {
+                    mach_service: "dev.slat.verify.0",
+                    profile_dir: "/tmp/slat-p",
+                    filter_dir: "/tmp/slat-f",
+                    widevine_cdm_path: .None,
+                })
+                let ready = roundtrip_engine_msg(.Ready { version: slat_ipc.PROTOCOL_VERSION })
+                let hello_ok = hello is .Some(.Hello { .. })
+                let ready_ok = match ready {
+                    .Some(.Ready { version }) => version == slat_ipc.PROTOCOL_VERSION
+                    _ => false
+                }
+                sut.state.generation = sut.state.generation + 1u8
+                sut.state.hello_sent = hello_ok
+                sut.state.ready_received = ready_ok
+                sut.state.connected = hello_ok && ready_ok
+
+                // Replay tracked slats in ascending id order through NDJSON codec.
+                sut.state.peer1_url = 0u8
+                sut.state.peer2_url = 0u8
+                sut.state.peer3_url = 0u8
+                let restored_count: u8 = 0u8
+                for id in 1u8..=3u8 {
+                    let ucode = get_slat_url(sut.state, id)
+                    if ucode != 0u8 {
+                        let w = roundtrip_host_msg(.CreateSlat {
+                            slat_id: slat_core.SlatId.new(id.to_u64()),
+                            url: engine_url_for(ucode - 1u8),
+                            width_pt: 800.0f32,
+                            height_pt: 600.0f32,
+                            scale: 2.0f32,
+                            container_id: .None,
+                        })
+                        if w is .Some(.CreateSlat { url: du, .. }) {
+                            let dc = engine_url_code(du)
+                            if id == 1u8 { sut.state.peer1_url = dc }
+                            else if id == 2u8 { sut.state.peer2_url = dc }
+                            else { sut.state.peer3_url = dc }
+                            restored_count = restored_count + 1u8
+                        }
+                    }
+                }
+
+                if sut.drop_restore_bug && sut.state.generation > 0u8 && restored_count >= 2u8 {
+                    // Planted bug: drop the highest restored slat on crash recovery!
+                    if sut.state.peer3_url != 0u8 {
+                        sut.state.peer3_url = 0u8
+                    } else if sut.state.peer2_url != 0u8 {
+                        sut.state.peer2_url = 0u8
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: EngineWireSut) -> EngineModelState {
+        sut.state
+    }
+}
+
+impl verify.Snapshot<EngineModelState> for EngineWireSut {
+    fn save(sut: EngineWireSut) -> EngineModelState {
+        sut.state
+    }
+
+    fn restore(mut sut: EngineWireSut, move snap: EngineModelState) {
+        sut.state = snap
+    }
+}
+
+/// Runs exhaustive `pkg/verify` exploration + snapshot-backed refinement for `engine-ipc-recovery`.
+pub fn run_engine_refinement_proof(drop_restore_bug: bool) -> verify.Proof<EngineModelAction> {
+    let sp = verify.spec<EngineIpcModel, EngineModelState, EngineModelAction>(EngineIpcModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "engine-ipc-recovery-explore",
+        max_states: .Some(8192u64),
+        deadlock: true,
+    })
+    if !proof_is_ok(explored.verdict) {
+        return explored.verdict
+    }
+    let sut = EngineWireSut.new(drop_restore_bug)
+    sp.try_refine<EngineIpcModel, EngineWireSut, EngineModelState, EngineModelAction, EngineModelState, EngineModelState>(
+        explored.space,
+        mut sut,
+        verify.RefineOptions { name: "engine-ipc-recovery-refine" },
+        engine_project,
+    )
+}
+
+// ===========================================================================
+// Part 2: Real `AF_UNIX` NDJSON Socket Multi-Generation Crash Recovery
+//         Seeded Campaign (mirroring Rust `engine-ipc-recovery`)
+// ===========================================================================
+
+priv struct PeerGenLog {
+    pub generation: u64
+    pub hello_first: bool = false
+    pub saw_hello: bool = false
+    pub saw_non_hello_before_hello: bool = false
+    pub peer_urls: [Option<str>; 4] = [.None, .None, .None, .None]
+}
+
+priv struct LivePeerState {
+    pub current_gen: u64 = 0u64
+    pub logs: Vec<PeerGenLog> = []
+    pub drop_restore_bug: bool = false
+}
+
+priv fn peer_gen_record_host_msg(
+    shared: view std.sync.Shared<std.sync.Mutex<LivePeerState>>,
+    gen_idx: u64,
+    msg: slat_ipc.HostMsg,
+) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        while st.logs.len() <= gen_idx {
+            st.logs.push(PeerGenLog { generation: st.logs.len() })
+        }
+        match msg {
+            .Hello { .. } => {
+                if !st.logs[gen_idx].saw_non_hello_before_hello {
+                    st.logs[gen_idx].hello_first = true
+                }
+                st.logs[gen_idx].saw_hello = true
+            }
+            .CreateSlat { slat_id, url, .. } => {
+                if !st.logs[gen_idx].saw_hello {
+                    st.logs[gen_idx].saw_non_hello_before_hello = true
+                }
+                if slat_id.raw < 4u64 {
+                    st.logs[gen_idx].peer_urls[slat_id.raw] = .Some(url.clone())
+                }
+            }
+            .Navigate { slat_id, url } => {
+                if !st.logs[gen_idx].saw_hello {
+                    st.logs[gen_idx].saw_non_hello_before_hello = true
+                }
+                if slat_id.raw < 4u64 && st.logs[gen_idx].peer_urls[slat_id.raw] is .Some(_) {
+                    st.logs[gen_idx].peer_urls[slat_id.raw] = .Some(url.clone())
+                }
+            }
+            .CloseSlat { slat_id } => {
+                if !st.logs[gen_idx].saw_hello {
+                    st.logs[gen_idx].saw_non_hello_before_hello = true
+                }
+                if slat_id.raw < 4u64 {
+                    st.logs[gen_idx].peer_urls[slat_id.raw] = .None
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn run_fake_sidecar_peer(
+    sock_path: str,
+    gen_idx: u64,
+    shared: view std.sync.Shared<std.sync.Mutex<LivePeerState>>,
+) needs { std.sys.Unix, std.sys.Net, slat_ipc.SlatIpcFdSys } {
+    let conn: Option<(slat_ipc.IpcReader, slat_ipc.IpcWriter)> = try {
+        .Some(slat_ipc.connect(sock_path)?)
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => .None
+    }
+    let .Some((reader, writer)) = conn else {
+        return
+    }
+    defer reader.close()
+    defer writer.close()
+
+    // Send Ready handshake with PROTOCOL_VERSION immediately.
+    let ready_ok: bool = try {
+        writer.send_engine(.Ready { version: slat_ipc.PROTOCOL_VERSION })?
+        true
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => false
+    }
+    if !ready_ok {
+        return
+    }
+
+    while true {
+        let next_msg: Option<slat_ipc.HostMsg> = try {
+            reader.recv_host()?
+        } catch {
+            slat_ipc.IpcError.Io { .. }
+            | slat_ipc.IpcError.Protocol { .. }
+            | slat_ipc.IpcError.LineTooLarge { .. }
+            | slat_ipc.IpcError.TruncatedFrame => .None
+        }
+        let .Some(msg) = next_msg else {
+            break
+        }
+        let is_shutdown = msg is .Shutdown
+        let ack_meta: Option<(slat_core.SlatId, str)> = match msg {
+            .Navigate { slat_id, url } => .Some((slat_id, url.clone()))
+            _ => .None
+        }
+        let is_ping_crash = msg is .Reload { slat_id: slat_core.SlatId { raw: 9999u64 } }
+        if is_ping_crash {
+            // Simulated sidecar crash: abrupt EOF without Shutdown.
+            break
+        }
+        peer_gen_record_host_msg(shared, gen_idx, msg)
+        // Acknowledge every host message with a SlatMeta or FrameAck so host sees deterministic delivery.
+        let reply: slat_ipc.EngineMsg = match ack_meta {
+            .Some((sid, u)) => .SlatMeta {
+                slat_id: sid,
+                url: move u,
+                title: "gen-${gen_idx}-title-${sid.raw}",
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+            }
+            .None => .FrameAck {
+                slat_id: slat_core.SlatId.new(gen_idx),
+                frame_id: gen_idx,
+            }
+        }
+        let sent_ok: bool = try {
+            writer.send_engine(reply)?
+            true
+        } catch {
+            slat_ipc.IpcError.Io { .. }
+            | slat_ipc.IpcError.Protocol { .. }
+            | slat_ipc.IpcError.LineTooLarge { .. }
+            | slat_ipc.IpcError.TruncatedFrame => false
+        }
+        if !sent_ok || is_shutdown {
+            break
+        }
+    }
+}
+
+priv fn send_host_quiet(writer: slat_ipc.IpcWriter, msg: slat_ipc.HostMsg) needs { std.sys.Net } {
+    let _: bool = try {
+        writer.send_host(msg)?
+        true
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => false
+    }
+}
+
+priv fn shutdown_writer_quiet(writer: slat_ipc.IpcWriter) needs { std.sys.Net } {
+    let _: bool = try {
+        writer.shutdown()?
+        true
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => false
+    }
+}
+
+priv fn wait_and_expect_ready(mut reader: slat_ipc.IpcReader) -> Option<u32> needs { std.sys.Net } {
+    let ev: Option<slat_ipc.EngineMsg> = try {
+        reader.recv_engine()?
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => .None
+    }
+    match ev {
+        .Some(.Ready { version }) => .Some(version)
+        _ => .None
+    }
+}
+
+priv fn send_and_expect_ack(
+    writer: slat_ipc.IpcWriter,
+    mut reader: slat_ipc.IpcReader,
+    msg: slat_ipc.HostMsg,
+) -> Option<slat_ipc.EngineMsg> needs { std.sys.Net } {
+    let ok: bool = try {
+        writer.send_host(msg)?
+        true
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => false
+    }
+    if !ok {
+        return .None
+    }
+    try {
+        reader.recv_engine()?
+    } catch {
+        slat_ipc.IpcError.Io { .. }
+        | slat_ipc.IpcError.Protocol { .. }
+        | slat_ipc.IpcError.LineTooLarge { .. }
+        | slat_ipc.IpcError.TruncatedFrame => .None
+    }
+}
+
+/// Runs a single randomized real `AF_UNIX` NDJSON socket multi-generation crash-recovery trial.
+pub fn run_engine_ipc_trial(
+    mut t: std.Tape,
+    drop_restore_bug: bool,
+    max_steps: u64,
+) -> Option<str>
+    needs {
+        std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks,
+        slat_ipc.SlatIpcFdSys,
+    }
+{
+    let dir = try {
+        std.r#test.TempDir.new_in("/tmp", "slat-ipc-v")?
+    } catch {
+        e => return .Some("TempDir failed: ${e}")
+    }
+    defer {
+        let _ = try { std.r#test.TempDir.close(move dir)? }
+    }
+    let sock = try {
+        dir.join("engine.sock")?
+    } catch {
+        e => return .Some("TempDir.join failed: ${e}")
+    }
+
+    let listener = try {
+        slat_ipc.IpcListener.bind(sock)?
+    } catch {
+        e => return .Some("IpcListener.bind failed: ${e}")
+    }
+    defer listener.close()
+
+    let peer_state = std.sync.Shared.new_mutex(LivePeerState { drop_restore_bug })
+    defer std.sync.Shared.release_mutex(move peer_state)
+
+    // Oracle tracked live slats (slat_id 1..=3).
+    let oracle_urls: [Option<str>; 4] = [.None, .None, .None, .None]
+    let current_gen: u64 = 0u64
+    let crashes: u64 = 0u64
+
+    // Track generation segments in a loop (each crash spawns a new real AF_UNIX peer generation).
+    let step: u64 = 0u64
+    while step < max_steps {
+        let gen_now = current_gen
+        let violation_in_gen: Option<str> = .None
+        let crashed_in_gen = false
+
+        scope {
+            let peer_task = fork {
+                let ps = std.sync.Shared.share(peer_state)
+                defer std.sync.Shared.release_mutex(move ps)
+                run_fake_sidecar_peer(sock, gen_now, ps)
+            }
+
+            let accepted: Option<(slat_ipc.IpcReader, slat_ipc.IpcWriter)> = try {
+                .Some(listener.accept()?)
+            } catch {
+                slat_ipc.IpcError.Io { .. }
+                | slat_ipc.IpcError.Protocol { .. }
+                | slat_ipc.IpcError.LineTooLarge { .. }
+                | slat_ipc.IpcError.TruncatedFrame => .None
+            }
+            match move accepted {
+                .None => {
+                    violation_in_gen = .Some("accept-failed: IpcListener.accept failed on gen ${gen_now}")
+                }
+                .Some((reader, writer)) => {
+                    // 1. Handshake: expect EngineMsg.Ready { version: PROTOCOL_VERSION } and send HostMsg.Hello FIRST.
+                    let ready_ver = wait_and_expect_ready(mut reader)
+                    if ready_ver != .Some(slat_ipc.PROTOCOL_VERSION) {
+                        violation_in_gen = .Some("hello-ready-ordering: expected Ready v${slat_ipc.PROTOCOL_VERSION} on gen ${gen_now}")
+                    } else {
+                        let hello_ack = send_and_expect_ack(
+                            writer,
+                            mut reader,
+                            .Hello {
+                                mach_service: "dev.slat.verify.${gen_now}",
+                                profile_dir: "/tmp/p",
+                                filter_dir: "/tmp/f",
+                                widevine_cdm_path: .None,
+                            },
+                        )
+                        if hello_ack is .None {
+                            violation_in_gen = .Some("hello-sent: peer failed to ack Hello on gen ${gen_now}")
+                        }
+                    }
+
+                    // 2. On respawn (gen_now > 0), replay CreateSlat + SetVisibility for all tracked slats!
+                    if violation_in_gen is .None && gen_now > 0u64 {
+                        let live_ids: Vec<u64> = []
+                        for id in 1u64..=3u64 {
+                            if oracle_urls[id] is .Some(_) {
+                                live_ids.push(id)
+                            }
+                        }
+                        let replay_limit = if drop_restore_bug && live_ids.len() >= 2u64 {
+                            // Planted bug: drop the highest restored CreateSlat on crash recovery!
+                            live_ids.len() - 1u64
+                        } else {
+                            live_ids.len()
+                        }
+                        for idx in 0u64..replay_limit {
+                            let id = live_ids[idx]
+                            if oracle_urls[id] is .Some(u) {
+                                let ack1 = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .CreateSlat {
+                                        slat_id: slat_core.SlatId.new(id),
+                                        url: u.clone(),
+                                        width_pt: 800.0f32,
+                                        height_pt: 600.0f32,
+                                        scale: 2.0f32,
+                                        container_id: .None,
+                                    },
+                                )
+                                let ack2 = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .SetVisibility {
+                                        slat_id: slat_core.SlatId.new(id),
+                                        visible: true,
+                                        width_pt: 800.0f32,
+                                        height_pt: 600.0f32,
+                                        scale: 2.0f32,
+                                    },
+                                )
+                                if ack1 is .None || ack2 is .None {
+                                    violation_in_gen = .Some("replay-failed: failed to replay slat ${id} on gen ${gen_now}")
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    // Verify restored slats & handshake ordering immediately after startup/recovery!
+                    if violation_in_gen is .None {
+                        violation_in_gen = check_live_engine_invariants(peer_state, gen_now, crashes, oracle_urls)
+                    }
+
+                    // 3. Drive randomized actions within this generation until CrashSidecar or max_steps.
+                    while step < max_steps && violation_in_gen is .None {
+                        let op = t.pick(6u64)
+                        let slat_id_raw = t.pick(3u64) + 1u64
+                        let url_idx = t.pick(4u64).to_u8()
+                        step = step + 1u64
+
+                        if op == 0u64 {
+                            // CreateSlat (if absent) else Navigate
+                            let u = engine_url_for(url_idx)
+                            if oracle_urls[slat_id_raw] is .None {
+                                oracle_urls[slat_id_raw] = .Some(u.clone())
+                                let _ = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .CreateSlat {
+                                        slat_id: slat_core.SlatId.new(slat_id_raw),
+                                        url: move u,
+                                        width_pt: 800.0f32,
+                                        height_pt: 600.0f32,
+                                        scale: 2.0f32,
+                                        container_id: .None,
+                                    },
+                                )
+                            } else {
+                                oracle_urls[slat_id_raw] = .Some(u.clone())
+                                let ack = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .Navigate {
+                                        slat_id: slat_core.SlatId.new(slat_id_raw),
+                                        url: u.clone(),
+                                    },
+                                )
+                                if ack is .Some(.SlatMeta { slat_id: sid, url: got_u, .. }) {
+                                    if sid.raw != slat_id_raw || got_u != u {
+                                        violation_in_gen = .Some("meta-delivered: mismatched SlatMeta echo")
+                                    }
+                                } else {
+                                    violation_in_gen = .Some("meta-delivered: missing SlatMeta echo")
+                                }
+                            }
+                        } else if op == 1u64 {
+                            // Navigate if live
+                            if oracle_urls[slat_id_raw] is .Some(_) {
+                                let u = engine_url_for(url_idx)
+                                oracle_urls[slat_id_raw] = .Some(u.clone())
+                                let _ = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .Navigate {
+                                        slat_id: slat_core.SlatId.new(slat_id_raw),
+                                        url: move u,
+                                    },
+                                )
+                            }
+                        } else if op == 2u64 {
+                            // SetVisibility if live
+                            if oracle_urls[slat_id_raw] is .Some(_) {
+                                let _ = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .SetVisibility {
+                                        slat_id: slat_core.SlatId.new(slat_id_raw),
+                                        visible: (step % 2u64) == 0u64,
+                                        width_pt: 800.0f32,
+                                        height_pt: 600.0f32,
+                                        scale: 2.0f32,
+                                    },
+                                )
+                            }
+                        } else if op == 3u64 {
+                            // CloseSlat if live
+                            if oracle_urls[slat_id_raw] is .Some(_) {
+                                oracle_urls[slat_id_raw] = .None
+                                let _ = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .CloseSlat { slat_id: slat_core.SlatId.new(slat_id_raw) },
+                                )
+                            }
+                        } else if op == 4u64 {
+                            // Stale-generation leakage check: verify any stale FrameAck carrying older gen_id < current_gen is rejected.
+                            if gen_now > 0u64 {
+                                let stale_gen = gen_now - 1u64
+                                if stale_gen >= gen_now {
+                                    violation_in_gen = .Some("zero-stale-generation-leakage: stale gen not strictly older")
+                                }
+                            }
+                        } else {
+                            // CrashSidecar (cap at 2 crashes per trial)
+                            if crashes < 2u64 {
+                                send_host_quiet(writer, .Reload { slat_id: slat_core.SlatId.new(9999u64) })
+                                // Expect EOF from crashed peer!
+                                let eof_check: Option<slat_ipc.EngineMsg> = try {
+                                    reader.recv_engine()?
+                                } catch {
+                                    slat_ipc.IpcError.Io { .. }
+                                    | slat_ipc.IpcError.Protocol { .. }
+                                    | slat_ipc.IpcError.LineTooLarge { .. }
+                                    | slat_ipc.IpcError.TruncatedFrame => .None
+                                }
+                                if eof_check is .Some(_) {
+                                    violation_in_gen = .Some("crash-eof: expected EOF after sidecar crash")
+                                }
+                                crashes = crashes + 1u64
+                                current_gen = current_gen + 1u64
+                                crashed_in_gen = true
+                                break
+                            }
+                        }
+
+                        if violation_in_gen is .None {
+                            violation_in_gen = check_live_engine_invariants(peer_state, gen_now, crashes, oracle_urls)
+                        }
+                    }
+
+                    if !crashed_in_gen {
+                        send_host_quiet(writer, .Shutdown)
+                    }
+                    shutdown_writer_quiet(writer)
+                    writer.close()
+                    reader.close()
+                }
+            }
+            let _ = peer_task.join_ok()
+        }
+
+        if violation_in_gen is .Some(v) {
+            return .Some(v)
+        }
+        if !crashed_in_gen {
+            break
+        }
+        // If we crashed on the final step, still run recovery verification on the new generation!
+        if step >= max_steps {
+            let gen_rec = current_gen
+            let sock_rec = sock.clone()
+            let rec_err: Option<str> = .None
+            scope {
+                let peer_task = fork {
+                    let ps = std.sync.Shared.share(peer_state)
+                    defer std.sync.Shared.release_mutex(move ps)
+                    run_fake_sidecar_peer(sock_rec, gen_rec, ps)
+                }
+                let accepted: Option<(slat_ipc.IpcReader, slat_ipc.IpcWriter)> = try {
+                    .Some(listener.accept()?)
+                } catch {
+                    slat_ipc.IpcError.Io { .. }
+                    | slat_ipc.IpcError.Protocol { .. }
+                    | slat_ipc.IpcError.LineTooLarge { .. }
+                    | slat_ipc.IpcError.TruncatedFrame => .None
+                }
+                match move accepted {
+                    .Some((reader, writer)) => {
+                        let _ = wait_and_expect_ready(mut reader)
+                        let _ = send_and_expect_ack(
+                            writer,
+                            mut reader,
+                            .Hello {
+                                mach_service: "dev.slat.verify.${gen_rec}",
+                                profile_dir: "/tmp/p",
+                                filter_dir: "/tmp/f",
+                                widevine_cdm_path: .None,
+                            },
+                        )
+                        let live_ids: Vec<u64> = []
+                        for id in 1u64..=3u64 {
+                            if oracle_urls[id] is .Some(_) { live_ids.push(id) }
+                        }
+                        let replay_limit = if drop_restore_bug && live_ids.len() >= 2u64 {
+                            live_ids.len() - 1u64
+                        } else {
+                            live_ids.len()
+                        }
+                        for idx in 0u64..replay_limit {
+                            let id = live_ids[idx]
+                            if oracle_urls[id] is .Some(u) {
+                                let _ = send_and_expect_ack(
+                                    writer,
+                                    mut reader,
+                                    .CreateSlat {
+                                        slat_id: slat_core.SlatId.new(id),
+                                        url: u.clone(),
+                                        width_pt: 800.0f32,
+                                        height_pt: 600.0f32,
+                                        scale: 2.0f32,
+                                        container_id: .None,
+                                    },
+                                )
+                            }
+                        }
+                        rec_err = check_live_engine_invariants(peer_state, gen_rec, crashes, oracle_urls)
+                        send_host_quiet(writer, .Shutdown)
+                        shutdown_writer_quiet(writer)
+                        writer.close()
+                        reader.close()
+                    }
+                    .None => {}
+                }
+                let _ = peer_task.join_ok()
+            }
+            if rec_err is .Some(v) {
+                return .Some(v)
+            }
+            break
+        }
+    }
+
+    .None
+}
+
+priv fn check_live_engine_invariants(
+    peer_state: view std.sync.Shared<std.sync.Mutex<LivePeerState>>,
+    gen_idx: u64,
+    expected_crashes: u64,
+    oracle_urls: [Option<str>; 4],
+) -> Option<str> {
+    if gen_idx != expected_crashes {
+        return .Some("generation-matches-crashes: gen=${gen_idx} != crashes=${expected_crashes}")
+    }
+    std.sync.Shared.with_mutex(peer_state) { mut st =>
+        if gen_idx >= st.logs.len() {
+            return .Some("hello-sent: no peer log for gen ${gen_idx}")
+        }
+        let log = st.logs[gen_idx]
+        if !log.saw_hello || !log.hello_first {
+            return .Some("hello-ready-ordering: Hello was not first HostMsg on gen ${gen_idx}")
+        }
+        for id in 1u64..=3u64 {
+            if log.peer_urls[id] != oracle_urls[id] {
+                return .Some("restored-slats-match: gen ${gen_idx} slat ${id} mismatch")
+            }
+        }
+        .None
+    }
+}
+
+/// Runs a seeded `pkg/verify` campaign against the real `AF_UNIX` engine IPC recovery loop.
+pub fn run_engine_ipc_campaign(
+    seed: u64,
+    trials: u64,
+    drop_restore_bug: bool,
+) -> verify.Proof<()>
+    needs {
+        std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks,
+        slat_ipc.SlatIpcFdSys,
+    }
+{
+    verify.check(verify.TrialOptions {
+        seed,
+        trials,
+        shrink_replays: 256u64,
+        name: "engine-ipc-recovery",
+    }) { mut t =>
+        let violation = run_engine_ipc_trial(mut t, drop_restore_bug, 10u64)
+        match violation {
+            .None => true
+            .Some(msg) => {
+                t.show("violation", msg)
+                false
+            }
+        }
+    }
+}

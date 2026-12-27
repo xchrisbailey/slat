@@ -1,5 +1,116 @@
 namespace slat_verify
 
-test "slat_verify bootstrap" {
-    assert slat_core.VERSION == "0.1.1"
+/// Planted bug identifiers matching Rust `crates/slat-tear`.
+pub const BUG_UI_STALE_MODAL: str = "stale-modal-mode"
+pub const BUG_ENGINE_DROP_RESTORE: str = "drop-restore-slat"
+pub const BUG_DEADBOLT_LOST_SAVE: str = "lost-save-race"
+pub const BUG_OSR_ACCEPT_STALE: str = "accept-stale-frame"
+
+/// Summary of a caught & shrunk planted-bug counterexample.
+@derive(Eq, Show)
+pub struct CaughtBugSummary {
+    pub suite: str
+    pub bug: str
+    pub failure_id: str
+    pub draws_before: u64
+    pub draws_after: u64
+    pub shrink_replays: u64
+    pub witness_steps: u64
+    pub token: str
+    pub detail: str
+}
+
+/// Extracts witness length, shrink metrics, and replay token from a violated `verify.Proof`.
+pub fn extract_caught_summary<A>(
+    suite: str,
+    bug: str,
+    proof: verify.Proof<A>,
+) -> Result<CaughtBugSummary, str> {
+    match proof {
+        .Violated { id, detail, witness, .. } => {
+            let fid_text = id.text()
+            match witness {
+                .Tape { witness: tw } => {
+                    let tok = tw.token() ?? "<none>"
+                    let step_count = match tw.origin {
+                        .Trial { draws, steps, .. } => steps ?? draws.len(),
+                        .CampaignEnd { .. } => 0u64,
+                    }
+                    .Ok(CaughtBugSummary {
+                        suite: suite.clone(),
+                        bug: bug.clone(),
+                        failure_id: fid_text,
+                        draws_before: tw.shrink.draws_before,
+                        draws_after: tw.shrink.draws_after,
+                        shrink_replays: tw.shrink.replays,
+                        witness_steps: step_count,
+                        token: tok,
+                        detail: detail.clone(),
+                    })
+                }
+                .Edge { steps, .. } => {
+                    .Ok(CaughtBugSummary {
+                        suite: suite.clone(),
+                        bug: bug.clone(),
+                        failure_id: fid_text,
+                        draws_before: steps.len(),
+                        draws_after: steps.len(),
+                        shrink_replays: 0u64,
+                        witness_steps: steps.len(),
+                        token: "<bfs-shortest-edge>",
+                        detail: detail.clone(),
+                    })
+                }
+                .Trace { steps, .. } => {
+                    .Ok(CaughtBugSummary {
+                        suite: suite.clone(),
+                        bug: bug.clone(),
+                        failure_id: fid_text,
+                        draws_before: steps.len(),
+                        draws_after: steps.len(),
+                        shrink_replays: 0u64,
+                        witness_steps: steps.len(),
+                        token: "<bfs-shortest-trace>",
+                        detail: detail.clone(),
+                    })
+                }
+                .Lasso { stem, cycle, .. } => {
+                    let n = stem.len() + cycle.len()
+                    .Ok(CaughtBugSummary {
+                        suite: suite.clone(),
+                        bug: bug.clone(),
+                        failure_id: fid_text,
+                        draws_before: n,
+                        draws_after: n,
+                        shrink_replays: 0u64,
+                        witness_steps: n,
+                        token: "<lasso>",
+                        detail: detail.clone(),
+                    })
+                }
+            }
+        }
+        .Proved { .. } => .Err("${suite} (${bug}): unexpectedly Proved"),
+        .Bounded { .. } => .Err("${suite} (${bug}): unexpectedly Bounded"),
+        .Sampled { accepted, .. } => .Err("${suite} (${bug}): unexpectedly Sampled (${accepted} trials passed)"),
+        .Unknown { detail, .. } => .Err("${suite} (${bug}): Unknown (${detail})"),
+    }
+}
+
+/// Checks whether a `verify.Proof` passed (`.Proved` or `.Sampled`).
+pub fn proof_is_ok<A>(proof: verify.Proof<A>) -> bool {
+    match proof {
+        .Proved { .. } | .Sampled { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns a human-readable reason if a `verify.Proof` did not succeed.
+pub fn proof_failure_detail<A>(proof: verify.Proof<A>) -> Option<str> {
+    match proof {
+        .Proved { .. } | .Sampled { .. } => .None,
+        .Bounded { states, .. } => .Some("Bounded at ${states} states"),
+        .Violated { id, detail, .. } => .Some("${id.text()}: ${detail}"),
+        .Unknown { detail, .. } => .Some("Unknown: ${detail}"),
+    }
 }

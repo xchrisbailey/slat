@@ -1,6 +1,7 @@
 Package {
     name: "slat_verify"
     version: "0.1.1"
+    entry: "slat_verify.main"
     deps: [
         Dep { name: "slat_core", allow_ffi: true }
         Dep { name: "slat_ipc", allow_ffi: true }
@@ -8,6 +9,7 @@ Package {
         Dep { name: "slat_deadbolt" }
         Dep { name: "slat_engine", allow_ffi: true }
         Dep { name: "slat_app", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "verify", source: .Blood }
     ]
 }
