@@ -528,6 +528,10 @@ pub fn KeymapOverrides.new() -> KeymapOverrides {
     }
 }
 
+pub fn KeymapOverrides.is_empty(km: KeymapOverrides) -> bool {
+    km.bare.len() == 0u64 && km.cmd.len() == 0u64
+}
+
 pub fn KeymapOverrides.action_from_id(name: str) -> Option<Action> {
     if name == "open_omnibar" || name == "open_omnibar_cmd" { return .Some(.OpenOmnibar) }
     if name == "open_omnibar_new_slat" { return .Some(.OpenOmnibarNewSlat) }
