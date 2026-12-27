@@ -593,18 +593,28 @@ impl SlatApp {
         self.mark_dirty();
     }
 
-    pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
-        self.help_open = false;
+    /// Closes every mutually-exclusive modal/overlay (cancelling any open passkey prompt).
+    fn close_all_overlays(&mut self) {
+        if self.passkey_prompt.open {
+            self.cancel_passkey_prompt();
+        }
+        self.omnibar.open = false;
+        self.find_bar.open = false;
+        self.hint_session = None;
         self.overview.close();
+        self.deadbolt_picker.open = false;
+        self.help_open = false;
         self.settings.open = false;
+        self.settings.recording_action = None;
         self.space_manager.open = false;
         self.space_manager.confirm_delete = false;
         self.context_menu.open = false;
         self.downloads_open = false;
         self.library.open = false;
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
+    }
+
+    pub fn open_omnibar(&mut self, mode: OmnibarMode, prefill: &str) {
+        self.close_all_overlays();
         self.omnibar.open = true;
         self.omnibar.mode = mode;
         self.omnibar.query = TextEdit::new(prefill);
@@ -917,20 +927,7 @@ impl SlatApp {
     }
 
     pub fn open_overview(&mut self) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         self.overview.open = true;
         self.input_mode = InputMode::Overview;
         self.refresh_overview_session();
@@ -1084,27 +1081,14 @@ impl SlatApp {
             }
             Action::EnterHintMode { new_slat } => {
                 if let Some(slat_id) = self.workspace.active_space().focused_slat {
-                    if self.passkey_prompt.open {
-                        self.cancel_passkey_prompt();
-                    }
-                    self.help_open = false;
-                    self.overview.close();
-                    self.settings.open = false;
-                    self.library.open = false;
-                    self.hint_session = None;
+                    self.close_all_overlays();
                     self.hint_new_slat_pending = new_slat;
                     self.input_mode = InputMode::Hint;
                     self.engine.send(HostMsg::ScanHints { slat_id });
                 }
             }
             Action::EnterPassThrough => {
-                if self.passkey_prompt.open {
-                    self.cancel_passkey_prompt();
-                }
-                self.help_open = false;
-                self.overview.close();
-                self.settings.open = false;
-                self.library.open = false;
+                self.close_all_overlays();
                 self.input_mode = InputMode::PassThrough;
             }
             Action::ExitToNormal => {
@@ -1154,17 +1138,7 @@ impl SlatApp {
                 self.input_mode = InputMode::Normal;
             }
             Action::OpenFind => {
-                if self.passkey_prompt.open {
-                    self.cancel_passkey_prompt();
-                }
-                self.help_open = false;
-                self.overview.close();
-                self.settings.open = false;
-                self.space_manager.open = false;
-                self.space_manager.confirm_delete = false;
-                self.context_menu.open = false;
-                self.downloads_open = false;
-                self.library.open = false;
+                self.close_all_overlays();
                 self.find_bar.open = true;
                 self.input_mode = InputMode::Find;
             }
@@ -1540,17 +1514,7 @@ impl SlatApp {
         let Some(slat_id) = self.workspace.active_space().focused_slat else {
             return;
         };
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.help_open = false;
-        self.overview.close();
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         let (frame_id, origin) = self.authoritative_form_context(slat_id);
         self.deadbolt_picker = DeadboltPickerState {
             open: true,
@@ -1578,20 +1542,7 @@ impl SlatApp {
     }
 
     pub fn open_help(&mut self) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         self.help_open = true;
         self.input_mode = InputMode::Help;
     }
@@ -1702,13 +1653,7 @@ impl SlatApp {
             return;
         }
 
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
+        self.close_all_overlays();
 
         let effective_rp_id = Self::effective_rp_id(&origin, rp_id.as_deref());
         let verify = PasskeyVerify::from_webauthn_str(user_verification.as_deref());
@@ -1815,13 +1760,7 @@ impl SlatApp {
             return;
         }
 
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
+        self.close_all_overlays();
 
         self.passkey_prompt = PasskeyPromptState {
             open: true,
@@ -2138,20 +2077,7 @@ impl SlatApp {
     }
 
     pub fn open_settings(&mut self) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         self.settings.open = true;
         self.settings.feedback = None;
         self.sync_settings_inputs();
@@ -2283,19 +2209,7 @@ impl SlatApp {
     }
 
     pub fn open_space_manager(&mut self, space_id: Option<SpaceId>) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         self.space_manager.open = true;
         self.space_manager.mode = SpaceManagerMode::Manage;
         self.space_manager.selected_space = space_id.or(Some(self.workspace.active_space));
@@ -2590,20 +2504,7 @@ impl SlatApp {
     }
 
     pub fn open_context_menu(&mut self, ctx: ContextMenuContext) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.downloads_open = false;
-        self.library.open = false;
+        self.close_all_overlays();
 
         if self
             .workspace
@@ -2818,20 +2719,7 @@ impl SlatApp {
     }
 
     pub fn open_downloads_panel(&mut self) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.library.open = false;
+        self.close_all_overlays();
         self.downloads_open = true;
         self.download_history = self.store.list_downloads(100).unwrap_or_default();
         self.input_mode = InputMode::Downloads;
@@ -2923,20 +2811,7 @@ impl SlatApp {
     }
 
     pub fn open_library(&mut self, tab: LibraryTab) {
-        if self.passkey_prompt.open {
-            self.cancel_passkey_prompt();
-        }
-        self.omnibar.open = false;
-        self.find_bar.open = false;
-        self.hint_session = None;
-        self.overview.close();
-        self.deadbolt_picker.open = false;
-        self.help_open = false;
-        self.settings.open = false;
-        self.space_manager.open = false;
-        self.space_manager.confirm_delete = false;
-        self.context_menu.open = false;
-        self.downloads_open = false;
+        self.close_all_overlays();
         self.library.open = true;
         self.library.tab = tab;
         self.library.feedback = None;

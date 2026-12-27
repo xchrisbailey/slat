@@ -26,6 +26,7 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
 - `crates/slat-deadbolt`: direct `deadbolt-client` / `deadbolt-proto` background worker over `daemon.sock` (`#![forbid(unsafe_code)]`).
 - `crates/slat-engine`: minimal macOS CEF 158 OSR sidecar (`slat-engine` + `slat-engine-helper` packaged as `Slat Engine.app`).
 - `crates/slat-app`: native macOS Rune UI, Vimium/Hint/Deadbolt UX, crash recovery, and headless `--smoke` harness (`#![forbid(unsafe_code)]`).
+- `crates/slat-tear`: `tear-host` model-based & concurrent test suites (`ui-state-machine`, `engine-ipc-recovery`, `deadbolt-passkey-async`, `osr-frame-pipeline`, `#![forbid(unsafe_code)]`).
 
 ## Verification Gate
 
@@ -35,6 +36,7 @@ Run before committing or closing any ticket:
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
 - `cargo run -p slat-app -- --smoke` (once `slat-app` smoke suite is in place)
+- `./scripts/tear.sh` (runs all 4 `tear` model-based test suites against `slat-tear`)
 
 ## Coding Standards
 

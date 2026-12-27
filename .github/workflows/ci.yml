@@ -42,3 +42,17 @@ jobs:
 
       - name: Run headless Rune smoke suite
         run: cargo run -p slat-app -- --smoke
+
+      - name: Cache tear CLI
+        id: tear-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/tear
+          key: tear-cli-${{ runner.os }}-${{ runner.arch }}-0ec1fd441f5b0ab795ccaf195c20804da3d31a1a
+
+      - name: Install tear CLI
+        if: steps.tear-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/anomalyco/tear --rev 0ec1fd441f5b0ab795ccaf195c20804da3d31a1a tear-cli
+
+      - name: Run tear model-based test suites
+        run: ./scripts/tear.sh

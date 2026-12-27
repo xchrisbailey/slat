@@ -1,6 +1,7 @@
 //! Live Tokio-backed [`DeadboltBackend`] communicating over `daemon.sock`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use deadbolt_client::{Error as ClientError, Paths};
@@ -32,6 +33,7 @@ pub struct LiveDeadboltBackend {
     paths: Paths,
     status_tx: watch::Sender<VaultStatus>,
     status_rx: watch::Receiver<VaultStatus>,
+    status_seq: Arc<StdMutex<u64>>,
     watch_task: JoinHandle<()>,
 }
 
@@ -73,13 +75,16 @@ impl LiveDeadboltBackend {
 
     fn start_with_initial(paths: Paths, initial: VaultStatus) -> Self {
         let (status_tx, status_rx) = watch::channel(initial);
+        let status_seq = Arc::new(StdMutex::new(0u64));
         let bg_paths = paths.clone();
         let bg_tx = status_tx.clone();
-        let watch_task = tokio::spawn(watch_loop(bg_paths, bg_tx));
+        let bg_seq = Arc::clone(&status_seq);
+        let watch_task = tokio::spawn(watch_loop(bg_paths, bg_tx, bg_seq));
         Self {
             paths,
             status_tx,
             status_rx,
+            status_seq,
             watch_task,
         }
     }
@@ -90,7 +95,11 @@ impl LiveDeadboltBackend {
     }
 
     fn publish_status(&self, status: VaultStatus) {
-        publish_status_if_changed(&self.status_tx, status);
+        publish_status_seq(&self.status_tx, &self.status_seq, status);
+    }
+
+    async fn refresh_status(&self) -> VaultStatus {
+        probe_and_publish(&self.paths, &self.status_tx, &self.status_seq).await
     }
 
     fn current_touch_id_ready(&self) -> bool {
@@ -125,8 +134,7 @@ impl LiveDeadboltBackend {
                 self.publish_status(VaultStatus::ProtocolMismatch { expected, found });
             }
             DeadboltError::Locked { .. } => {
-                let refreshed = probe_status(&self.paths).await;
-                self.publish_status(refreshed);
+                let refreshed = self.refresh_status().await;
                 if let VaultStatus::Locked { touch_id_ready } = refreshed {
                     return DeadboltError::Locked { touch_id_ready };
                 }
@@ -157,6 +165,32 @@ fn publish_status_if_changed(tx: &watch::Sender<VaultStatus>, next: VaultStatus)
             true
         }
     });
+}
+
+fn publish_status_seq(tx: &watch::Sender<VaultStatus>, seq: &StdMutex<u64>, next: VaultStatus) {
+    let mut guard = seq.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = guard.wrapping_add(1);
+    publish_status_if_changed(tx, next);
+}
+
+/// Probes the daemon status and publishes it only if no concurrent authoritative
+/// status transition occurred while the probe was in flight.
+async fn probe_and_publish(
+    paths: &Paths,
+    tx: &watch::Sender<VaultStatus>,
+    seq: &StdMutex<u64>,
+) -> VaultStatus {
+    for _ in 0..3 {
+        let before = *seq.lock().unwrap_or_else(|e| e.into_inner());
+        let probed = probe_status(paths).await;
+        let mut guard = seq.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == before {
+            *guard = guard.wrapping_add(1);
+            publish_status_if_changed(tx, probed);
+            return probed;
+        }
+    }
+    *tx.borrow()
 }
 
 async fn probe_status(paths: &Paths) -> VaultStatus {
@@ -193,7 +227,11 @@ fn status_from_watch_error(err: &ClientError) -> Option<VaultStatus> {
     }
 }
 
-async fn watch_loop(paths: Paths, status_tx: watch::Sender<VaultStatus>) {
+async fn watch_loop(
+    paths: Paths,
+    status_tx: watch::Sender<VaultStatus>,
+    status_seq: Arc<StdMutex<u64>>,
+) {
     let mut delay = RECONNECT_MIN;
 
     loop {
@@ -205,57 +243,52 @@ async fn watch_loop(paths: Paths, status_tx: watch::Sender<VaultStatus>) {
                         Ok(Some(Change::Watching)) => {
                             watching = true;
                             delay = RECONNECT_MIN;
-                            let status = probe_status(&paths).await;
-                            publish_status_if_changed(&status_tx, status);
+                            probe_and_publish(&paths, &status_tx, &status_seq).await;
                         }
                         Ok(Some(
                             Change::Locked | Change::Unlocked | Change::Resync | Change::Vaults,
                         )) => {
-                            let status = probe_status(&paths).await;
-                            publish_status_if_changed(&status_tx, status);
+                            probe_and_publish(&paths, &status_tx, &status_seq).await;
                         }
                         Ok(Some(Change::Stopping)) => {
-                            publish_status_if_changed(&status_tx, VaultStatus::NotRunning);
+                            publish_status_seq(&status_tx, &status_seq, VaultStatus::NotRunning);
                             break;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {
-                            let status = probe_status(&paths).await;
-                            publish_status_if_changed(&status_tx, status);
+                            probe_and_publish(&paths, &status_tx, &status_seq).await;
                             break;
                         }
                         Err(err) => {
-                            let status = if !watching {
+                            if !watching {
                                 if let Some(mapped) = status_from_watch_error(&err) {
                                     if matches!(
                                         mapped,
                                         VaultStatus::ProtocolMismatch { found: 0, .. }
                                     ) {
-                                        probe_status(&paths).await
+                                        probe_and_publish(&paths, &status_tx, &status_seq).await;
                                     } else {
-                                        mapped
+                                        publish_status_seq(&status_tx, &status_seq, mapped);
                                     }
                                 } else {
-                                    probe_status(&paths).await
+                                    probe_and_publish(&paths, &status_tx, &status_seq).await;
                                 }
                             } else {
-                                probe_status(&paths).await
-                            };
-                            publish_status_if_changed(&status_tx, status);
+                                probe_and_publish(&paths, &status_tx, &status_seq).await;
+                            }
                             break;
                         }
                     }
                 }
             }
-            Err(err) => {
-                let status = match status_from_watch_error(&err) {
-                    Some(VaultStatus::ProtocolMismatch { found: 0, .. }) | None => {
-                        probe_status(&paths).await
-                    }
-                    Some(mapped) => mapped,
-                };
-                publish_status_if_changed(&status_tx, status);
-            }
+            Err(err) => match status_from_watch_error(&err) {
+                Some(VaultStatus::ProtocolMismatch { found: 0, .. }) | None => {
+                    probe_and_publish(&paths, &status_tx, &status_seq).await;
+                }
+                Some(mapped) => {
+                    publish_status_seq(&status_tx, &status_seq, mapped);
+                }
+            },
         }
 
         tokio::time::sleep(delay).await;
@@ -376,8 +409,7 @@ impl DeadboltBackend for LiveDeadboltBackend {
 
     fn unlock(&self) -> BoxFuture<'_, Result<UnlockOutcome, DeadboltError>> {
         Box::pin(async move {
-            let status = probe_status(&self.paths).await;
-            self.publish_status(status);
+            let status = self.refresh_status().await;
             match status {
                 VaultStatus::Ready => Ok(UnlockOutcome::Unlocked),
                 VaultStatus::NotRunning => Err(DeadboltError::NotRunning),
