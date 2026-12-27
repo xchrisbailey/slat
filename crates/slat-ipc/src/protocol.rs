@@ -6,7 +6,7 @@ use std::path::PathBuf;
 pub use slat_core::{HintTarget, Modifiers, SlatId};
 
 /// Wire protocol version exchanged in [`EngineMsg::Ready`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Scroll destination edge for [`HostMsg::ScrollTo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,8 +95,11 @@ pub struct ContextMenuContext {
 }
 
 /// Control, navigation, input, DOM, and autofill messages sent from `slat-app` to `slat-engine`.
+///
+/// Uses serde's externally tagged representation (`{"pointer_event":{...}}`) to avoid the
+/// intermediate `Content` buffering allocation incurred by internally tagged enums.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum HostMsg {
     Hello {
         mach_service: String,
@@ -265,7 +268,7 @@ pub struct PasskeyAssertionPayload {
 
 /// Outcome of a WebAuthn / Passkey IPC request resolved by `slat-app` + Deadbolt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum PasskeyReplyPayload {
     Capabilities { ready: bool },
     Created(PasskeyCreatedPayload),
@@ -275,8 +278,11 @@ pub enum PasskeyReplyPayload {
 }
 
 /// Asynchronous browser, DOM, download, and lifecycle events sent from `slat-engine` to `slat-app`.
+///
+/// Uses serde's externally tagged representation (`{"ready":{"version":2}}`) to avoid the
+/// intermediate `Content` buffering allocation incurred by internally tagged enums.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum EngineMsg {
     Ready {
         version: u32,
@@ -791,15 +797,15 @@ mod tests {
 
     #[test]
     fn wire_tag_and_protocol_version() {
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
         let ready = EngineMsg::Ready {
             version: PROTOCOL_VERSION,
         };
         let line = ready.to_ndjson_line().unwrap();
-        assert_eq!(line, "{\"type\":\"ready\",\"version\":1}\n");
+        assert_eq!(line, "{\"ready\":{\"version\":2}}\n");
 
         let reload = HostMsg::ReloadFilters;
         let line = reload.to_ndjson_line().unwrap();
-        assert_eq!(line, "{\"type\":\"reload_filters\"}\n");
+        assert_eq!(line, "\"reload_filters\"\n");
     }
 }
