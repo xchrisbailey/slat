@@ -70,31 +70,39 @@ pub fn compute_strip_layout(space: SpaceState, viewport_w: f32, viewport_h: f32,
     }
 
     let n = space.slats.len()
+    let slats = space.slats.view_of()
+    let has_focus = space.focused_slat.is_some()
+    let focused_raw = match space.focused_slat {
+        .Some(fid) => fid.raw,
+        .None => 0u64,
+    }
+    let w_half = f32_max(vw * 0.50f32, 1.0f32)
+    let w_three_q = f32_max(vw * 0.75f32, 1.0f32)
+    let w_full = f32_max(vw, 1.0f32)
+
     let rects = Vec.with_capacity<SlatRect>(n)
     let cursor_x = 0.0f32
     for idx in 0..n {
-        if idx > 0u64 {
-            cursor_x = cursor_x + gap
-        }
-        let w = f32_max(vw * space.slats[idx].width_preset.fraction(), 1.0f32)
-        let is_focused = match space.focused_slat {
-            .Some(fid) => fid == space.slats[idx].id,
-            .None => false,
+        let slat_id = slats[idx].id
+        let w = match slats[idx].width_preset {
+            .Half => w_half,
+            .ThreeQuarter => w_three_q,
+            .Full => w_full,
         }
         rects.push(SlatRect {
-            slat_id: space.slats[idx].id,
+            slat_id,
             x: cursor_x,
             y: 0.0f32,
             width: w,
             height: vh,
             visible: false,
             preload: false,
-            focused: is_focused,
+            focused: has_focus && slat_id.raw == focused_raw,
         })
-        cursor_x = cursor_x + w
+        cursor_x = cursor_x + w + gap
     }
 
-    let content_width = cursor_x
+    let content_width = cursor_x - gap
     let max_scroll_x = f32_max(content_width - vw, 0.0f32)
     let scroll_x = if f32_is_finite(space.strip_scroll_x) {
         f32_clamp(space.strip_scroll_x, 0.0f32, max_scroll_x)
@@ -102,31 +110,36 @@ pub fn compute_strip_layout(space: SpaceState, viewport_w: f32, viewport_h: f32,
         0.0f32
     }
 
-    let first_vis: Option<u64> = .None
-    let last_vis: Option<u64> = .None
-    for idx in 0..n {
+    // Rects are monotonically ordered by x: check visibility until rx >= vw, then shift-only.
+    let first_vis: u64 = n
+    let last_vis: u64 = n
+    let idx: u64 = 0u64
+    while idx < n {
         let rx = rects[idx].x - scroll_x
-        let rw = rects[idx].width
-        let is_vis = rx + rw > 0.0f32 && rx < vw
         rects[idx].x = rx
-        rects[idx].visible = is_vis
-        if is_vis {
-            if first_vis.is_none() {
-                first_vis = .Some(idx)
-            }
-            last_vis = .Some(idx)
+        if rx >= vw {
+            idx = idx + 1u64
+            break
         }
+        if rx + rects[idx].width > 0.0f32 {
+            rects[idx].visible = true
+            if first_vis == n {
+                first_vis = idx
+            }
+            last_vis = idx
+        }
+        idx = idx + 1u64
+    }
+    while idx < n {
+        rects[idx].x = rects[idx].x - scroll_x
+        idx = idx + 1u64
     }
 
-    if first_vis is .Some(first) {
-        if first > 0u64 {
-            rects[first - 1u64].preload = true
-        }
+    if first_vis < n && first_vis > 0u64 {
+        rects[first_vis - 1u64].preload = true
     }
-    if last_vis is .Some(last) {
-        if last + 1u64 < n {
-            rects[last + 1u64].preload = true
-        }
+    if last_vis < n && last_vis + 1u64 < n {
+        rects[last_vis + 1u64].preload = true
     }
 
     StripLayout {
@@ -205,7 +218,8 @@ pub fn compute_tile_layout(space: SpaceState, viewport_w: f32, viewport_h: f32, 
     let window_len = if total < 4u64 { total } else { 4u64 }
     let max_start = total - window_len
     let start = if space.tile_window_start > max_start { max_start } else { space.tile_window_start }
-    if space.focused_index() is .Some(focused_idx) {
+    let focused_idx_opt = space.focused_index()
+    if focused_idx_opt is .Some(focused_idx) {
         if focused_idx < start {
             start = focused_idx
         } else if focused_idx >= start + window_len {
@@ -273,37 +287,53 @@ pub fn compute_tile_layout(space: SpaceState, viewport_w: f32, viewport_h: f32, 
         slot_h[3u64] = bottom_h
     }
 
+    let slats = space.slats.view_of()
     let rects = Vec.with_capacity<SlatRect>(total)
-    for idx in 0..total {
-        let focused = match space.focused_slat {
-            .Some(fid) => fid == space.slats[idx].id,
-            .None => false,
-        }
-        if idx >= start && idx < end {
-            let slot = idx - start
-            rects.push(SlatRect {
-                slat_id: space.slats[idx].id,
-                x: slot_x[slot],
-                y: slot_y[slot],
-                width: slot_w[slot],
-                height: slot_h[slot],
-                visible: true,
-                preload: false,
-                focused,
-            })
-        } else {
-            let preload = (start > 0u64 && idx + 1u64 == start) || idx == end
-            rects.push(SlatRect {
-                slat_id: space.slats[idx].id,
-                x: 0.0f32,
-                y: 0.0f32,
-                width: 0.0f32,
-                height: 0.0f32,
-                visible: false,
-                preload,
-                focused,
-            })
-        }
+    for idx in 0..start {
+        rects.push(SlatRect {
+            slat_id: slats[idx].id,
+            x: 0.0f32,
+            y: 0.0f32,
+            width: 0.0f32,
+            height: 0.0f32,
+            visible: false,
+            preload: false,
+            focused: false,
+        })
+    }
+    for slot in 0..window_len {
+        let idx = start + slot
+        rects.push(SlatRect {
+            slat_id: slats[idx].id,
+            x: slot_x[slot],
+            y: slot_y[slot],
+            width: slot_w[slot],
+            height: slot_h[slot],
+            visible: true,
+            preload: false,
+            focused: false,
+        })
+    }
+    for idx in end..total {
+        rects.push(SlatRect {
+            slat_id: slats[idx].id,
+            x: 0.0f32,
+            y: 0.0f32,
+            width: 0.0f32,
+            height: 0.0f32,
+            visible: false,
+            preload: false,
+            focused: false,
+        })
+    }
+    if start > 0u64 {
+        rects[start - 1u64].preload = true
+    }
+    if end < total {
+        rects[end].preload = true
+    }
+    if focused_idx_opt is .Some(fidx) {
+        rects[fidx].focused = true
     }
 
     TileLayout {
@@ -403,32 +433,44 @@ pub fn compute_overview_layout(space: SpaceState, viewport_w: f32, viewport_h: f
         0.0f32
     }
 
+    let slats = space.slats.view_of()
+    let has_focus = space.focused_slat.is_some()
+    let focused_raw = match space.focused_slat {
+        .Some(fid) => fid.raw,
+        .None => 0u64,
+    }
+    let step_x = card_w + gap
+    let step_y = card_h + gap
+    let full_row_w = cols.to_f32() * card_w + (cols - 1u64).to_f32() * gap
+    let full_row_x0 = f32_max((vw - full_row_w) * 0.5f32, 0.0f32)
+
     let cards = Vec.with_capacity<OverviewCardRect>(total)
-    for idx in 0..total {
-        let row = idx / cols
-        let col = idx % cols
-        let row_start = row * cols
-        let rem = total - row_start
+    let idx: u64 = 0u64
+    for row in 0..rows {
+        let y = offset_y + row.to_f32() * step_y
+        let rem = total - idx
         let row_count = if rem < cols { rem } else { cols }
-        let rc_gaps = if row_count > 0u64 { (row_count - 1u64).to_f32() } else { 0.0f32 }
-        let row_w = row_count.to_f32() * card_w + rc_gaps * gap
-        let row_x0 = f32_max((vw - row_w) * 0.5f32, 0.0f32)
-        let x = row_x0 + col.to_f32() * (card_w + gap)
-        let y = offset_y + row.to_f32() * (card_h + gap)
-        let focused = match space.focused_slat {
-            .Some(fid) => fid == space.slats[idx].id,
-            .None => false,
+        let x = if row_count == cols {
+            full_row_x0
+        } else {
+            let rw = row_count.to_f32() * card_w + (row_count - 1u64).to_f32() * gap
+            f32_max((vw - rw) * 0.5f32, 0.0f32)
         }
-        cards.push(OverviewCardRect {
-            slat_id: space.slats[idx].id,
-            x,
-            y,
-            width: card_w,
-            height: card_h,
-            col,
-            row,
-            focused,
-        })
+        for col in 0..row_count {
+            let sid = slats[idx].id
+            cards.push(OverviewCardRect {
+                slat_id: sid,
+                x,
+                y,
+                width: card_w,
+                height: card_h,
+                col,
+                row,
+                focused: has_focus && sid.raw == focused_raw,
+            })
+            x = x + step_x
+            idx = idx + 1u64
+        }
     }
 
     OverviewLayout {

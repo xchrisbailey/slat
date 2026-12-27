@@ -192,8 +192,7 @@ priv fn all_ascii_ws(bytes: [u8]) -> bool {
     true
 }
 
-/// Reads the next non-blank NDJSON line (without trailing `\n`), returning `.None` on clean EOF.
-pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net } fails { IpcError } {
+priv fn IpcReader.next_line_span(mut r: IpcReader) -> Option<u64> needs { std.sys.Net } fails { IpcError } {
     while true {
         let pend_view: [u8] = r.pending.view_of()
         if find_newline(pend_view) is .Some(nl_pos) {
@@ -207,16 +206,7 @@ pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net 
                 r.pending.consume(consumed)
                 continue
             }
-            let decoded: Option<str> = try {
-                .Some(std.text.from_utf8_slice(line_slice)?)
-            } catch {
-                std.Malformed { .. } => .None,
-            }
-            r.pending.consume(consumed)
-            if decoded is .Some(line_str) {
-                return .Some(line_str)
-            }
-            fail IpcError.Io { message: "invalid UTF-8 in NDJSON frame" }
+            return .Some(nl_pos)
         }
 
         if r.pending.len() > r.max_line_bytes {
@@ -251,28 +241,57 @@ pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net 
     .None
 }
 
+/// Reads the next non-blank NDJSON line (without trailing `\n`), returning `.None` on clean EOF.
+pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net } fails { IpcError } {
+    if r.next_line_span()? is .Some(nl_pos) {
+        let consumed = nl_pos + 1u64
+        let decoded: Option<str> = {
+            let line_slice = r.pending.view_range(0u64, nl_pos)
+            try {
+                .Some(std.text.from_utf8_slice(line_slice)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+        r.pending.consume(consumed)
+        if decoded is .Some(line_str) {
+            return .Some(line_str)
+        }
+        fail IpcError.Io { message: "invalid UTF-8 in NDJSON frame" }
+    }
+    .None
+}
+
 /// Reads and decodes the next `HostMsg` from the stream, returning `.None` on clean EOF.
 pub fn IpcReader.recv_host(mut r: IpcReader) -> Option<HostMsg> needs { std.sys.Net } fails { IpcError } {
-    if r.recv_line()? is .Some(line) {
-        let msg = try {
-            HostMsg.from_ndjson_line(line)?
-        } catch {
-            err => fail IpcError.Protocol { err }
+    if r.next_line_span()? is .Some(nl_pos) {
+        let consumed = nl_pos + 1u64
+        let res = {
+            let line_slice = r.pending.view_range(0u64, nl_pos)
+            try { HostMsg.from_ndjson_bytes(line_slice)? }
         }
-        return .Some(msg)
+        r.pending.consume(consumed)
+        match move res {
+            .Ok(msg) => return .Some(move msg),
+            .Err(err) => fail IpcError.Protocol { err },
+        }
     }
     .None
 }
 
 /// Reads and decodes the next `EngineMsg` from the stream, returning `.None` on clean EOF.
 pub fn IpcReader.recv_engine(mut r: IpcReader) -> Option<EngineMsg> needs { std.sys.Net } fails { IpcError } {
-    if r.recv_line()? is .Some(line) {
-        let msg = try {
-            EngineMsg.from_ndjson_line(line)?
-        } catch {
-            err => fail IpcError.Protocol { err }
+    if r.next_line_span()? is .Some(nl_pos) {
+        let consumed = nl_pos + 1u64
+        let res = {
+            let line_slice = r.pending.view_range(0u64, nl_pos)
+            try { EngineMsg.from_ndjson_bytes(line_slice)? }
         }
-        return .Some(msg)
+        r.pending.consume(consumed)
+        match move res {
+            .Ok(msg) => return .Some(move msg),
+            .Err(err) => fail IpcError.Protocol { err },
+        }
     }
     .None
 }

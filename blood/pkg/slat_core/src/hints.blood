@@ -39,47 +39,101 @@ priv fn hint_alphabet_contains(b: u8) -> bool {
     false
 }
 
+priv const HINT_SINGLE_CHARS: [str; 14] = [
+    "s", "a", "d", "f", "j", "k", "l", "e", "w", "c", "m", "p", "g", "h",
+]
+
 /// Generates `count` unique, strictly prefix-free labels using `HINT_ALPHABET`.
+///
+/// Uses direct bijective base-14 Kraft-optimal indexing with an odometer counter
+/// (identical output order to BFS trie expansion, zero intermediate queue or clones).
 pub fn generate_hint_labels(count: u64) -> Vec<str> {
     if count == 0u64 {
         return []
     }
     let alphabet: [u8] = HINT_ALPHABET
     let alpha_len = alphabet.len()
+    let out = Vec.with_capacity<str>(count)
     if count <= alpha_len {
-        let out = Vec.with_capacity<str>(count)
         for i in 0..count {
-            let b = std.bytes.Bytes.with_capacity(1u64)
-            b.push_byte(alphabet[i])
-            out.push(b.to_str() ?? "")
+            out.push(HINT_SINGLE_CHARS[i].clone())
         }
         return move out
     }
 
-    // Ring/cursor queue over Vec<str> to avoid O(n) front removals.
-    let leaves = Vec.with_capacity<str>(count + alpha_len * 2u64)
-    for i in 0..alpha_len {
-        let b = std.bytes.Bytes.with_capacity(1u64)
-        b.push_byte(alphabet[i])
-        leaves.push(b.to_str() ?? "")
-    }
-    let head: u64 = 0u64
-    while leaves.len() - head < count {
-        let prefix = leaves[head].clone()
-        head = head + 1u64
-        let next_cap = prefix.len() + 1u64
-        for i in 0..alpha_len {
-            let buf = std.bytes.Bytes.with_capacity(next_cap)
-            buf.push_str(prefix)
-            buf.push_byte(alphabet[i])
-            leaves.push(buf.to_str() ?? "")
-        }
+    // Number of BFS front expansions needed so A + E * (A - 1) >= count.
+    let head = (count - 2u64) / (alpha_len - 1u64)
+    let cur = head
+    let remaining = count
+
+    // Find starting label length containing BFS node index `cur`.
+    let label_len: u64 = 1u64
+    let base: u64 = 0u64
+    let span: u64 = alpha_len
+    while cur >= base + span {
+        base = base + span
+        span = span * alpha_len
+        label_len = label_len + 1u64
     }
 
-    let out = Vec.with_capacity<str>(count)
-    for i in 0..count {
-        out.push(leaves[head + i].clone())
+    let digits: [u64; 16] = [0u64; 16]
+    let buf: [u8; 16] = [0u8; 16]
+
+    while remaining > 0u64 {
+        let avail = (base + span) - cur
+        let batch = if remaining < avail { remaining } else { avail }
+        let offset = cur - base
+
+        if label_len == 1u64 {
+            for i in 0..batch {
+                out.push(HINT_SINGLE_CHARS[offset + i].clone())
+            }
+        } else {
+            // Decode initial `offset` in base `alpha_len` into `digits[0..label_len]`.
+            let rem_off = offset
+            let pos = label_len
+            while pos > 0u64 {
+                pos = pos - 1u64
+                let d = rem_off % alpha_len
+                rem_off = rem_off / alpha_len
+                digits[pos] = d
+                buf[pos] = alphabet[d]
+            }
+
+            let last = label_len - 1u64
+            let a0 = alphabet[0u64]
+            for _step in 0..batch {
+                out.push(std.text.from_utf8_slice(buf[0u64..label_len]) ?? "")
+                let next_d = digits[last] + 1u64
+                if next_d < alpha_len {
+                    digits[last] = next_d
+                    buf[last] = alphabet[next_d]
+                } else {
+                    digits[last] = 0u64
+                    buf[last] = a0
+                    let carry_pos = last
+                    while carry_pos > 0u64 {
+                        carry_pos = carry_pos - 1u64
+                        let cd = digits[carry_pos] + 1u64
+                        if cd < alpha_len {
+                            digits[carry_pos] = cd
+                            buf[carry_pos] = alphabet[cd]
+                            break
+                        }
+                        digits[carry_pos] = 0u64
+                        buf[carry_pos] = a0
+                    }
+                }
+            }
+        }
+
+        cur = cur + batch
+        remaining = remaining - batch
+        base = base + span
+        span = span * alpha_len
+        label_len = label_len + 1u64
     }
+
     move out
 }
 

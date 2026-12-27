@@ -160,3 +160,145 @@ test "cross-DB schema parity with Rust slat-core SQLite format" {
         assert text.contains("Blood Guide")
     }
 }
+
+priv fn reference_bfs_hint_labels(count: u64) -> Vec<str> {
+    if count == 0u64 {
+        return []
+    }
+    let alphabet: [u8] = HINT_ALPHABET
+    let alpha_len = alphabet.len()
+    let leaves = Vec.with_capacity<str>(count + alpha_len * 2u64)
+    for i in 0..alpha_len {
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(alphabet[i])
+        leaves.push(b.to_str() ?? "")
+    }
+    let head: u64 = 0u64
+    while leaves.len() - head < count {
+        let prefix = leaves[head].clone()
+        head = head + 1u64
+        for i in 0..alpha_len {
+            let buf = std.bytes.Bytes.with_capacity(prefix.len() + 1u64)
+            buf.push_str(prefix)
+            buf.push_byte(alphabet[i])
+            leaves.push(buf.to_str() ?? "")
+        }
+    }
+    let out = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        out.push(leaves[head + i].clone())
+    }
+    move out
+}
+
+test "generate_hint_labels matches reference BFS across boundary counts" {
+    let counts: [u64; 10] = [0u64, 1u64, 13u64, 14u64, 15u64, 27u64, 28u64, 100u64, 210u64, 1000u64]
+    for ci in 0..counts.len() {
+        let c = counts[ci]
+        let fast = generate_hint_labels(c)
+        let expected = reference_bfs_hint_labels(c)
+        assert fast == expected
+    }
+}
+
+test "sqlite history top-K search handles overflow rows, ties, and SQL fallback parity" {
+    provide { SlatSqliteSys } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+
+        let now: i64 = 1766000000i64
+        // Skipped URLs and whitespace-padded URLs/titles
+        store.record_visit("about:blank", "Blank", now)?
+        store.record_visit("devtools://devtools/bundled/inspector.html", "DevTools", now)?
+        store.record_visit("  https://trimmed.example.com/page  ", "  Trimmed Title  ", now)?
+        store.record_visit("https://notitle.example.com", "   ", now)?
+
+        // Long URL + title (> 512 bytes combined) to exercise SLAT_SQLITE_ROW_OVERFLOW fallback
+        let long_seg = std.bytes.Bytes.with_capacity(320u64)
+        long_seg.push_str("https://overflow.example.com/")
+        for _i in 0..300 {
+            long_seg.push_byte(97u8)
+        }
+        let long_url = long_seg.to_str() ?? ""
+        let long_title_buf = std.bytes.Bytes.with_capacity(320u64)
+        long_title_buf.push_str("OverflowQuery ")
+        for _i in 0..300 {
+            long_title_buf.push_byte(98u8)
+        }
+        let long_title = long_title_buf.to_str() ?? ""
+        store.record_visit(long_url, long_title, now)?
+
+        // Equal frecency tie-breaker (both frecency == 1.0, newer last_visit_epoch wins) + complete tie (rowid ASC)
+        store.record_visit("https://tie-2day.example.com", "TieToken TwoVisitsDayOld", now - 86400i64)?
+        store.record_visit("https://tie-2day.example.com", "TieToken TwoVisitsDayOld", now - 86400i64)?
+        store.record_visit("https://tie-now.example.com", "TieToken OneVisitNow", now)?
+        store.record_visit("https://tie-same-a.example.com", "TieToken SameA", now - 100i64)?
+        store.record_visit("https://tie-same-b.example.com", "TieToken SameB", now - 100i64)?
+        for _i in 0..3 {
+            store.record_visit("https://tie-best.example.com", "TieToken Best", now - 50i64)?
+        }
+
+        let ov_hits = store.search_history("OverflowQuery", now, 10u64)?
+        assert ov_hits.len() == 1u64
+        assert ov_hits[0u64].url == long_url
+        assert ov_hits[0u64].title == long_title
+
+        let trim_hits = store.search_history("trimmed", now, 10u64)?
+        assert trim_hits.len() == 1u64
+        assert trim_hits[0u64].url == "https://trimmed.example.com/page"
+        assert trim_hits[0u64].title == "Trimmed Title"
+
+        let notitle_hits = store.search_history("notitle", now, 10u64)?
+        assert notitle_hits.len() == 1u64
+        assert notitle_hits[0u64].title == "https://notitle.example.com"
+
+        // Top-K fast path (limit=20) vs SQL fallback (limit=300) exact parity
+        let fast_hits = store.search_history("TieToken", now, 20u64)?
+        let sql_hits = store.search_history("TieToken", now, 300u64)?
+        assert fast_hits.len() == 5u64
+        assert fast_hits == sql_hits
+        assert fast_hits[0u64].url == "https://tie-best.example.com"
+        assert fast_hits[0u64].visit_count == 3i64
+        assert fast_hits[1u64].url == "https://tie-now.example.com"
+        assert fast_hits[2u64].url == "https://tie-2day.example.com"
+
+        // Empty query returns recent rows
+        let recent = store.search_history("", now, 20u64)?
+        assert recent.len() == 8u64
+    }
+}
+
+test "keyrouter fast path and override transitions preserve exact routing" {
+    let router = KeyRouter.default()
+    // Exercise all bare keys, cmd chords, cmd+shift chords, ctrl chords, opt chords, Escape, and pending reset
+    assert router.route(.Normal, false, KeyStroke.bare("j")) == .Action(.ScrollBy { dx: 0i32, dy: 80i32 })
+    assert router.route(.Normal, false, KeyStroke.bare("k")) == .Action(.ScrollBy { dx: 0i32, dy: -80i32 })
+    assert router.route(.Normal, false, KeyStroke.bare("G")) == .Action(.ScrollBottom)
+    assert router.route(.Normal, false, KeyStroke.bare("f")) == .Action(.EnterHintMode { new_slat: false })
+    assert router.route(.Normal, false, KeyStroke.bare("F")) == .Action(.EnterHintMode { new_slat: true })
+    assert router.route(.Normal, false, KeyStroke.bare("Escape")) == .Action(.ExitToNormal)
+    assert router.route(.Normal, false, KeyStroke.cmd("1")) == .Action(.SwitchSpace(1u64))
+    assert router.route(.Normal, false, KeyStroke.cmd("9")) == .Action(.SwitchSpace(9u64))
+    assert router.route(.Normal, false, KeyStroke.cmd("q")) == .Action(.Quit)
+    assert router.route(.Normal, false, KeyStroke.cmd_shift("t")) == .Action(.ReopenClosedSlat)
+    assert router.route(.Normal, false, KeyStroke.cmd_shift("o")) == .Action(.ToggleOverview)
+    assert router.route(.Normal, false, KeyStroke.cmd("Escape")) == .Action(.ExitToNormal)
+    assert router.route(.Normal, false, KeyStroke { key: "d", modifiers: Modifiers { ctrl: true } }) == .Action(.ScrollBy { dx: 0i32, dy: 320i32 })
+    assert router.route(.Normal, false, KeyStroke { key: "u", modifiers: Modifiers { ctrl: true } }) == .Action(.ScrollBy { dx: 0i32, dy: -320i32 })
+
+    // Pending chord interrupted by cmd chord does not trigger ScrollTop on next 'g'
+    assert router.route(.Normal, false, KeyStroke.bare("g")) == .PendingChord
+    assert router.route(.Normal, false, KeyStroke.cmd("l")) == .Action(.OpenOmnibar)
+    assert router.route(.Normal, false, KeyStroke.bare("g")) == .PendingChord
+    assert router.route(.Normal, false, KeyStroke.bare("g")) == .Action(.ScrollTop)
+
+    // set_overrides toggles fast path cleanly
+    let ov = KeymapOverrides.new()
+    assert ov.set_binding("scroll_down", "n").is_ok()
+    router.set_overrides(move ov)
+    assert router.route(.Normal, false, KeyStroke.bare("j")) == .ForwardToPage
+    assert router.route(.Normal, false, KeyStroke.bare("n")) == .Action(.ScrollBy { dx: 0i32, dy: 80i32 })
+    router.set_overrides(KeymapOverrides.new())
+    assert router.route(.Normal, false, KeyStroke.bare("j")) == .Action(.ScrollBy { dx: 0i32, dy: 80i32 })
+    assert router.route(.Normal, false, KeyStroke.bare("n")) == .ForwardToPage
+}
