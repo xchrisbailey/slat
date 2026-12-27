@@ -6,6 +6,6 @@ Package {
         Dep { name: "slat_privacy" }
         Dep { name: "slat_ipc", allow_ffi: true }
         Dep { name: "slat_deadbolt" }
-        Dep { name: "slat_app" }
+        Dep { name: "slat_app", allow_ffi: true }
     ]
 }
