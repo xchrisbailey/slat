@@ -35,7 +35,7 @@ HOST_BIN="${ROOT_DIR}/target/debug/slat-tear"
 if [[ "$VERIFY_BUGS" -eq 1 ]]; then
   for test_id in ui-state-machine engine-ipc-recovery deadbolt-passkey-async osr-frame-pipeline; do
     echo "==> [plant-bug] ${test_id}"
-    if tear test --host "$HOST_BIN" --test "$test_id" --plant-bug --runs 40 "${EXTRA_ARGS[@]}"; then
+    if tear test --host "$HOST_BIN" --test "$test_id" --plant-bug --runs 40 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; then
       echo "ERROR: ${test_id} failed to catch its planted bug!" >&2
       exit 1
     fi
@@ -52,7 +52,7 @@ run_suite() {
     runs="$DEFAULT_RUNS"
   fi
   echo "==> tear test: ${test_id} (${runs} runs)"
-  tear test --host "$HOST_BIN" --test "$test_id" --runs "$runs" "${EXTRA_ARGS[@]}"
+  tear test --host "$HOST_BIN" --test "$test_id" --runs "$runs" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 }
 
 run_suite ui-state-machine 40
