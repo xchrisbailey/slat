@@ -88,14 +88,24 @@ pub fn compute_strip_layout(
         };
     }
 
-    let mut positions: Vec<(f32, f32)> = Vec::with_capacity(space.slats.len());
+    let len = space.slats.len();
+    let mut rects = Vec::with_capacity(len);
     let mut cursor_x = 0.0_f32;
     for (idx, slat) in space.slats.iter().enumerate() {
         if idx > 0 {
             cursor_x += gap;
         }
         let w = (vw * slat.width_preset.fraction()).max(1.0);
-        positions.push((cursor_x, w));
+        rects.push(SlatRect {
+            slat_id: slat.id,
+            x: cursor_x,
+            y: 0.0,
+            width: w,
+            height: vh,
+            visible: false,
+            preload: false,
+            focused: space.focused_slat == Some(slat.id),
+        });
         cursor_x += w;
     }
 
@@ -107,40 +117,28 @@ pub fn compute_strip_layout(
         0.0
     };
 
-    let mut visible_indices: Vec<bool> = Vec::with_capacity(space.slats.len());
-    for &(world_x, w) in &positions {
-        let screen_left = world_x - scroll_x;
-        let screen_right = screen_left + w;
-        let is_visible = screen_right > 0.0 && screen_left < vw;
-        visible_indices.push(is_visible);
+    let mut first_vis: Option<usize> = None;
+    let mut last_vis: Option<usize> = None;
+    for (idx, rect) in rects.iter_mut().enumerate() {
+        rect.x -= scroll_x;
+        let is_visible = rect.x + rect.width > 0.0 && rect.x < vw;
+        rect.visible = is_visible;
+        if is_visible {
+            if first_vis.is_none() {
+                first_vis = Some(idx);
+            }
+            last_vis = Some(idx);
+        }
     }
 
-    let first_vis = visible_indices.iter().position(|&v| v);
-    let last_vis = visible_indices.iter().rposition(|&v| v);
-
-    let rects = space
-        .slats
-        .iter()
-        .enumerate()
-        .map(|(idx, slat)| {
-            let (world_x, w) = positions[idx];
-            let visible = visible_indices[idx];
-            let preload = match (first_vis, last_vis) {
-                (Some(first), Some(last)) => idx + 1 >= first && idx <= last + 1 && !visible,
-                _ => false,
-            };
-            SlatRect {
-                slat_id: slat.id,
-                x: world_x - scroll_x,
-                y: 0.0,
-                width: w,
-                height: vh,
-                visible,
-                preload,
-                focused: space.focused_slat == Some(slat.id),
-            }
-        })
-        .collect();
+    if let (Some(first), Some(last)) = (first_vis, last_vis) {
+        if first > 0 {
+            rects[first - 1].preload = true;
+        }
+        if last + 1 < len {
+            rects[last + 1].preload = true;
+        }
+    }
 
     StripLayout {
         rects,
@@ -235,11 +233,21 @@ pub fn compute_tile_layout(
     }
     let end = start + window_len;
 
-    let visible_slots: Vec<(f32, f32, f32, f32)> = match window_len {
-        1 => vec![(0.0, 0.0, vw, vh)],
+    let visible_slots: [(f32, f32, f32, f32); 4] = match window_len {
+        1 => [
+            (0.0, 0.0, vw, vh),
+            (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0),
+        ],
         2 => {
             let w = ((vw - gap) * 0.5).max(1.0);
-            vec![(0.0, 0.0, w, vh), (w + gap, 0.0, vw - (w + gap), vh)]
+            [
+                (0.0, 0.0, w, vh),
+                (w + gap, 0.0, vw - (w + gap), vh),
+                (0.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0, 0.0),
+            ]
         }
         3 => {
             let left_w = ((vw - gap) * 0.5).max(1.0);
@@ -248,10 +256,11 @@ pub fn compute_tile_layout(
             let top_h = ((vh - gap) * 0.5).max(1.0);
             let bottom_y = top_h + gap;
             let bottom_h = (vh - bottom_y).max(1.0);
-            vec![
+            [
                 (0.0, 0.0, left_w, vh),
                 (right_x, 0.0, right_w, top_h),
                 (right_x, bottom_y, right_w, bottom_h),
+                (0.0, 0.0, 0.0, 0.0),
             ]
         }
         _ => {
@@ -261,7 +270,7 @@ pub fn compute_tile_layout(
             let top_h = ((vh - gap) * 0.5).max(1.0);
             let bottom_y = top_h + gap;
             let bottom_h = (vh - bottom_y).max(1.0);
-            vec![
+            [
                 (0.0, 0.0, left_w, top_h),
                 (right_x, 0.0, right_w, top_h),
                 (0.0, bottom_y, left_w, bottom_h),
@@ -270,39 +279,35 @@ pub fn compute_tile_layout(
         }
     };
 
-    let rects = space
-        .slats
-        .iter()
-        .enumerate()
-        .map(|(idx, slat)| {
-            let focused = space.focused_slat == Some(slat.id);
-            if idx >= start && idx < end {
-                let (x, y, width, height) = visible_slots[idx - start];
-                SlatRect {
-                    slat_id: slat.id,
-                    x,
-                    y,
-                    width,
-                    height,
-                    visible: true,
-                    preload: false,
-                    focused,
-                }
-            } else {
-                let preload = (start > 0 && idx + 1 == start) || idx == end;
-                SlatRect {
-                    slat_id: slat.id,
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                    visible: false,
-                    preload,
-                    focused,
-                }
-            }
-        })
-        .collect();
+    let mut rects = Vec::with_capacity(total);
+    for (idx, slat) in space.slats.iter().enumerate() {
+        let focused = space.focused_slat == Some(slat.id);
+        if idx >= start && idx < end {
+            let (x, y, width, height) = visible_slots[idx - start];
+            rects.push(SlatRect {
+                slat_id: slat.id,
+                x,
+                y,
+                width,
+                height,
+                visible: true,
+                preload: false,
+                focused,
+            });
+        } else {
+            let preload = (start > 0 && idx + 1 == start) || idx == end;
+            rects.push(SlatRect {
+                slat_id: slat.id,
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                visible: false,
+                preload,
+                focused,
+            });
+        }
+    }
 
     TileLayout {
         rects,

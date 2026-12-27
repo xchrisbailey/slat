@@ -3,7 +3,9 @@ use crate::model::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use url::Url;
@@ -191,6 +193,8 @@ impl Store {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS meta (
@@ -330,15 +334,22 @@ impl Store {
             params![ws.active_space.0.to_string()],
         )?;
 
-        for (space_ord, space) in ws.spaces.iter().enumerate() {
-            let layout_str = match space.layout_mode {
-                LayoutMode::Strip => "strip",
-                LayoutMode::Tile => "tile",
-            };
-            tx.execute(
+        {
+            let mut insert_space = tx.prepare_cached(
                 "INSERT INTO spaces (id, ord, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
+            )?;
+            let mut insert_slat = tx.prepare_cached(
+                "INSERT INTO slats (id, space_id, ord, url, title, width_preset, zoom_level)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+
+            for (space_ord, space) in ws.spaces.iter().enumerate() {
+                let layout_str = match space.layout_mode {
+                    LayoutMode::Strip => "strip",
+                    LayoutMode::Tile => "tile",
+                };
+                insert_space.execute(params![
                     space.id.0 as i64,
                     space_ord as i64,
                     space.name,
@@ -347,19 +358,15 @@ impl Store {
                     space.focused_slat.map(|s| s.0 as i64),
                     space.strip_scroll_x as f64,
                     space.tile_window_start as i64,
-                ],
-            )?;
+                ])?;
 
-            for (slat_ord, slat) in space.slats.iter().enumerate() {
-                let preset_str = match slat.width_preset {
-                    WidthPreset::Half => "half",
-                    WidthPreset::ThreeQuarter => "three_quarter",
-                    WidthPreset::Full => "full",
-                };
-                tx.execute(
-                    "INSERT INTO slats (id, space_id, ord, url, title, width_preset, zoom_level)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
+                for (slat_ord, slat) in space.slats.iter().enumerate() {
+                    let preset_str = match slat.width_preset {
+                        WidthPreset::Half => "half",
+                        WidthPreset::ThreeQuarter => "three_quarter",
+                        WidthPreset::Full => "full",
+                    };
+                    insert_slat.execute(params![
                         slat.id.0 as i64,
                         space.id.0 as i64,
                         slat_ord as i64,
@@ -367,8 +374,8 @@ impl Store {
                         slat.title,
                         preset_str,
                         slat.zoom_level,
-                    ],
-                )?;
+                    ])?;
+                }
             }
         }
 
@@ -378,7 +385,7 @@ impl Store {
 
     /// Loads persisted Spaces and Slats if any exist in the store.
     pub fn load_workspace(&self) -> Result<Option<WorkspaceState>, StoreError> {
-        let mut space_stmt = self.conn.prepare(
+        let mut space_stmt = self.conn.prepare_cached(
             "SELECT id, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start
              FROM spaces ORDER BY ord ASC",
         )?;
@@ -395,56 +402,24 @@ impl Store {
                 .and_then(SpaceContainer::normalize_id)
                 .map(SpaceContainer::Isolated)
                 .unwrap_or(SpaceContainer::Shared);
-            Ok((
-                id,
-                name,
-                if layout_str == "tile" {
-                    LayoutMode::Tile
-                } else {
-                    LayoutMode::Strip
-                },
-                container,
-                focused.map(|v| SlatId(v as u64)),
-                strip_scroll_x as f32,
-                tile_window_start.max(0) as usize,
-            ))
+            let mut space = SpaceState::new(id, name);
+            space.layout_mode = if layout_str == "tile" {
+                LayoutMode::Tile
+            } else {
+                LayoutMode::Strip
+            };
+            space.container = container;
+            space.focused_slat = focused.map(|v| SlatId(v as u64));
+            space.strip_scroll_x = strip_scroll_x as f32;
+            space.tile_window_start = tile_window_start.max(0) as usize;
+            Ok(space)
         })?;
 
         let mut spaces: Vec<SpaceState> = Vec::new();
+        let mut space_idx_by_id: HashMap<SpaceId, usize> = HashMap::new();
         for row in space_rows {
-            let (id, name, layout_mode, container, focused_slat, strip_scroll_x, tile_window_start) =
-                row?;
-            let mut slat_stmt = self.conn.prepare(
-                "SELECT id, url, title, width_preset, zoom_level
-                 FROM slats WHERE space_id = ?1 ORDER BY ord ASC",
-            )?;
-            let slat_rows = slat_stmt.query_map(params![id.0 as i64], |srow| {
-                let sid = SlatId(srow.get::<_, i64>(0)? as u64);
-                let url: String = srow.get(1)?;
-                let title: String = srow.get(2)?;
-                let preset_str: String = srow.get(3)?;
-                let zoom_level: f64 = srow.get(4)?;
-                let mut slat = SlatState::new(sid, url);
-                slat.title = title;
-                slat.width_preset = match preset_str.as_str() {
-                    "half" => WidthPreset::Half,
-                    "full" => WidthPreset::Full,
-                    _ => WidthPreset::ThreeQuarter,
-                };
-                slat.zoom_level = zoom_level;
-                Ok(slat)
-            })?;
-            let mut slats = Vec::new();
-            for slat in slat_rows {
-                slats.push(slat?);
-            }
-            let mut space = SpaceState::new(id, name);
-            space.layout_mode = layout_mode;
-            space.container = container;
-            space.slats = slats;
-            space.focused_slat = focused_slat;
-            space.strip_scroll_x = strip_scroll_x;
-            space.tile_window_start = tile_window_start;
+            let space = row?;
+            space_idx_by_id.insert(space.id, spaces.len());
             spaces.push(space);
         }
 
@@ -452,14 +427,38 @@ impl Store {
             return Ok(None);
         }
 
-        let active_str: Option<String> = self
+        let mut slat_stmt = self.conn.prepare_cached(
+            "SELECT space_id, id, url, title, width_preset, zoom_level
+             FROM slats ORDER BY space_id ASC, ord ASC",
+        )?;
+        let slat_rows = slat_stmt.query_map([], |srow| {
+            let space_id = SpaceId(srow.get::<_, i64>(0)? as u64);
+            let sid = SlatId(srow.get::<_, i64>(1)? as u64);
+            let url: String = srow.get(2)?;
+            let title: String = srow.get(3)?;
+            let preset_str: String = srow.get(4)?;
+            let zoom_level: f64 = srow.get(5)?;
+            let mut slat = SlatState::new(sid, url);
+            slat.title = title;
+            slat.width_preset = match preset_str.as_str() {
+                "half" => WidthPreset::Half,
+                "full" => WidthPreset::Full,
+                _ => WidthPreset::ThreeQuarter,
+            };
+            slat.zoom_level = zoom_level;
+            Ok((space_id, slat))
+        })?;
+        for row in slat_rows {
+            let (space_id, slat) = row?;
+            if let Some(&idx) = space_idx_by_id.get(&space_id) {
+                spaces[idx].slats.push(slat);
+            }
+        }
+
+        let mut meta_stmt = self
             .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'active_space_id'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+            .prepare_cached("SELECT value FROM meta WHERE key = 'active_space_id'")?;
+        let active_str: Option<String> = meta_stmt.query_row([], |row| row.get(0)).optional()?;
         let active_space = active_str.and_then(|s| s.parse::<u64>().ok()).map(SpaceId);
 
         Ok(Some(WorkspaceState::from_persisted(spaces, active_space)))
@@ -481,15 +480,15 @@ impl Store {
         } else {
             title.trim()
         };
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO history (url, title, visit_count, last_visit_epoch)
              VALUES (?1, ?2, 1, ?3)
              ON CONFLICT(url) DO UPDATE SET
                 title = excluded.title,
                 visit_count = history.visit_count + 1,
                 last_visit_epoch = MAX(history.last_visit_epoch, excluded.last_visit_epoch)",
-            params![trimmed_url, display_title, now_epoch],
         )?;
+        stmt.execute(params![trimmed_url, display_title, now_epoch])?;
         Ok(())
     }
 
@@ -502,24 +501,11 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<HistoryHit>, StoreError> {
         let limit_i64 = (limit.max(1)) as i64;
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .filter_map(|tok| {
-                let cleaned: String = tok
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                    .collect();
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(format!("\"{cleaned}\"*"))
-                }
-            })
-            .collect();
+        let fts_query = build_fts_prefix_query(query);
 
-        let mut hits = Vec::new();
-        if tokens.is_empty() {
-            let mut stmt = self.conn.prepare(
+        let mut hits = Vec::with_capacity(limit.min(64));
+        if fts_query.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT url, title, visit_count, last_visit_epoch,
                         (CAST(visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - last_visit_epoch) AS REAL)) / 86400.0)) AS frecency
                  FROM history
@@ -531,8 +517,7 @@ impl Store {
                 hits.push(row?);
             }
         } else {
-            let fts_query = tokens.join(" AND ");
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT h.url, h.title, h.visit_count, h.last_visit_epoch,
                         (CAST(h.visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - h.last_visit_epoch) AS REAL)) / 86400.0)) AS frecency
                  FROM history_fts
@@ -579,59 +564,60 @@ impl Store {
             title.trim()
         };
         let clean_folder = folder.trim();
-        self.conn.execute(
-            "INSERT INTO bookmarks (title, url, folder, space_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(url) DO UPDATE SET
-                title = excluded.title,
-                folder = excluded.folder,
-                space_id = excluded.space_id",
-            params![
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT INTO bookmarks (title, url, folder, space_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    folder = excluded.folder,
+                    space_id = excluded.space_id",
+            )?;
+            stmt.execute(params![
                 display_title,
                 trimmed_url,
                 clean_folder,
                 space_id.map(|s| s.0 as i64),
                 created_at
-            ],
+            ])?;
+        }
+        let mut select = self.conn.prepare_cached(
+            "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1",
         )?;
-        self.conn
-            .query_row(
-                "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1",
-                params![trimmed_url],
-                map_bookmark_record,
-            )
+        select
+            .query_row(params![trimmed_url], map_bookmark_record)
             .map_err(StoreError::from)
     }
 
     pub fn remove_bookmark_by_url(&self, url: &str) -> Result<bool, StoreError> {
-        let affected = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url.trim()])?;
+            .prepare_cached("DELETE FROM bookmarks WHERE url = ?1")?;
+        let affected = stmt.execute(params![url.trim()])?;
         Ok(affected > 0)
     }
 
     pub fn remove_bookmark_by_id(&self, id: i64) -> Result<bool, StoreError> {
-        let affected = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+            .prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?;
+        let affected = stmt.execute(params![id])?;
         Ok(affected > 0)
     }
 
     pub fn is_bookmarked(&self, url: &str) -> Result<bool, StoreError> {
-        let found: Option<i64> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1",
-                params![url.trim()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1")?;
+        let found: Option<i64> = stmt
+            .query_row(params![url.trim()], |row| row.get(0))
             .optional()?;
         Ok(found.is_some())
     }
 
     pub fn list_bookmarks(&self, limit: usize) -> Result<Vec<BookmarkRecord>, StoreError> {
         let limit_i64 = (limit.max(1)) as i64;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, title, url, folder, space_id, created_at
              FROM bookmarks
              ORDER BY created_at DESC, id DESC
@@ -651,13 +637,12 @@ impl Store {
         query: &str,
         limit: usize,
     ) -> Result<Vec<BookmarkRecord>, StoreError> {
-        let tokens: Vec<String> = fts_prefix_tokens(query);
-        if tokens.is_empty() {
+        let fts_query = build_fts_prefix_query(query);
+        if fts_query.is_empty() {
             return self.list_bookmarks(limit);
         }
         let limit_i64 = (limit.max(1)) as i64;
-        let fts_query = tokens.join(" AND ");
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT b.id, b.title, b.url, b.folder, b.space_id, b.created_at
              FROM bookmarks_fts
              JOIN bookmarks b ON b.id = bookmarks_fts.rowid
@@ -666,7 +651,7 @@ impl Store {
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![fts_query, limit_i64], map_bookmark_record)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(limit.min(64));
         for row in rows {
             out.push(row?);
         }
@@ -676,12 +661,14 @@ impl Store {
     /// Exports all bookmarks in standard Netscape Bookmark HTML format.
     pub fn export_bookmarks_html(&self) -> Result<String, StoreError> {
         let items = self.list_bookmarks(10_000)?;
+        let item_count = items.len();
         let mut by_folder: BTreeMap<String, Vec<BookmarkRecord>> = BTreeMap::new();
         for item in items {
             by_folder.entry(item.folder.clone()).or_default().push(item);
         }
 
-        let mut out = String::from(
+        let mut out = String::with_capacity(256 + item_count * 128);
+        out.push_str(
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
              <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
              <TITLE>Bookmarks</TITLE>\n\
@@ -691,25 +678,22 @@ impl Store {
         for (folder, records) in by_folder {
             if folder.is_empty() {
                 for rec in records {
-                    out.push_str(&format!(
-                        "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
-                        html_escape(&rec.url),
-                        rec.created_at,
-                        html_escape(&rec.title),
-                    ));
+                    out.push_str("    <DT><A HREF=\"");
+                    write_html_escaped(&mut out, &rec.url);
+                    let _ = write!(out, "\" ADD_DATE=\"{}\">", rec.created_at);
+                    write_html_escaped(&mut out, &rec.title);
+                    out.push_str("</A>\n");
                 }
             } else {
-                out.push_str(&format!(
-                    "    <DT><H3>{}</H3>\n    <DL><p>\n",
-                    html_escape(&folder)
-                ));
+                out.push_str("    <DT><H3>");
+                write_html_escaped(&mut out, &folder);
+                out.push_str("</H3>\n    <DL><p>\n");
                 for rec in records {
-                    out.push_str(&format!(
-                        "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
-                        html_escape(&rec.url),
-                        rec.created_at,
-                        html_escape(&rec.title),
-                    ));
+                    out.push_str("        <DT><A HREF=\"");
+                    write_html_escaped(&mut out, &rec.url);
+                    let _ = write!(out, "\" ADD_DATE=\"{}\">", rec.created_at);
+                    write_html_escaped(&mut out, &rec.title);
+                    out.push_str("</A>\n");
                 }
                 out.push_str("    </DL><p>\n");
             }
@@ -720,89 +704,129 @@ impl Store {
 
     /// Imports bookmarks from Netscape Bookmark HTML (`<H3>` folders and `<A HREF="...">Title</A>`).
     pub fn import_bookmarks_html(&self, html: &str, now: i64) -> Result<usize, StoreError> {
-        let mut imported = 0_usize;
-        let mut current_folder = String::new();
-        let lower = html.to_ascii_lowercase();
-        let mut cursor = 0_usize;
+        self.conn.execute_batch("SAVEPOINT import_bookmarks")?;
+        let res = (|| -> Result<usize, StoreError> {
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT INTO bookmarks (title, url, folder, space_id, created_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    folder = excluded.folder,
+                    space_id = excluded.space_id",
+            )?;
 
-        while cursor < lower.len() {
-            if let Some(rel) = lower[cursor..].find('<') {
-                let tag_start = cursor + rel;
-                let Some(rel_end) = lower[tag_start..].find('>') else {
-                    break;
-                };
-                let tag_end = tag_start + rel_end;
-                let tag_lower = &lower[tag_start..=tag_end];
-                let tag_raw = &html[tag_start..=tag_end];
+            let mut imported = 0_usize;
+            let mut current_folder = String::new();
+            let lower = html.to_ascii_lowercase();
+            let mut cursor = 0_usize;
 
-                if tag_lower.starts_with("<h3") {
-                    if let Some(close_rel) = lower[tag_end + 1..].find("</h3>") {
-                        let name_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
-                        current_folder = html_unescape(name_raw.trim());
-                        cursor = tag_end + 1 + close_rel + 5;
+            while cursor < lower.len() {
+                if let Some(rel) = lower[cursor..].find('<') {
+                    let tag_start = cursor + rel;
+                    let Some(rel_end) = lower[tag_start..].find('>') else {
+                        break;
+                    };
+                    let tag_end = tag_start + rel_end;
+                    let tag_lower = &lower[tag_start..=tag_end];
+                    let tag_raw = &html[tag_start..=tag_end];
+
+                    if tag_lower.starts_with("<h3") {
+                        if let Some(close_rel) = lower[tag_end + 1..].find("</h3>") {
+                            let name_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
+                            current_folder = html_unescape(name_raw.trim()).into_owned();
+                            cursor = tag_end + 1 + close_rel + 5;
+                            continue;
+                        }
+                    } else if tag_lower.starts_with("</dl>") {
+                        current_folder.clear();
+                    } else if tag_lower.starts_with("<a ")
+                        && let Some(href) = extract_html_attr(tag_raw, tag_lower, "href=")
+                        && let Some(close_rel) = lower[tag_end + 1..].find("</a>")
+                    {
+                        let title_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
+                        let url = html_unescape(href.trim());
+                        let trimmed_url = url.trim();
+                        if !trimmed_url.is_empty()
+                            && (trimmed_url.starts_with("http://")
+                                || trimmed_url.starts_with("https://"))
+                        {
+                            let title = html_unescape(title_raw.trim());
+                            let display_title = if title.trim().is_empty() {
+                                trimmed_url
+                            } else {
+                                title.trim()
+                            };
+                            stmt.execute(params![
+                                display_title,
+                                trimmed_url,
+                                current_folder.trim(),
+                                now,
+                            ])?;
+                            imported += 1;
+                        }
+                        cursor = tag_end + 1 + close_rel + 4;
                         continue;
                     }
-                } else if tag_lower.starts_with("</dl>") {
-                    current_folder.clear();
-                } else if tag_lower.starts_with("<a ")
-                    && let Some(href) = extract_html_attr(tag_raw, "href")
-                    && let Some(close_rel) = lower[tag_end + 1..].find("</a>")
-                {
-                    let title_raw = &html[tag_end + 1..tag_end + 1 + close_rel];
-                    let url = html_unescape(href.trim());
-                    let title = html_unescape(title_raw.trim());
-                    if !url.is_empty()
-                        && (url.starts_with("http://") || url.starts_with("https://"))
-                    {
-                        self.upsert_bookmark(&title, &url, &current_folder, None, now)?;
-                        imported += 1;
-                    }
-                    cursor = tag_end + 1 + close_rel + 4;
-                    continue;
+                    cursor = tag_end + 1;
+                } else {
+                    break;
                 }
-                cursor = tag_end + 1;
-            } else {
-                break;
+            }
+            Ok(imported)
+        })();
+
+        match res {
+            Ok(imported) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT import_bookmarks")?;
+                Ok(imported)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT import_bookmarks; RELEASE SAVEPOINT import_bookmarks;",
+                );
+                Err(err)
             }
         }
-        Ok(imported)
     }
 
     /// Reads per-host preferences, returning defaults if none are stored.
     pub fn get_site_pref(&self, host: &str) -> Result<SitePref, StoreError> {
-        let normalized = host.trim().to_ascii_lowercase();
-        let pref = self
+        let normalized = lowercase_ascii_cow(host.trim());
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1",
-                params![normalized],
-                |row| {
-                    let zoom_level: f64 = row.get(0)?;
-                    let shield_int: i64 = row.get(1)?;
-                    Ok(SitePref {
-                        zoom_level,
-                        shield_enabled: shield_int != 0,
-                    })
-                },
-            )
+            .prepare_cached("SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1")?;
+        let pref = stmt
+            .query_row(params![normalized.as_ref()], |row| {
+                let zoom_level: f64 = row.get(0)?;
+                let shield_int: i64 = row.get(1)?;
+                Ok(SitePref {
+                    zoom_level,
+                    shield_enabled: shield_int != 0,
+                })
+            })
             .optional()?;
         Ok(pref.unwrap_or_default())
     }
 
     /// Upserts per-host zoom level and shield toggle.
     pub fn set_site_pref(&self, host: &str, pref: SitePref) -> Result<(), StoreError> {
-        let normalized = host.trim().to_ascii_lowercase();
+        let normalized = lowercase_ascii_cow(host.trim());
         if normalized.is_empty() {
             return Ok(());
         }
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO site_prefs (host, zoom_level, shield_enabled)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(host) DO UPDATE SET
                 zoom_level = excluded.zoom_level,
                 shield_enabled = excluded.shield_enabled",
-            params![normalized, pref.zoom_level, i64::from(pref.shield_enabled)],
         )?;
+        stmt.execute(params![
+            normalized.as_ref(),
+            pref.zoom_level,
+            i64::from(pref.shield_enabled)
+        ])?;
         Ok(())
     }
 
@@ -887,21 +911,35 @@ impl Store {
     }
 }
 
-fn fts_prefix_tokens(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .filter_map(|tok| {
-            let cleaned: String = tok
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                .collect();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(format!("\"{cleaned}\"*"))
+fn lowercase_ascii_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn build_fts_prefix_query(query: &str) -> String {
+    let mut out = String::new();
+    for tok in query.split_whitespace() {
+        let start_len = out.len();
+        if !out.is_empty() {
+            out.push_str(" AND ");
+        }
+        out.push('"');
+        let content_start = out.len();
+        for c in tok.chars() {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                out.push(c);
             }
-        })
-        .collect()
+        }
+        if out.len() == content_start {
+            out.truncate(start_len);
+        } else {
+            out.push_str("\"*");
+        }
+    }
+    out
 }
 
 fn map_history_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
@@ -926,34 +964,45 @@ fn map_bookmark_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkReco
     })
 }
 
-fn html_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
+fn write_html_escaped(out: &mut String, raw: &str) {
+    let bytes = raw.as_bytes();
+    let mut last = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < idx {
+            out.push_str(&raw[last..idx]);
         }
+        out.push_str(esc);
+        last = idx + 1;
     }
-    out
+    if last < raw.len() {
+        out.push_str(&raw[last..]);
+    }
 }
 
-fn html_unescape(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn html_unescape(raw: &str) -> Cow<'_, str> {
+    if !raw.as_bytes().contains(&b'&') {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        raw.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
-fn extract_html_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let lower = tag.to_ascii_lowercase();
-    let needle = format!("{attr}=");
-    let pos = lower.find(&needle)?;
-    let rest = tag[pos + needle.len()..].trim_start();
+fn extract_html_attr<'a>(tag: &'a str, tag_lower: &str, needle_lower: &str) -> Option<&'a str> {
+    let pos = tag_lower.find(needle_lower)?;
+    let rest = tag[pos + needle_lower.len()..].trim_start();
     if let Some(after_q) = rest.strip_prefix('"') {
         let end = after_q.find('"')?;
         Some(&after_q[..end])

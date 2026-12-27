@@ -341,44 +341,49 @@ impl KeyRouter {
         if let Some(action) = self.overrides.lookup_cmd(key, mods) {
             return Some(action);
         }
-        let lower = key.to_ascii_lowercase();
-        let (action_id, action) = match (lower.as_str(), mods.shift) {
-            ("escape", _) => return Some(Action::ExitToNormal),
-            ("l", false) => ("open_omnibar_cmd", Action::OpenOmnibar),
-            ("k", false) => ("open_space_switcher", Action::OpenSpaceSwitcher),
-            ("t", false) => ("new_slat", Action::NewSlat),
-            ("t", true) => ("reopen_closed_slat_cmd", Action::ReopenClosedSlat),
-            ("o", true) => ("toggle_overview_cmd", Action::ToggleOverview),
-            ("w", false) => ("close_slat_cmd", Action::CloseSlat),
-            ("r", false) => ("reload", Action::Reload),
-            ("d", false) => ("toggle_bookmark", Action::ToggleBookmark),
-            ("b", true) => ("open_bookmarks", Action::OpenBookmarks),
-            ("y", false) => ("open_history", Action::OpenHistory),
-            ("f", false) => ("open_find", Action::OpenFind),
-            ("i", true) => ("toggle_devtools", Action::ToggleDevTools),
-            ("j", true) => ("toggle_downloads", Action::ToggleDownloads),
-            ("p", true) => ("open_deadbolt_picker", Action::OpenDeadboltPicker),
-            ("s", true) => ("toggle_sidebar", Action::ToggleSidebar),
-            ("?", _) | ("/", true) => ("toggle_help", Action::ToggleHelp),
-            (",", false) => ("toggle_settings", Action::ToggleSettings),
-            ("[", false) => return Some(Action::FocusSlatDelta(-1)),
-            ("]", false) => return Some(Action::FocusSlatDelta(1)),
-            ("{", true) | ("[", true) => return Some(Action::MoveSlatDelta(-1)),
-            ("}", true) | ("]", true) => return Some(Action::MoveSlatDelta(1)),
-            ("=", _) | ("+", _) => ("zoom_in", Action::ZoomIn),
-            ("-", false) => ("zoom_out", Action::ZoomOut),
-            ("0", false) => ("zoom_reset", Action::ZoomReset),
-            ("q", false) => return Some(Action::Quit),
-            ("1", false) => return Some(Action::SwitchSpace(1)),
-            ("2", false) => return Some(Action::SwitchSpace(2)),
-            ("3", false) => return Some(Action::SwitchSpace(3)),
-            ("4", false) => return Some(Action::SwitchSpace(4)),
-            ("5", false) => return Some(Action::SwitchSpace(5)),
-            ("6", false) => return Some(Action::SwitchSpace(6)),
-            ("7", false) => return Some(Action::SwitchSpace(7)),
-            ("8", false) => return Some(Action::SwitchSpace(8)),
-            ("9", false) => return Some(Action::SwitchSpace(9)),
-            _ => return None,
+        let bytes = key.as_bytes();
+        let (action_id, action) = if bytes.len() == 1 {
+            match (bytes[0].to_ascii_lowercase(), mods.shift) {
+                (b'l', false) => ("open_omnibar_cmd", Action::OpenOmnibar),
+                (b'k', false) => ("open_space_switcher", Action::OpenSpaceSwitcher),
+                (b't', false) => ("new_slat", Action::NewSlat),
+                (b't', true) => ("reopen_closed_slat_cmd", Action::ReopenClosedSlat),
+                (b'o', true) => ("toggle_overview_cmd", Action::ToggleOverview),
+                (b'w', false) => ("close_slat_cmd", Action::CloseSlat),
+                (b'r', false) => ("reload", Action::Reload),
+                (b'd', false) => ("toggle_bookmark", Action::ToggleBookmark),
+                (b'b', true) => ("open_bookmarks", Action::OpenBookmarks),
+                (b'y', false) => ("open_history", Action::OpenHistory),
+                (b'f', false) => ("open_find", Action::OpenFind),
+                (b'i', true) => ("toggle_devtools", Action::ToggleDevTools),
+                (b'j', true) => ("toggle_downloads", Action::ToggleDownloads),
+                (b'p', true) => ("open_deadbolt_picker", Action::OpenDeadboltPicker),
+                (b's', true) => ("toggle_sidebar", Action::ToggleSidebar),
+                (b'?', _) | (b'/', true) => ("toggle_help", Action::ToggleHelp),
+                (b',', false) => ("toggle_settings", Action::ToggleSettings),
+                (b'[', false) => return Some(Action::FocusSlatDelta(-1)),
+                (b']', false) => return Some(Action::FocusSlatDelta(1)),
+                (b'{', true) | (b'[', true) => return Some(Action::MoveSlatDelta(-1)),
+                (b'}', true) | (b']', true) => return Some(Action::MoveSlatDelta(1)),
+                (b'=', _) | (b'+', _) => ("zoom_in", Action::ZoomIn),
+                (b'-', false) => ("zoom_out", Action::ZoomOut),
+                (b'0', false) => ("zoom_reset", Action::ZoomReset),
+                (b'q', false) => return Some(Action::Quit),
+                (b'1', false) => return Some(Action::SwitchSpace(1)),
+                (b'2', false) => return Some(Action::SwitchSpace(2)),
+                (b'3', false) => return Some(Action::SwitchSpace(3)),
+                (b'4', false) => return Some(Action::SwitchSpace(4)),
+                (b'5', false) => return Some(Action::SwitchSpace(5)),
+                (b'6', false) => return Some(Action::SwitchSpace(6)),
+                (b'7', false) => return Some(Action::SwitchSpace(7)),
+                (b'8', false) => return Some(Action::SwitchSpace(8)),
+                (b'9', false) => return Some(Action::SwitchSpace(9)),
+                _ => return None,
+            }
+        } else if key.eq_ignore_ascii_case("escape") {
+            return Some(Action::ExitToNormal);
+        } else {
+            return None;
         };
         if self.overrides.is_action_rebound(action_id) {
             None

@@ -39,22 +39,40 @@ pub fn generate_hint_labels(count: usize) -> Vec<String> {
     if count == 0 {
         return Vec::new();
     }
-    let alphabet: Vec<char> = HINT_ALPHABET.chars().collect();
-    let mut leaves: VecDeque<String> = alphabet.iter().map(|c| c.to_string()).collect();
+    let alphabet = HINT_ALPHABET.as_bytes();
+    if count <= alphabet.len() {
+        let mut out = Vec::with_capacity(count);
+        for &b in &alphabet[..count] {
+            let mut s = String::with_capacity(1);
+            s.push(b as char);
+            out.push(s);
+        }
+        return out;
+    }
+
+    let mut leaves: VecDeque<String> = VecDeque::with_capacity(count + alphabet.len());
+    for &b in alphabet {
+        let mut s = String::with_capacity(1);
+        s.push(b as char);
+        leaves.push_back(s);
+    }
 
     while leaves.len() < count {
         let Some(prefix) = leaves.pop_front() else {
             break;
         };
-        for &ch in &alphabet {
-            let mut next = String::with_capacity(prefix.len() + 1);
+        let next_cap = prefix.len() + 1;
+        for &b in alphabet {
+            let mut next = String::with_capacity(next_cap);
             next.push_str(&prefix);
-            next.push(ch);
+            next.push(b as char);
             leaves.push_back(next);
         }
     }
 
-    leaves.into_iter().take(count).collect()
+    let mut out = Vec::with_capacity(count);
+    out.extend(leaves.into_iter().take(count));
+    out
 }
 
 /// Incremental Hint mode matching session.
@@ -87,18 +105,29 @@ impl HintSession {
             return HintStep::Pending;
         }
         self.typed.push(lower);
-        let matches: Vec<&HintEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.label.starts_with(&self.typed))
-            .collect();
+        let typed = self.typed.as_str();
+        let mut first_match: Option<&HintEntry> = None;
+        let mut match_count = 0usize;
+        for entry in &self.entries {
+            if entry.label.starts_with(typed) {
+                match_count += 1;
+                if match_count == 1 {
+                    first_match = Some(entry);
+                } else {
+                    break;
+                }
+            }
+        }
 
-        if matches.is_empty() {
+        if match_count == 0 {
             self.typed.pop();
             return HintStep::NoMatch;
         }
-        if matches.len() == 1 && matches[0].label == self.typed {
-            return HintStep::Matched(matches[0].target.clone());
+        if match_count == 1
+            && let Some(entry) = first_match
+            && entry.label == self.typed
+        {
+            return HintStep::Matched(entry.target.clone());
         }
         HintStep::Pending
     }
@@ -108,14 +137,19 @@ impl HintSession {
         self.typed.pop().is_some()
     }
 
-    /// Returns all currently matching `(entry, matched_prefix_len)` pairs.
-    pub fn visible_entries(&self) -> Vec<(&HintEntry, usize)> {
-        let prefix_len = self.typed.len();
+    /// Iterates over all currently matching `(entry, matched_prefix_len)` pairs without allocating.
+    pub fn iter_visible(&self) -> impl Iterator<Item = (&HintEntry, usize)> {
+        let prefix = self.typed.as_str();
+        let prefix_len = prefix.len();
         self.entries
             .iter()
-            .filter(|e| e.label.starts_with(&self.typed))
-            .map(|e| (e, prefix_len))
-            .collect()
+            .filter(move |e| e.label.starts_with(prefix))
+            .map(move |e| (e, prefix_len))
+    }
+
+    /// Returns all currently matching `(entry, matched_prefix_len)` pairs.
+    pub fn visible_entries(&self) -> Vec<(&HintEntry, usize)> {
+        self.iter_visible().collect()
     }
 }
 
@@ -165,18 +199,29 @@ impl OverviewHintSession {
             return OverviewHintStep::Pending;
         }
         self.typed.push(lower);
-        let matches: Vec<&OverviewHintEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.label.starts_with(&self.typed))
-            .collect();
+        let typed = self.typed.as_str();
+        let mut first_match: Option<&OverviewHintEntry> = None;
+        let mut match_count = 0usize;
+        for entry in &self.entries {
+            if entry.label.starts_with(typed) {
+                match_count += 1;
+                if match_count == 1 {
+                    first_match = Some(entry);
+                } else {
+                    break;
+                }
+            }
+        }
 
-        if matches.is_empty() {
+        if match_count == 0 {
             self.typed.pop();
             return OverviewHintStep::NoMatch;
         }
-        if matches.len() == 1 && matches[0].label == self.typed {
-            return OverviewHintStep::Matched(matches[0].slat_id);
+        if match_count == 1
+            && let Some(entry) = first_match
+            && entry.label == self.typed
+        {
+            return OverviewHintStep::Matched(entry.slat_id);
         }
         OverviewHintStep::Pending
     }
@@ -194,6 +239,22 @@ impl OverviewHintSession {
     /// Returns `(entry, matches_current_prefix, matched_prefix_len)` for `slat_id`.
     pub fn entry_for(&self, slat_id: SlatId) -> Option<(&OverviewHintEntry, bool, usize)> {
         let entry = self.entries.iter().find(|e| e.slat_id == slat_id)?;
+        let matches = entry.label.starts_with(&self.typed);
+        let matched_len = if matches { self.typed.len() } else { 0 };
+        Some((entry, matches, matched_len))
+    }
+
+    /// O(1) indexed lookup when `entries` aligns with `space.slats`, falling back to `entry_for`.
+    pub fn entry_at(
+        &self,
+        index: usize,
+        slat_id: SlatId,
+    ) -> Option<(&OverviewHintEntry, bool, usize)> {
+        let entry = self
+            .entries
+            .get(index)
+            .filter(|e| e.slat_id == slat_id)
+            .or_else(|| self.entries.iter().find(|e| e.slat_id == slat_id))?;
         let matches = entry.label.starts_with(&self.typed);
         let matched_len = if matches { self.typed.len() } else { 0 };
         Some((entry, matches, matched_len))
