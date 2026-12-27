@@ -21,17 +21,33 @@ FORBIDDEN_STDERR = (
 )
 
 
+def resolve_engine_binary(bundle_dir: str) -> str | None:
+    """Resolve slat-engine binary from a packaged App bundle or standalone Engine bundle."""
+    candidates = (
+        os.path.join(bundle_dir, "Contents/Resources/Slat Engine.app/Contents/MacOS/slat-engine"),
+        os.path.join(
+            bundle_dir, "Contents/Resources/Slat Engine Blood.app/Contents/MacOS/slat-engine"
+        ),
+        os.path.join(bundle_dir, "Contents/MacOS/slat-engine"),
+    )
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def main() -> int:
     if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <path/to/Slat.app>", file=sys.stderr)
+        print(
+            f"usage: {sys.argv[0]} <path/to/Slat.app|Slat Blood.app|Slat Engine*.app>",
+            file=sys.stderr,
+        )
         return 2
 
     app_dir = sys.argv[1]
-    engine_bin = os.path.join(
-        app_dir, "Contents/Resources/Slat Engine.app/Contents/MacOS/slat-engine"
-    )
-    if not os.path.isfile(engine_bin) or not os.access(engine_bin, os.X_OK):
-        print(f"error: missing executable {engine_bin}", file=sys.stderr)
+    engine_bin = resolve_engine_binary(app_dir)
+    if engine_bin is None:
+        print(f"error: missing slat-engine executable under {app_dir}", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory(prefix="slat-engine-smoke-") as td:
@@ -68,28 +84,30 @@ def main() -> int:
 
             conn.settimeout(1.0)
 
-            def send(msg: dict) -> None:
+            def send(msg: object) -> None:
                 assert conn is not None
                 conn.sendall((json.dumps(msg) + "\n").encode("utf-8"))
 
             send(
                 {
-                    "type": "hello",
-                    "mach_service": "dev.slat.smoke.dummy",
-                    "profile_dir": prof_dir,
-                    "filter_dir": filt_dir,
-                    "widevine_cdm_path": None,
+                    "hello": {
+                        "mach_service": "dev.slat.smoke.dummy",
+                        "profile_dir": prof_dir,
+                        "filter_dir": filt_dir,
+                        "widevine_cdm_path": None,
+                    }
                 }
             )
             send(
                 {
-                    "type": "create_slat",
-                    "slat_id": 1,
-                    "url": f"data:text/html,<title>{EXPECTED_TITLE}</title><h1>OK</h1>",
-                    "width_pt": 800.0,
-                    "height_pt": 600.0,
-                    "scale": 2.0,
-                    "container_id": None,
+                    "create_slat": {
+                        "slat_id": 1,
+                        "url": f"data:text/html,<title>{EXPECTED_TITLE}</title><h1>OK</h1>",
+                        "width_pt": 800.0,
+                        "height_pt": 600.0,
+                        "scale": 2.0,
+                        "container_id": None,
+                    }
                 }
             )
 
@@ -110,18 +128,20 @@ def main() -> int:
                     if not line.strip():
                         continue
                     msg = json.loads(line)
-                    msg_type = msg.get("type")
-                    if msg_type == "ready":
-                        saw_ready = True
-                    elif (
-                        msg_type == "slat_meta"
-                        and msg.get("title") == EXPECTED_TITLE
-                        and msg.get("is_loading") is False
-                    ):
-                        saw_loaded_title = True
+                    if isinstance(msg, dict):
+                        if "ready" in msg:
+                            saw_ready = True
+                        elif "slat_meta" in msg:
+                            meta = msg["slat_meta"]
+                            if (
+                                isinstance(meta, dict)
+                                and meta.get("title") == EXPECTED_TITLE
+                                and meta.get("is_loading") is False
+                            ):
+                                saw_loaded_title = True
 
             try:
-                send({"type": "shutdown"})
+                send("shutdown")
             except OSError:
                 pass
         finally:

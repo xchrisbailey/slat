@@ -29,6 +29,11 @@ done
 
 cd "$BLOOD_DIR"
 
+if [[ -x "$ROOT_DIR/scripts/prepare-cef-headers.sh" ]]; then
+  echo "==> prepare-cef-headers.sh"
+  "$ROOT_DIR/scripts/prepare-cef-headers.sh"
+fi
+
 if [[ "$VERIFY_BUGS" -eq 1 ]]; then
   if [[ -f "$BLOOD_DIR/pkg/slat_verify/src/planted_bugs.blood" || -f "$BLOOD_DIR/pkg/slat_verify/planted_bugs.blood" ]]; then
     echo "==> blood run slat_verify.verify_bugs"

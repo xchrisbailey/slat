@@ -6,7 +6,7 @@ Package {
         Dep { name: "slat_ipc", allow_ffi: true }
         Dep { name: "slat_privacy" }
         Dep { name: "slat_deadbolt" }
-        Dep { name: "slat_engine" }
+        Dep { name: "slat_engine", allow_ffi: true }
         Dep { name: "slat_app" }
         Dep { name: "verify", source: .Blood }
     ]
