@@ -42,10 +42,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <os/lock.h>
 #include <pthread.h>
+#include <servers/bootstrap.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -242,6 +245,617 @@ static uint8_t *utf8_copy_from_userfree(cef_string_userfree_t uf, size_t *out_le
     return res;
 }
 
+// Zero-malloc stack ASCII UTF-16 -> UTF-8 fast path with heap fallback for non-ASCII / long strings.
+#define SLAT_UTF8_STACK_CAP 2048
+
+typedef struct {
+    uint8_t stack[SLAT_UTF8_STACK_CAP];
+    uint8_t *heap;
+    const uint8_t *ptr;
+    size_t len;
+} slat_utf8_scratch_t;
+
+static void utf8_scratch_from_userfree(cef_string_userfree_t uf, slat_utf8_scratch_t *out) {
+    out->heap = NULL;
+    out->ptr = NULL;
+    out->len = 0;
+    if (uf == NULL) {
+        return;
+    }
+    if (uf->str != NULL && uf->length > 0) {
+        size_t n = uf->length;
+        if (n < SLAT_UTF8_STACK_CAP) {
+            bool all_ascii = true;
+            for (size_t i = 0; i < n; i++) {
+                char16_t ch = uf->str[i];
+                if (ch >= 0x80) {
+                    all_ascii = false;
+                    break;
+                }
+                out->stack[i] = (uint8_t)ch;
+            }
+            if (all_ascii) {
+                out->stack[n] = '\0';
+                out->ptr = out->stack;
+                out->len = n;
+                if (g_cef.userfree_utf16_free != NULL) {
+                    g_cef.userfree_utf16_free(uf);
+                }
+                return;
+            }
+        }
+        size_t hlen = 0;
+        uint8_t *h = utf8_copy_from_cef_str(uf, &hlen);
+        out->heap = h;
+        out->ptr = h;
+        out->len = hlen;
+    }
+    if (g_cef.userfree_utf16_free != NULL) {
+        g_cef.userfree_utf16_free(uf);
+    }
+}
+
+static void utf8_scratch_free(slat_utf8_scratch_t *s) {
+    if (s->heap != NULL) {
+        free(s->heap);
+        s->heap = NULL;
+    }
+    s->ptr = NULL;
+    s->len = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Latency Event-Driven Main Loop (CFRunLoopSource + External Pump)
+// ---------------------------------------------------------------------------
+
+static CFRunLoopRef g_main_runloop = NULL;
+static CFRunLoopSourceRef g_wake_source = NULL;
+static _Atomic bool g_loop_woken = false;
+// 0 = idle, 1 = immediate CEF work requested, >1 = monotonic deadline in ns
+static _Atomic uint64_t g_cef_next_work_ns = 0;
+// 0 = not sleeping in CFRunLoopRunInMode, >0 = sleep deadline in ns
+static _Atomic uint64_t g_sleep_deadline_ns = 0;
+
+static inline uint64_t monotonic_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void wake_source_perform(void *info) {
+    (void)info;
+}
+
+static void init_main_runloop_wake_source(void) {
+    if (g_wake_source != NULL) {
+        return;
+    }
+    g_main_runloop = CFRunLoopGetMain();
+    if (g_main_runloop != NULL) {
+        CFRetain(g_main_runloop);
+    }
+    CFRunLoopSourceContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.version = 0;
+    ctx.perform = wake_source_perform;
+    g_wake_source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    if (g_wake_source != NULL && g_main_runloop != NULL) {
+        CFRunLoopAddSource(g_main_runloop, g_wake_source, kCFRunLoopCommonModes);
+    }
+}
+
+void slat_cef_wake_main_loop(void) {
+    atomic_store_explicit(&g_loop_woken, true, memory_order_seq_cst);
+    CFRunLoopSourceRef src = g_wake_source;
+    CFRunLoopRef rl = g_main_runloop;
+    if (src != NULL && rl != NULL) {
+        CFRunLoopSourceSignal(src);
+        CFRunLoopWakeUp(rl);
+    }
+}
+
+void slat_cef_wake_event_loop(void) {
+    slat_cef_wake_main_loop();
+}
+
+// ---------------------------------------------------------------------------
+// Direct Zero-Hop Mach IOSurface Transmitter (Wire-Compatible with slat_mach.c)
+// ---------------------------------------------------------------------------
+
+#define SLAT_DIRECT_MACH_FRAME_MSG_ID 0x534C4154 // 'SLAT'
+#define SLAT_DIRECT_BOOTSTRAP_MAX_LEN 128
+#define SLAT_DIRECT_TX_CACHE_CAP      4
+
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port_desc;
+    uint64_t slat_id;
+    uint64_t frame_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale_x100;
+} slat_direct_mach_frame_msg_t;
+
+static_assert(sizeof(slat_direct_mach_frame_msg_t) == 72, "slat_direct_mach_frame_msg_t must be 72 bytes");
+static_assert(offsetof(slat_direct_mach_frame_msg_t, slat_id) == 40, "slat_id offset must be 40");
+
+typedef struct {
+    IOSurfaceID surface_id;
+    mach_port_t io_port;
+} slat_direct_tx_cache_entry_t;
+
+static os_unfair_lock g_mach_tx_lock = OS_UNFAIR_LOCK_INIT;
+static mach_port_t g_mach_remote_port = MACH_PORT_NULL;
+static uint32_t g_mach_cache_len = 0;
+static uint32_t g_mach_next_evict = 0;
+static slat_direct_tx_cache_entry_t g_mach_cache[SLAT_DIRECT_TX_CACHE_CAP];
+
+int32_t slat_cef_connect_mach_tx(const uint8_t *service_name, size_t service_name_len) {
+    if (service_name == NULL || service_name_len == 0 || service_name_len >= SLAT_DIRECT_BOOTSTRAP_MAX_LEN) {
+        return 0;
+    }
+    char c_name[SLAT_DIRECT_BOOTSTRAP_MAX_LEN];
+    for (size_t i = 0; i < service_name_len; i++) {
+        if (service_name[i] == 0) {
+            return 0;
+        }
+        c_name[i] = (char)service_name[i];
+    }
+    c_name[service_name_len] = '\0';
+
+    mach_port_t remote_port = MACH_PORT_NULL;
+    kern_return_t kr = bootstrap_look_up(bootstrap_port, c_name, &remote_port);
+    if (kr != KERN_SUCCESS || remote_port == MACH_PORT_NULL) {
+        fprintf(stderr, "slat-engine: failed Mach bootstrap_look_up(%s): kr=%d\n", c_name, (int)kr);
+        return 0;
+    }
+
+    mach_port_t old_remote = MACH_PORT_NULL;
+    mach_port_t old_cached[SLAT_DIRECT_TX_CACHE_CAP];
+    uint32_t old_len = 0;
+
+    os_unfair_lock_lock(&g_mach_tx_lock);
+    old_remote = g_mach_remote_port;
+    g_mach_remote_port = remote_port;
+    old_len = g_mach_cache_len;
+    for (uint32_t i = 0; i < old_len; i++) {
+        old_cached[i] = g_mach_cache[i].io_port;
+        g_mach_cache[i].surface_id = 0;
+        g_mach_cache[i].io_port = MACH_PORT_NULL;
+    }
+    g_mach_cache_len = 0;
+    g_mach_next_evict = 0;
+    os_unfair_lock_unlock(&g_mach_tx_lock);
+
+    mach_port_t task_self = mach_task_self();
+    for (uint32_t i = 0; i < old_len; i++) {
+        if (old_cached[i] != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(task_self, old_cached[i]);
+        }
+    }
+    if (old_remote != MACH_PORT_NULL) {
+        (void)mach_port_deallocate(task_self, old_remote);
+    }
+    return 1;
+}
+
+void slat_cef_close_mach_tx(void) {
+    mach_port_t old_remote = MACH_PORT_NULL;
+    mach_port_t old_cached[SLAT_DIRECT_TX_CACHE_CAP];
+    uint32_t old_len = 0;
+
+    os_unfair_lock_lock(&g_mach_tx_lock);
+    old_remote = g_mach_remote_port;
+    g_mach_remote_port = MACH_PORT_NULL;
+    old_len = g_mach_cache_len;
+    for (uint32_t i = 0; i < old_len; i++) {
+        old_cached[i] = g_mach_cache[i].io_port;
+        g_mach_cache[i].surface_id = 0;
+        g_mach_cache[i].io_port = MACH_PORT_NULL;
+    }
+    g_mach_cache_len = 0;
+    g_mach_next_evict = 0;
+    os_unfair_lock_unlock(&g_mach_tx_lock);
+
+    mach_port_t task_self = mach_task_self();
+    for (uint32_t i = 0; i < old_len; i++) {
+        if (old_cached[i] != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(task_self, old_cached[i]);
+        }
+    }
+    if (old_remote != MACH_PORT_NULL) {
+        (void)mach_port_deallocate(task_self, old_remote);
+    }
+}
+
+static void direct_mach_tx_send_iosurface(
+    IOSurfaceRef surf,
+    uint64_t slat_id,
+    uint64_t frame_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t scale_x100
+) {
+    if (surf == NULL) {
+        return;
+    }
+    IOSurfaceID surf_id = IOSurfaceGetID(surf);
+    mach_port_t fallback_remote = MACH_PORT_NULL;
+
+    if (surf_id != 0) {
+        mach_port_t evicted_port = MACH_PORT_NULL;
+        os_unfair_lock_lock(&g_mach_tx_lock);
+        mach_port_t remote_port = g_mach_remote_port;
+        if (remote_port == MACH_PORT_NULL) {
+            os_unfair_lock_unlock(&g_mach_tx_lock);
+            return;
+        }
+        mach_port_t cached_port = MACH_PORT_NULL;
+        for (uint32_t i = 0; i < g_mach_cache_len; i++) {
+            if (g_mach_cache[i].surface_id == surf_id) {
+                cached_port = g_mach_cache[i].io_port;
+                break;
+            }
+        }
+        if (cached_port == MACH_PORT_NULL) {
+            cached_port = IOSurfaceCreateMachPort(surf);
+            if (cached_port == MACH_PORT_NULL) {
+                os_unfair_lock_unlock(&g_mach_tx_lock);
+                return;
+            }
+            if (g_mach_cache_len < SLAT_DIRECT_TX_CACHE_CAP) {
+                uint32_t idx = g_mach_cache_len++;
+                g_mach_cache[idx].surface_id = surf_id;
+                g_mach_cache[idx].io_port = cached_port;
+            } else {
+                uint32_t idx = g_mach_next_evict;
+                g_mach_next_evict = (idx + 1u) % SLAT_DIRECT_TX_CACHE_CAP;
+                evicted_port = g_mach_cache[idx].io_port;
+                g_mach_cache[idx].surface_id = surf_id;
+                g_mach_cache[idx].io_port = cached_port;
+            }
+        }
+
+        slat_direct_mach_frame_msg_t msg = {
+            .header = {
+                .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                .msgh_size = (mach_msg_size_t)sizeof(msg),
+                .msgh_remote_port = remote_port,
+                .msgh_local_port = MACH_PORT_NULL,
+                .msgh_voucher_port = MACH_PORT_NULL,
+                .msgh_id = SLAT_DIRECT_MACH_FRAME_MSG_ID,
+            },
+            .body = { .msgh_descriptor_count = 1 },
+            .port_desc = {
+                .name = cached_port,
+                .pad1 = 0,
+                .pad2 = 0,
+                .disposition = MACH_MSG_TYPE_COPY_SEND,
+                .type = MACH_MSG_PORT_DESCRIPTOR,
+            },
+            .slat_id = slat_id,
+            .frame_id = frame_id,
+            .width = width,
+            .height = height,
+            .scale_x100 = scale_x100,
+        };
+
+        kern_return_t kr = mach_msg(
+            &msg.header,
+            MACH_SEND_MSG | MACH_SEND_TIMEOUT | MACH_SEND_OVERRIDE,
+            (mach_msg_size_t)sizeof(msg),
+            0,
+            MACH_PORT_NULL,
+            0,
+            MACH_PORT_NULL
+        );
+        if (kr == MACH_SEND_TIMED_OUT) {
+            // Retain a temporary send right for the blocking fallback outside the lock.
+            if (mach_port_mod_refs(mach_task_self(), remote_port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
+                fallback_remote = remote_port;
+            }
+        }
+        os_unfair_lock_unlock(&g_mach_tx_lock);
+
+        if (evicted_port != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(mach_task_self(), evicted_port);
+        }
+        if (kr != MACH_SEND_TIMED_OUT) {
+            return;
+        }
+    } else {
+        os_unfair_lock_lock(&g_mach_tx_lock);
+        mach_port_t remote_port = g_mach_remote_port;
+        if (remote_port != MACH_PORT_NULL &&
+            mach_port_mod_refs(mach_task_self(), remote_port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
+            fallback_remote = remote_port;
+        }
+        os_unfair_lock_unlock(&g_mach_tx_lock);
+    }
+
+    if (fallback_remote == MACH_PORT_NULL) {
+        return;
+    }
+
+    mach_port_t io_port = IOSurfaceCreateMachPort(surf);
+    if (io_port != MACH_PORT_NULL) {
+        slat_direct_mach_frame_msg_t msg = {
+            .header = {
+                .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                .msgh_size = (mach_msg_size_t)sizeof(msg),
+                .msgh_remote_port = fallback_remote,
+                .msgh_local_port = MACH_PORT_NULL,
+                .msgh_voucher_port = MACH_PORT_NULL,
+                .msgh_id = SLAT_DIRECT_MACH_FRAME_MSG_ID,
+            },
+            .body = { .msgh_descriptor_count = 1 },
+            .port_desc = {
+                .name = io_port,
+                .pad1 = 0,
+                .pad2 = 0,
+                .disposition = MACH_MSG_TYPE_MOVE_SEND,
+                .type = MACH_MSG_PORT_DESCRIPTOR,
+            },
+            .slat_id = slat_id,
+            .frame_id = frame_id,
+            .width = width,
+            .height = height,
+            .scale_x100 = scale_x100,
+        };
+        kern_return_t kr = mach_msg(
+            &msg.header,
+            MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+            (mach_msg_size_t)sizeof(msg),
+            0,
+            MACH_PORT_NULL,
+            1000,
+            MACH_PORT_NULL
+        );
+        if (kr != MACH_MSG_SUCCESS) {
+            (void)mach_port_deallocate(mach_task_self(), io_port);
+        }
+    }
+    (void)mach_port_deallocate(mach_task_self(), fallback_remote);
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous Policy Worker RPC (TID_IO & UI -> Dedicated Blood policy_worker)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    slat_policy_req_hdr_t hdr;
+    const uint8_t *slots[3];
+    size_t lens[3];
+} slat_policy_req_state_t;
+
+typedef struct {
+    int32_t status;
+    int32_t set_referrer;
+    int32_t referrer_policy;
+    char *redirect_url;
+    size_t redirect_url_len;
+    char *referrer_url;
+    size_t referrer_url_len;
+    char gpc_name[32];
+    size_t gpc_name_len;
+    char gpc_val[32];
+    size_t gpc_val_len;
+    uint8_t *out_str;
+    size_t out_str_len;
+} slat_policy_resp_state_t;
+
+static pthread_mutex_t g_policy_call_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_policy_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_policy_req_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_policy_resp_cv = PTHREAD_COND_INITIALIZER;
+static bool g_policy_req_ready = false;
+static bool g_policy_worker_busy = false;
+static bool g_policy_resp_ready = false;
+static bool g_policy_shutdown = false;
+static slat_policy_req_state_t g_policy_req = {0};
+static slat_policy_resp_state_t g_policy_resp = {0};
+static uint8_t *g_policy_ui_out = NULL;
+static size_t g_policy_ui_out_len = 0;
+
+static void clear_policy_resp_fields(void) {
+    free(g_policy_resp.redirect_url);
+    free(g_policy_resp.referrer_url);
+    free(g_policy_resp.out_str);
+    memset(&g_policy_resp, 0, sizeof(g_policy_resp));
+}
+
+int32_t slat_cef_policy_wait_req(slat_policy_req_hdr_t *out_req) {
+    pthread_mutex_lock(&g_policy_mu);
+    while (!g_policy_req_ready && !g_policy_shutdown) {
+        pthread_cond_wait(&g_policy_req_cv, &g_policy_mu);
+    }
+    if (g_policy_shutdown) {
+        pthread_mutex_unlock(&g_policy_mu);
+        if (out_req != NULL) {
+            memset(out_req, 0, sizeof(*out_req));
+        }
+        return SLAT_POLICY_OP_SHUTDOWN;
+    }
+    g_policy_req_ready = false;
+    g_policy_worker_busy = true;
+    slat_policy_req_hdr_t hdr = g_policy_req.hdr;
+    pthread_mutex_unlock(&g_policy_mu);
+
+    if (out_req != NULL) {
+        *out_req = hdr;
+    }
+    return hdr.op;
+}
+
+uint64_t slat_cef_policy_copy_slot(int32_t slot, uint8_t *out_buf, size_t out_cap) {
+    if (slot < 0 || slot >= 3 || out_buf == NULL || out_cap == 0) {
+        return 0;
+    }
+    const uint8_t *src = g_policy_req.slots[slot];
+    size_t len = g_policy_req.lens[slot];
+    if (src == NULL || len == 0) {
+        return 0;
+    }
+    size_t n = len < out_cap ? len : out_cap;
+    memcpy(out_buf, src, n);
+    return (uint64_t)n;
+}
+
+void slat_cef_policy_reply_resource(
+    int32_t allow,
+    const uint8_t *redirect_url,
+    size_t redirect_url_len,
+    int32_t set_referrer,
+    const uint8_t *referrer_url,
+    size_t referrer_url_len,
+    int32_t referrer_policy,
+    const uint8_t *gpc_name,
+    size_t gpc_name_len,
+    const uint8_t *gpc_val,
+    size_t gpc_val_len
+) {
+    pthread_mutex_lock(&g_policy_mu);
+    clear_policy_resp_fields();
+    g_policy_resp.status = allow;
+    g_policy_resp.set_referrer = set_referrer;
+    g_policy_resp.referrer_policy = referrer_policy;
+    if (redirect_url != NULL && redirect_url_len > 0) {
+        g_policy_resp.redirect_url = dup_bytes_cstr(redirect_url, redirect_url_len);
+        g_policy_resp.redirect_url_len = redirect_url_len;
+    }
+    if (set_referrer != 0) {
+        g_policy_resp.referrer_url =
+            referrer_url_len > 0 ? dup_bytes_cstr(referrer_url, referrer_url_len) : dup_bytes_cstr(NULL, 0);
+        g_policy_resp.referrer_url_len = referrer_url_len;
+    }
+    if (gpc_name != NULL && gpc_name_len > 0 && gpc_name_len < sizeof(g_policy_resp.gpc_name)) {
+        memcpy(g_policy_resp.gpc_name, gpc_name, gpc_name_len);
+        g_policy_resp.gpc_name[gpc_name_len] = '\0';
+        g_policy_resp.gpc_name_len = gpc_name_len;
+    }
+    if (gpc_val != NULL && gpc_val_len > 0 && gpc_val_len < sizeof(g_policy_resp.gpc_val)) {
+        memcpy(g_policy_resp.gpc_val, gpc_val, gpc_val_len);
+        g_policy_resp.gpc_val[gpc_val_len] = '\0';
+        g_policy_resp.gpc_val_len = gpc_val_len;
+    }
+    g_policy_worker_busy = false;
+    g_policy_resp_ready = true;
+    pthread_cond_broadcast(&g_policy_resp_cv);
+    pthread_mutex_unlock(&g_policy_mu);
+}
+
+void slat_cef_policy_reply_str(int32_t status, const uint8_t *out_str, size_t out_str_len) {
+    pthread_mutex_lock(&g_policy_mu);
+    clear_policy_resp_fields();
+    g_policy_resp.status = status;
+    if (out_str != NULL && out_str_len > 0) {
+        uint8_t *copy = (uint8_t *)malloc(out_str_len + 1);
+        if (copy != NULL) {
+            memcpy(copy, out_str, out_str_len);
+            copy[out_str_len] = '\0';
+            g_policy_resp.out_str = copy;
+            g_policy_resp.out_str_len = out_str_len;
+        }
+    }
+    g_policy_worker_busy = false;
+    g_policy_resp_ready = true;
+    pthread_cond_broadcast(&g_policy_resp_cv);
+    pthread_mutex_unlock(&g_policy_mu);
+}
+
+int32_t slat_cef_policy_call(
+    int32_t op,
+    uint64_t slat_id,
+    int32_t flag,
+    const uint8_t *arg0,
+    size_t arg0_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    pthread_mutex_lock(&g_policy_call_mu);
+    pthread_mutex_lock(&g_policy_mu);
+    if (g_policy_shutdown) {
+        pthread_mutex_unlock(&g_policy_mu);
+        pthread_mutex_unlock(&g_policy_call_mu);
+        return 0;
+    }
+    memset(&g_policy_req, 0, sizeof(g_policy_req));
+    g_policy_req.hdr.op = op;
+    g_policy_req.hdr.flag = flag;
+    g_policy_req.hdr.slat_id = slat_id;
+    g_policy_req.hdr.len0 = (uint64_t)arg0_len;
+    g_policy_req.slots[0] = arg0;
+    g_policy_req.lens[0] = arg0_len;
+    g_policy_resp_ready = false;
+    g_policy_req_ready = true;
+    pthread_cond_signal(&g_policy_req_cv);
+
+    while (!g_policy_resp_ready && !(g_policy_shutdown && !g_policy_worker_busy)) {
+        pthread_cond_wait(&g_policy_resp_cv, &g_policy_mu);
+    }
+
+    int32_t status = 0;
+    uint8_t *resp_str = NULL;
+    size_t resp_len = 0;
+    if (g_policy_resp_ready) {
+        status = g_policy_resp.status;
+        resp_str = g_policy_resp.out_str;
+        resp_len = g_policy_resp.out_str_len;
+        g_policy_resp.out_str = NULL;
+        g_policy_resp.out_str_len = 0;
+        clear_policy_resp_fields();
+        g_policy_resp_ready = false;
+    } else {
+        g_policy_req_ready = false;
+    }
+    pthread_mutex_unlock(&g_policy_mu);
+
+    free(g_policy_ui_out);
+    g_policy_ui_out = NULL;
+    g_policy_ui_out_len = 0;
+
+    if (out_len != NULL) {
+        *out_len = (uint64_t)resp_len;
+    }
+    if (resp_str != NULL && resp_len > 0) {
+        if (out_buf != NULL && out_cap >= resp_len) {
+            memcpy(out_buf, resp_str, resp_len);
+            free(resp_str);
+        } else {
+            // Keep for immediate follow-up `slat_cef_policy_copy_ui_out`.
+            g_policy_ui_out = resp_str;
+            g_policy_ui_out_len = resp_len;
+        }
+    } else {
+        free(resp_str);
+    }
+    pthread_mutex_unlock(&g_policy_call_mu);
+    return status;
+}
+
+uint64_t slat_cef_policy_copy_ui_out(uint8_t *out_buf, size_t out_cap) {
+    if (g_policy_ui_out == NULL || g_policy_ui_out_len == 0 || out_buf == NULL || out_cap == 0) {
+        return 0;
+    }
+    size_t n = g_policy_ui_out_len < out_cap ? g_policy_ui_out_len : out_cap;
+    memcpy(out_buf, g_policy_ui_out, n);
+    free(g_policy_ui_out);
+    g_policy_ui_out = NULL;
+    g_policy_ui_out_len = 0;
+    return (uint64_t)n;
+}
+
+void slat_cef_policy_shutdown(void) {
+    pthread_mutex_lock(&g_policy_mu);
+    g_policy_shutdown = true;
+    pthread_cond_broadcast(&g_policy_req_cv);
+    pthread_cond_broadcast(&g_policy_resp_cv);
+    pthread_mutex_unlock(&g_policy_mu);
+}
+
 // ---------------------------------------------------------------------------
 // Thread-safe Event Queue (CEF callbacks -> Blood main loop)
 // ---------------------------------------------------------------------------
@@ -256,10 +870,8 @@ typedef struct slat_ev_node_s {
 } slat_ev_node_t;
 
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
 static slat_ev_node_t *g_ev_head = NULL;
 static slat_ev_node_t *g_ev_tail = NULL;
-static bool g_ev_woken = false;
 static slat_ev_node_t *g_current_ev = NULL;
 
 static void free_ev_node(slat_ev_node_t *node) {
@@ -326,9 +938,8 @@ static void push_ev_node(slat_ev_node_t *node) {
         g_ev_tail->next = node;
         g_ev_tail = node;
     }
-    g_ev_woken = true;
-    pthread_cond_signal(&g_ev_cv);
     pthread_mutex_unlock(&g_ev_mu);
+    slat_cef_wake_main_loop();
 }
 
 int32_t slat_cef_poll_event(slat_cef_event_t *out_ev) {
@@ -374,29 +985,58 @@ uint64_t slat_cef_event_copy_bytes(int32_t slot, uint8_t *out_buf, size_t out_ca
     return (uint64_t)n;
 }
 
-void slat_cef_wait_events_timeout_ms(int32_t timeout_ms) {
-    if (timeout_ms <= 0) {
+void slat_cef_pump_runloop_once(int32_t max_timeout_ms) {
+    if (max_timeout_ms <= 0) {
+        return;
+    }
+    if (atomic_exchange_explicit(&g_loop_woken, false, memory_order_acq_rel)) {
         return;
     }
     pthread_mutex_lock(&g_ev_mu);
-    if (g_ev_head == NULL && !g_ev_woken) {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        struct timespec ts;
-        int64_t total_ns = (int64_t)tv.tv_usec * 1000LL + (int64_t)timeout_ms * 1000000LL;
-        ts.tv_sec = tv.tv_sec + (time_t)(total_ns / 1000000000LL);
-        ts.tv_nsec = (long)(total_ns % 1000000000LL);
-        (void)pthread_cond_timedwait(&g_ev_cv, &g_ev_mu, &ts);
+    bool has_ev = (g_ev_head != NULL);
+    pthread_mutex_unlock(&g_ev_mu);
+    if (has_ev) {
+        return;
     }
-    g_ev_woken = false;
-    pthread_mutex_unlock(&g_ev_mu);
-}
 
-void slat_cef_wake_event_loop(void) {
-    pthread_mutex_lock(&g_ev_mu);
-    g_ev_woken = true;
-    pthread_cond_signal(&g_ev_cv);
-    pthread_mutex_unlock(&g_ev_mu);
+    uint64_t now = monotonic_now_ns();
+    uint64_t wait_ns = (uint64_t)max_timeout_ms * 1000000ULL;
+    uint64_t next_work = atomic_load_explicit(&g_cef_next_work_ns, memory_order_acquire);
+    if (next_work == 1ULL) {
+        return;
+    }
+    if (next_work > 1ULL) {
+        if (next_work <= now) {
+            return;
+        }
+        uint64_t rem = next_work - now;
+        if (rem < wait_ns) {
+            wait_ns = rem;
+        }
+    }
+
+    uint64_t sleep_dl = now + wait_ns;
+    atomic_store_explicit(&g_sleep_deadline_ns, sleep_dl, memory_order_seq_cst);
+
+    if (atomic_exchange_explicit(&g_loop_woken, false, memory_order_seq_cst)) {
+        atomic_store_explicit(&g_sleep_deadline_ns, 0ULL, memory_order_release);
+        return;
+    }
+    uint64_t recheck = atomic_load_explicit(&g_cef_next_work_ns, memory_order_seq_cst);
+    if (recheck != 0ULL && recheck < sleep_dl) {
+        if (recheck == 1ULL || recheck <= now) {
+            atomic_store_explicit(&g_sleep_deadline_ns, 0ULL, memory_order_release);
+            return;
+        }
+        wait_ns = recheck - now;
+        sleep_dl = recheck;
+        atomic_store_explicit(&g_sleep_deadline_ns, sleep_dl, memory_order_seq_cst);
+    }
+
+    @autoreleasepool {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)wait_ns / 1e9, true);
+    }
+    atomic_store_explicit(&g_sleep_deadline_ns, 0ULL, memory_order_release);
 }
 
 void slat_cef_surface_release(uint64_t surface_ref) {
@@ -428,6 +1068,10 @@ typedef struct {
     float height_pt;
     float scale;
     bool visible;
+    bool resize_pending;
+    uint64_t resize_generation;
+    uint64_t last_accepted_generation;
+    uint64_t next_frame_id;
     cef_browser_t *browser;
     cef_registration_t *devtools_reg;
 } slat_browser_slot_t;
@@ -436,12 +1080,6 @@ typedef struct {
     char *cache_path;
     cef_request_context_t *ctx;
 } slat_container_ctx_t;
-
-typedef struct {
-    uint64_t pending_id;
-    cef_request_t *request;
-    cef_callback_t *callback;
-} slat_pending_resource_t;
 
 typedef struct {
     uint64_t download_id;
@@ -467,11 +1105,6 @@ static size_t g_slots_cap = 0;
 static slat_container_ctx_t *g_containers = NULL;
 static size_t g_containers_len = 0;
 static size_t g_containers_cap = 0;
-
-static slat_pending_resource_t *g_pending_res = NULL;
-static size_t g_pending_res_len = 0;
-static size_t g_pending_res_cap = 0;
-static uint64_t g_next_pending_id = 1;
 
 static slat_pending_download_t *g_pending_dl = NULL;
 static size_t g_pending_dl_len = 0;
@@ -797,6 +1430,38 @@ static void CEF_CALLBACK bph_on_before_child_process_launch(
     CEF_RELEASE(command_line);
 }
 
+static void CEF_CALLBACK bph_on_schedule_message_pump_work(
+    cef_browser_process_handler_t *self,
+    int64_t delay_ms
+) {
+    (void)self;
+    if (delay_ms <= 0) {
+        atomic_store_explicit(&g_cef_next_work_ns, 1ULL, memory_order_seq_cst);
+        slat_cef_wake_main_loop();
+        return;
+    }
+    int64_t clamped_ms = delay_ms > 60000 ? 60000 : delay_ms;
+    uint64_t target = monotonic_now_ns() + (uint64_t)clamped_ms * 1000000ULL;
+    if (target <= 1ULL) {
+        target = 2ULL;
+    }
+    uint64_t cur = atomic_load_explicit(&g_cef_next_work_ns, memory_order_acquire);
+    for (;;) {
+        if (cur == 1ULL || (cur != 0ULL && cur <= target)) {
+            break;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_cef_next_work_ns, &cur, target,
+                memory_order_seq_cst, memory_order_acquire)) {
+            uint64_t sleep_dl = atomic_load_explicit(&g_sleep_deadline_ns, memory_order_seq_cst);
+            if (sleep_dl != 0ULL && target < sleep_dl) {
+                slat_cef_wake_main_loop();
+            }
+            break;
+        }
+    }
+}
+
 static slat_bph_t *create_bph(void) {
     slat_bph_t *b = (slat_bph_t *)calloc(1, sizeof(slat_bph_t));
     if (b == NULL) {
@@ -805,6 +1470,7 @@ static slat_bph_t *create_bph(void) {
     INIT_CEF_RC_BASE(b, cef_browser_process_handler_t, slat_bph);
     b->cef.on_context_initialized = bph_on_context_initialized;
     b->cef.on_before_child_process_launch = bph_on_before_child_process_launch;
+    b->cef.on_schedule_message_pump_work = bph_on_schedule_message_pump_work;
     return b;
 }
 
@@ -1103,6 +1769,30 @@ static void CEF_CALLBACK rh_on_paint(
     CEF_RELEASE(browser);
 }
 
+static inline float sanitize_positive_f32(float v, float fallback) {
+    return (isfinite(v) && v > 0.0f) ? v : fallback;
+}
+
+static inline uint32_t u32_abs_diff(uint32_t a, uint32_t b) {
+    return a >= b ? (a - b) : (b - a);
+}
+
+static inline void slot_expected_pixel_size(
+    const slat_browser_slot_t *slot,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    float wf = roundf(slot->width_pt * slot->scale);
+    float hf = roundf(slot->height_pt * slot->scale);
+    *out_w = wf > 1.0f ? (uint32_t)wf : 1u;
+    *out_h = hf > 1.0f ? (uint32_t)hf : 1u;
+}
+
+static inline uint32_t slot_scale_x100(const slat_browser_slot_t *slot) {
+    float sf = roundf(slot->scale * 100.0f);
+    return sf > 1.0f ? (uint32_t)sf : 1u;
+}
+
 static void CEF_CALLBACK rh_on_accelerated_paint(
     cef_render_handler_t *base,
     cef_browser_t *browser,
@@ -1115,17 +1805,65 @@ static void CEF_CALLBACK rh_on_accelerated_paint(
     (void)dirtyRects;
     slat_render_handler_t *self = (slat_render_handler_t *)base;
     if (type == PET_VIEW && info != NULL && info->shared_texture_io_surface != NULL) {
-        CFRetain((CFTypeRef)info->shared_texture_io_surface);
-        slat_ev_node_t *node = alloc_ev_node(SLAT_CEF_EV_ACCEL_PAINT, self->slat_id);
-        if (node != NULL) {
-            node->ev.u64_a = (uint64_t)(uintptr_t)info->shared_texture_io_surface;
-            node->ev.i32_a = info->extra.coded_size.width > 0 ? info->extra.coded_size.width : 0;
-            node->ev.i32_b = info->extra.coded_size.height > 0 ? info->extra.coded_size.height : 0;
-            node->ev.i32_c = info->extra.content_rect.width > 0 ? info->extra.content_rect.width : 0;
-            node->ev.i32_d = info->extra.content_rect.height > 0 ? info->extra.content_rect.height : 0;
-            push_ev_node(node);
-        } else {
-            CFRelease((CFTypeRef)info->shared_texture_io_surface);
+        bool should_send = false;
+        uint32_t accept_w = 0;
+        uint32_t accept_h = 0;
+        uint32_t scale_x100 = 100;
+        uint64_t frame_id = 0;
+
+        pthread_mutex_lock(&g_state_mu);
+        slat_browser_slot_t *slot = find_slot_locked(self->slat_id);
+        if (slot != NULL && slot->visible) {
+            uint32_t exp_w = 1, exp_h = 1;
+            slot_expected_pixel_size(slot, &exp_w, &exp_h);
+
+            uint32_t cw = info->extra.coded_size.width > 0 ? (uint32_t)info->extra.coded_size.width : 0u;
+            uint32_t ch = info->extra.coded_size.height > 0 ? (uint32_t)info->extra.coded_size.height : 0u;
+            uint32_t coded_w = (cw > 0u && ch > 0u) ? cw : exp_w;
+            uint32_t coded_h = (cw > 0u && ch > 0u) ? ch : exp_h;
+
+            uint32_t eff_w = coded_w;
+            uint32_t eff_h = coded_h;
+            if (info->extra.content_rect.width > 0 && info->extra.content_rect.height > 0) {
+                eff_w = (uint32_t)info->extra.content_rect.width;
+                eff_h = (uint32_t)info->extra.content_rect.height;
+            }
+
+            if (coded_w > 0u && coded_h > 0u) {
+                bool coded_matches = (u32_abs_diff(coded_w, exp_w) <= 2u && u32_abs_diff(coded_h, exp_h) <= 2u);
+                bool content_matches = (u32_abs_diff(eff_w, exp_w) <= 2u && u32_abs_diff(eff_h, exp_h) <= 2u);
+                if (coded_matches && content_matches) {
+                    accept_w = coded_w < exp_w ? coded_w : exp_w;
+                    accept_h = coded_h < exp_h ? coded_h : exp_h;
+                    slot->resize_pending = false;
+                    slot->last_accepted_generation = slot->resize_generation;
+                    should_send = true;
+                } else if (!slot->resize_pending) {
+                    accept_w = coded_w;
+                    accept_h = coded_h;
+                    should_send = true;
+                }
+            }
+
+            if (should_send) {
+                if (slot->next_frame_id < UINT64_MAX) {
+                    slot->next_frame_id += 1;
+                }
+                frame_id = slot->next_frame_id;
+                scale_x100 = slot_scale_x100(slot);
+            }
+        }
+        pthread_mutex_unlock(&g_state_mu);
+
+        if (should_send) {
+            direct_mach_tx_send_iosurface(
+                (IOSurfaceRef)info->shared_texture_io_surface,
+                self->slat_id,
+                frame_id,
+                accept_w,
+                accept_h,
+                scale_x100
+            );
         }
     }
     CEF_RELEASE(browser);
@@ -1538,7 +2276,7 @@ static slat_load_handler_t *create_load_handler(uint64_t slat_id) {
 }
 
 // ---------------------------------------------------------------------------
-// ResourceRequestHandler & RequestHandler (async TID_IO -> Blood -> TID_IO)
+// ResourceRequestHandler & RequestHandler (synchronous TID_IO -> Blood policy_worker)
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -1557,7 +2295,7 @@ static cef_return_value_t CEF_CALLBACK rrh_on_before_resource_load(
     cef_callback_t *callback
 ) {
     slat_rrh_t *self = (slat_rrh_t *)base;
-    if (request == NULL || callback == NULL) {
+    if (request == NULL) {
         CEF_RELEASE(callback);
         CEF_RELEASE(request);
         CEF_RELEASE(frame);
@@ -1565,89 +2303,140 @@ static cef_return_value_t CEF_CALLBACK rrh_on_before_resource_load(
         return RV_CONTINUE;
     }
 
-    size_t url_len = 0;
-    uint8_t *url = utf8_copy_from_userfree(request->get_url(request), &url_len);
+    slat_utf8_scratch_t url_s;
+    utf8_scratch_from_userfree(request->get_url(request), &url_s);
 
-    size_t ref_len = 0;
-    uint8_t *ref_url = utf8_copy_from_userfree(request->get_referrer_url(request), &ref_len);
+    slat_utf8_scratch_t ref_s;
+    utf8_scratch_from_userfree(request->get_referrer_url(request), &ref_s);
 
-    size_t src_len = 0;
-    uint8_t *src_url = NULL;
+    slat_utf8_scratch_t src_s;
+    src_s.heap = NULL;
+    src_s.ptr = NULL;
+    src_s.len = 0;
     if (frame != NULL) {
-        src_url = utf8_copy_from_userfree(frame->get_url(frame), &src_len);
+        utf8_scratch_from_userfree(frame->get_url(frame), &src_s);
     }
-    if (src_url == NULL && ref_url != NULL && ref_len > 0) {
-        src_url = (uint8_t *)malloc(ref_len + 1);
-        if (src_url != NULL) {
-            memcpy(src_url, ref_url, ref_len + 1);
-            src_len = ref_len;
-        }
+    const uint8_t *src_ptr = src_s.ptr;
+    size_t src_len = src_s.len;
+    if (src_ptr == NULL && ref_s.ptr != NULL && ref_s.len > 0) {
+        src_ptr = ref_s.ptr;
+        src_len = ref_s.len;
     }
 
     int32_t rtype = (int32_t)request->get_resource_type(request);
     int32_t is_main_nav = (rtype == (int32_t)RT_MAIN_FRAME) ? 1 : 0;
 
-    uint64_t pending_id = 0;
-    pthread_mutex_lock(&g_state_mu);
-    if (g_pending_res_len == g_pending_res_cap) {
-        size_t next_cap = g_pending_res_cap == 0 ? 32 : g_pending_res_cap * 2;
-        slat_pending_resource_t *next = (slat_pending_resource_t *)realloc(
-            g_pending_res, next_cap * sizeof(slat_pending_resource_t));
-        if (next != NULL) {
-            g_pending_res = next;
-            g_pending_res_cap = next_cap;
-        }
-    }
-    if (g_pending_res_len < g_pending_res_cap) {
-        pending_id = g_next_pending_id++;
-        g_pending_res[g_pending_res_len].pending_id = pending_id;
-        // Transfer the callback's owned +1 refs to g_pending_res.
-        g_pending_res[g_pending_res_len].request = request;
-        g_pending_res[g_pending_res_len].callback = callback;
-        g_pending_res_len++;
-    }
-    pthread_mutex_unlock(&g_state_mu);
-
+    // Release frame/browser/callback before waiting so refcounts drop promptly.
+    CEF_RELEASE(callback);
     CEF_RELEASE(frame);
     CEF_RELEASE(browser);
 
-    if (pending_id == 0) {
-        free(url);
-        free(src_url);
-        free(ref_url);
-        CEF_RELEASE(callback);
-        CEF_RELEASE(request);
-        return RV_CONTINUE;
-    }
+    int32_t allow = 1;
+    int32_t set_referrer = 0;
+    int32_t referrer_policy = 0;
+    char *redirect_url = NULL;
+    char *referrer_url = NULL;
+    char gpc_name[32];
+    size_t gpc_name_len = 0;
+    char gpc_val[32];
+    size_t gpc_val_len = 0;
+    gpc_name[0] = '\0';
+    gpc_val[0] = '\0';
 
-    slat_ev_node_t *node = alloc_ev_node(SLAT_CEF_EV_BEFORE_RESOURCE_LOAD, self->slat_id);
-    if (node == NULL) {
-        free(url);
-        free(src_url);
-        free(ref_url);
-        // Remove pending entry and continue synchronously.
-        pthread_mutex_lock(&g_state_mu);
-        for (size_t i = 0; i < g_pending_res_len; i++) {
-            if (g_pending_res[i].pending_id == pending_id) {
-                g_pending_res[i] = g_pending_res[g_pending_res_len - 1];
-                g_pending_res_len--;
-                break;
+    pthread_mutex_lock(&g_policy_call_mu);
+    pthread_mutex_lock(&g_policy_mu);
+    if (!g_policy_shutdown) {
+        memset(&g_policy_req, 0, sizeof(g_policy_req));
+        g_policy_req.hdr.op = SLAT_POLICY_OP_RESOURCE_LOAD;
+        g_policy_req.hdr.flag = is_main_nav;
+        g_policy_req.hdr.rtype = rtype;
+        g_policy_req.hdr.slat_id = self->slat_id;
+        g_policy_req.hdr.len0 = (uint64_t)url_s.len;
+        g_policy_req.hdr.len1 = (uint64_t)src_len;
+        g_policy_req.hdr.len2 = (uint64_t)ref_s.len;
+        g_policy_req.slots[0] = url_s.ptr;
+        g_policy_req.lens[0] = url_s.len;
+        g_policy_req.slots[1] = src_ptr;
+        g_policy_req.lens[1] = src_len;
+        g_policy_req.slots[2] = ref_s.ptr;
+        g_policy_req.lens[2] = ref_s.len;
+        g_policy_resp_ready = false;
+        g_policy_req_ready = true;
+        pthread_cond_signal(&g_policy_req_cv);
+
+        while (!g_policy_resp_ready && !(g_policy_shutdown && !g_policy_worker_busy)) {
+            pthread_cond_wait(&g_policy_resp_cv, &g_policy_mu);
+        }
+
+        if (g_policy_resp_ready) {
+            allow = g_policy_resp.status;
+            set_referrer = g_policy_resp.set_referrer;
+            referrer_policy = g_policy_resp.referrer_policy;
+            redirect_url = g_policy_resp.redirect_url;
+            referrer_url = g_policy_resp.referrer_url;
+            g_policy_resp.redirect_url = NULL;
+            g_policy_resp.referrer_url = NULL;
+            gpc_name_len = g_policy_resp.gpc_name_len;
+            gpc_val_len = g_policy_resp.gpc_val_len;
+            if (gpc_name_len > 0) {
+                memcpy(gpc_name, g_policy_resp.gpc_name, gpc_name_len + 1);
+            }
+            if (gpc_val_len > 0) {
+                memcpy(gpc_val, g_policy_resp.gpc_val, gpc_val_len + 1);
+            }
+            clear_policy_resp_fields();
+            g_policy_resp_ready = false;
+        } else {
+            g_policy_req_ready = false;
+        }
+    }
+    pthread_mutex_unlock(&g_policy_mu);
+    pthread_mutex_unlock(&g_policy_call_mu);
+
+    utf8_scratch_free(&url_s);
+    utf8_scratch_free(&src_s);
+    utf8_scratch_free(&ref_s);
+
+    cef_return_value_t rv = RV_CANCEL;
+    if (allow != 0) {
+        if (redirect_url != NULL && redirect_url[0] != '\0') {
+            cef_string_t u = {0};
+            cef_str_set_cstr(&u, redirect_url);
+            request->set_url(request, &u);
+            cef_str_clear_safe(&u);
+        } else {
+            if (set_referrer != 0) {
+                cef_string_t r = {0};
+                cef_str_set_cstr(&r, referrer_url != NULL ? referrer_url : "");
+                request->set_referrer(request, &r, (cef_referrer_policy_t)referrer_policy);
+                cef_str_clear_safe(&r);
+            }
+            if (gpc_name_len > 0) {
+                // Fast stack path for standard `Sec-GPC: 1` (zero utf8_to_utf16 malloc).
+                if (gpc_name_len == 7 && memcmp(gpc_name, "Sec-GPC", 7) == 0 &&
+                    gpc_val_len == 1 && gpc_val[0] == '1') {
+                    static const char16_t k_gpc[] = { 'S', 'e', 'c', '-', 'G', 'P', 'C' };
+                    static const char16_t v_gpc[] = { '1' };
+                    cef_string_t k = { (char16_t *)k_gpc, 7, NULL };
+                    cef_string_t v = { (char16_t *)v_gpc, 1, NULL };
+                    request->set_header_by_name(request, &k, &v, 1);
+                } else {
+                    cef_string_t k = {0}, v = {0};
+                    cef_str_set_cstr(&k, gpc_name);
+                    cef_str_set_cstr(&v, gpc_val);
+                    request->set_header_by_name(request, &k, &v, 1);
+                    cef_str_clear_safe(&k);
+                    cef_str_clear_safe(&v);
+                }
             }
         }
-        pthread_mutex_unlock(&g_state_mu);
-        CEF_RELEASE(callback);
-        CEF_RELEASE(request);
-        return RV_CONTINUE;
+        rv = RV_CONTINUE;
     }
 
-    node->ev.u64_a = pending_id;
-    node->ev.i32_a = rtype;
-    node->ev.i32_b = is_main_nav;
-    ev_set_slot_owned(node, 0, url, url_len);
-    ev_set_slot_owned(node, 1, src_url, src_len);
-    ev_set_slot_owned(node, 2, ref_url, ref_len);
-    push_ev_node(node);
-    return RV_CONTINUE_ASYNC;
+    free(redirect_url);
+    free(referrer_url);
+    CEF_RELEASE(request);
+    return rv;
 }
 
 static slat_rrh_t *create_rrh(uint64_t slat_id) {
@@ -1749,136 +2538,6 @@ static slat_req_handler_t *create_req_handler(uint64_t slat_id) {
     h->cef.get_resource_request_handler = reqh_get_resource_request_handler;
     h->cef.on_render_process_terminated = reqh_on_render_process_terminated;
     return h;
-}
-
-// Task executing resource load resolution on TID_IO.
-typedef struct {
-    cef_task_t cef;
-    _Atomic int ref_count;
-    cef_request_t *request;
-    cef_callback_t *callback;
-    int32_t allow;
-    char *redirect_url;
-    int32_t set_referrer;
-    char *referrer_url;
-    int32_t referrer_policy;
-    char *gpc_name;
-    char *gpc_val;
-} slat_resolve_res_task_t;
-
-static void destroy_resolve_res_task(slat_resolve_res_task_t *self) {
-    CEF_RELEASE(self->callback);
-    CEF_RELEASE(self->request);
-    free(self->redirect_url);
-    free(self->referrer_url);
-    free(self->gpc_name);
-    free(self->gpc_val);
-}
-
-DEFINE_CEF_RC_METHODS(slat_resolve_res_task_t, slat_rrt, destroy_resolve_res_task)
-
-static void CEF_CALLBACK rrt_execute(cef_task_t *base) {
-    slat_resolve_res_task_t *t = (slat_resolve_res_task_t *)base;
-    if (t->allow != 0) {
-        if (t->request != NULL) {
-            if (t->redirect_url != NULL && t->redirect_url[0] != '\0') {
-                cef_string_t u = {0};
-                cef_str_set_cstr(&u, t->redirect_url);
-                t->request->set_url(t->request, &u);
-                cef_str_clear_safe(&u);
-            } else {
-                if (t->set_referrer != 0) {
-                    cef_string_t r = {0};
-                    cef_str_set_cstr(&r, t->referrer_url != NULL ? t->referrer_url : "");
-                    t->request->set_referrer(t->request, &r, (cef_referrer_policy_t)t->referrer_policy);
-                    cef_str_clear_safe(&r);
-                }
-                if (t->gpc_name != NULL && t->gpc_name[0] != '\0') {
-                    cef_string_t k = {0}, v = {0};
-                    cef_str_set_cstr(&k, t->gpc_name);
-                    cef_str_set_cstr(&v, t->gpc_val != NULL ? t->gpc_val : "");
-                    t->request->set_header_by_name(t->request, &k, &v, 1);
-                    cef_str_clear_safe(&k);
-                    cef_str_clear_safe(&v);
-                }
-            }
-        }
-        if (t->callback != NULL) {
-            t->callback->cont(t->callback);
-        }
-    } else {
-        if (t->callback != NULL) {
-            t->callback->cancel(t->callback);
-        }
-    }
-}
-
-void slat_cef_resolve_resource_load(
-    uint64_t pending_id,
-    int32_t allow,
-    const uint8_t *redirect_url,
-    size_t redirect_url_len,
-    int32_t set_referrer,
-    const uint8_t *referrer_url,
-    size_t referrer_url_len,
-    int32_t referrer_policy,
-    const uint8_t *gpc_name,
-    size_t gpc_name_len,
-    const uint8_t *gpc_val,
-    size_t gpc_val_len
-) {
-    cef_request_t *req = NULL;
-    cef_callback_t *cb = NULL;
-
-    pthread_mutex_lock(&g_state_mu);
-    for (size_t i = 0; i < g_pending_res_len; i++) {
-        if (g_pending_res[i].pending_id == pending_id) {
-            req = g_pending_res[i].request;
-            cb = g_pending_res[i].callback;
-            g_pending_res[i] = g_pending_res[g_pending_res_len - 1];
-            g_pending_res_len--;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_state_mu);
-
-    if (cb == NULL) {
-        CEF_RELEASE(req);
-        return;
-    }
-
-    slat_resolve_res_task_t *task =
-        (slat_resolve_res_task_t *)calloc(1, sizeof(slat_resolve_res_task_t));
-    if (task == NULL) {
-        cb->cancel(cb);
-        CEF_RELEASE(cb);
-        CEF_RELEASE(req);
-        return;
-    }
-    INIT_CEF_RC_BASE(task, cef_task_t, slat_rrt);
-    task->cef.execute = rrt_execute;
-    task->request = req;
-    task->callback = cb;
-    task->allow = allow;
-    task->redirect_url = redirect_url_len > 0 ? dup_bytes_cstr(redirect_url, redirect_url_len) : NULL;
-    task->set_referrer = set_referrer;
-    task->referrer_url = set_referrer != 0 ? dup_bytes_cstr(referrer_url, referrer_url_len) : NULL;
-    task->referrer_policy = referrer_policy;
-    task->gpc_name = gpc_name_len > 0 ? dup_bytes_cstr(gpc_name, gpc_name_len) : NULL;
-    task->gpc_val = gpc_val_len > 0 ? dup_bytes_cstr(gpc_val, gpc_val_len) : NULL;
-
-    if (g_cef.post_task != NULL) {
-        // Hold an extra ref on `cb` in case post_task fails and destroys `task`.
-        CEF_ADDREF(cb);
-        // post_task consumes task's +1 ref.
-        if (g_cef.post_task(TID_IO, &task->cef) == 0) {
-            cb->cancel(cb);
-        }
-        CEF_RELEASE(cb);
-    } else {
-        cb->cancel(cb);
-        CEF_RELEASE(&task->cef);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,6 +3152,7 @@ void slat_cef_init_ns_application(void) {
         SlatNsApplication *app = (SlatNsApplication *)[SlatNsApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
     }
+    init_main_runloop_wake_source();
 }
 
 int32_t slat_cef_execute_process(void) {
@@ -2553,7 +3213,18 @@ int32_t slat_cef_initialize(
 
 void slat_cef_do_message_loop_work(void) {
     if (g_cef.do_message_loop_work != NULL) {
-        g_cef.do_message_loop_work();
+        uint64_t now = monotonic_now_ns();
+        uint64_t cur = atomic_load_explicit(&g_cef_next_work_ns, memory_order_acquire);
+        while (cur != 0ULL && (cur == 1ULL || cur <= now)) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &g_cef_next_work_ns, &cur, 0ULL,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+        @autoreleasepool {
+            g_cef.do_message_loop_work();
+        }
     }
 }
 
@@ -2570,17 +3241,11 @@ void slat_cef_quit_message_loop(void) {
 }
 
 void slat_cef_shutdown(void) {
-    // Cancel and release any pending async callbacks before cef_shutdown.
-    pthread_mutex_lock(&g_state_mu);
-    for (size_t i = 0; i < g_pending_res_len; i++) {
-        if (g_pending_res[i].callback != NULL) {
-            g_pending_res[i].callback->cancel(g_pending_res[i].callback);
-            CEF_RELEASE(g_pending_res[i].callback);
-        }
-        CEF_RELEASE(g_pending_res[i].request);
-    }
-    g_pending_res_len = 0;
+    slat_cef_policy_shutdown();
+    slat_cef_close_mach_tx();
 
+    // Release any pending callbacks and slots before cef_shutdown.
+    pthread_mutex_lock(&g_state_mu);
     for (size_t i = 0; i < g_pending_dl_len; i++) {
         CEF_RELEASE(g_pending_dl[i].callback);
     }
@@ -2620,6 +3285,12 @@ void slat_cef_shutdown(void) {
         cur = next;
     }
 
+    pthread_mutex_lock(&g_policy_call_mu);
+    free(g_policy_ui_out);
+    g_policy_ui_out = NULL;
+    g_policy_ui_out_len = 0;
+    pthread_mutex_unlock(&g_policy_call_mu);
+
     if (g_app != NULL) {
         CEF_RELEASE(&g_app->cef);
         g_app = NULL;
@@ -2627,6 +3298,18 @@ void slat_cef_shutdown(void) {
 
     if (g_cef.shutdown != NULL) {
         g_cef.shutdown();
+    }
+
+    if (g_wake_source != NULL && g_main_runloop != NULL) {
+        CFRunLoopRemoveSource(g_main_runloop, g_wake_source, kCFRunLoopCommonModes);
+    }
+    if (g_wake_source != NULL) {
+        CFRelease(g_wake_source);
+        g_wake_source = NULL;
+    }
+    if (g_main_runloop != NULL) {
+        CFRelease(g_main_runloop);
+        g_main_runloop = NULL;
     }
 }
 
@@ -2738,22 +3421,53 @@ uint64_t slat_cef_fetch_devtools_json_list(uint16_t port, uint8_t *out_buf, size
 // Browser & Viewport Operations
 // ---------------------------------------------------------------------------
 
-void slat_cef_set_viewport(
+int32_t slat_cef_set_viewport(
     uint64_t slat_id,
     float width_pt,
     float height_pt,
     float scale,
-    int32_t visible
+    int32_t visible,
+    int32_t reset_slot
 ) {
+    int32_t size_changed = 0;
     pthread_mutex_lock(&g_state_mu);
+    bool existed = (find_slot_locked(slat_id) != NULL);
     slat_browser_slot_t *slot = get_or_create_slot_locked(slat_id);
     if (slot != NULL) {
-        if (isfinite(width_pt) && width_pt > 0.0f) slot->width_pt = width_pt;
-        if (isfinite(height_pt) && height_pt > 0.0f) slot->height_pt = height_pt;
-        if (isfinite(scale) && scale > 0.0f) slot->scale = scale;
-        slot->visible = visible != 0;
+        float w = sanitize_positive_f32(width_pt, 1.0f);
+        float h = sanitize_positive_f32(height_pt, 1.0f);
+        float s = sanitize_positive_f32(scale, 1.0f);
+        if (!existed || reset_slot != 0) {
+            slot->width_pt = w;
+            slot->height_pt = h;
+            slot->scale = s;
+            slot->visible = visible != 0;
+            slot->resize_pending = false;
+            slot->resize_generation = 0;
+            slot->last_accepted_generation = 0;
+            if (!existed) {
+                slot->next_frame_id = 0;
+            }
+        } else {
+            uint32_t prev_w = 1, prev_h = 1;
+            slot_expected_pixel_size(slot, &prev_w, &prev_h);
+            slot->width_pt = w;
+            slot->height_pt = h;
+            slot->scale = s;
+            slot->visible = visible != 0;
+            uint32_t next_w = 1, next_h = 1;
+            slot_expected_pixel_size(slot, &next_w, &next_h);
+            if (next_w != prev_w || next_h != prev_h) {
+                if (slot->resize_generation < UINT64_MAX) {
+                    slot->resize_generation += 1;
+                }
+                slot->resize_pending = true;
+                size_changed = 1;
+            }
+        }
     }
     pthread_mutex_unlock(&g_state_mu);
+    return size_changed;
 }
 
 static cef_request_context_t *get_or_create_container_context(const uint8_t *path, size_t path_len) {
