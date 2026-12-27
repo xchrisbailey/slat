@@ -4,7 +4,7 @@ Package {
     entry: "slat_engine.main"
     deps: [
         Dep { name: "slat_core", allow_ffi: true }
-        Dep { name: "slat_ipc" }
+        Dep { name: "slat_ipc", allow_ffi: true }
         Dep { name: "slat_privacy" }
     ]
 }
