@@ -2862,6 +2862,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "slat-bench"
+version = "0.1.1"
+dependencies = [
+ "deadbolt-proto",
+ "rune",
+ "serde",
+ "serde_json",
+ "slat-app",
+ "slat-core",
+ "slat-deadbolt",
+ "slat-ipc",
+ "slat-privacy",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "slat-core"
 version = "0.1.1"
 dependencies = [

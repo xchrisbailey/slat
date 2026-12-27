@@ -1026,6 +1026,11 @@ pub fn RealEngineHost.is_connected(host: RealEngineHost) -> bool {
     std.sync.Shared.with_mutex(host.shared) { mut st => st.connected }
 }
 
+/// Returns the OS PID of the currently running sidecar child process (`<= 0` if none).
+pub fn RealEngineHost.child_pid(host: RealEngineHost) -> i32 {
+    std.sync.Shared.with_mutex(host.shared) { mut st => st.child_pid }
+}
+
 pub fn RealEngineHost.wake_read_fd(host: RealEngineHost) -> i32 {
     host.wake_read_fd
 }

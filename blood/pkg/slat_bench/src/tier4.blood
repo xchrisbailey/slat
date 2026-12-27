@@ -1,0 +1,808 @@
+namespace slat_bench
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    std.text.from_utf8_slice(b[0u64..end]) ?? s.clone()
+}
+
+priv fn http_get_body(base_url: str, path: str) -> Result<str, str> needs { std.sys.Process } {
+    let url = "${trim_trailing_slash(base_url)}${path}"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args.push("-fsS")
+    cmd.args.push(url.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .Err("curl ${url} failed")
+    }
+}
+
+priv fn parse_u64_ascii(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for c in b {
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn split_ws_three(line: str) -> Option<(u64, u64, u64)> {
+    let b: [u8] = line
+    let n = b.len()
+    let i: u64 = 0u64
+    let vals: [u64; 3] = [0u64, 0u64, 0u64]
+    let found: u64 = 0u64
+    while i < n && found < 3u64 {
+        while i < n && b[i] <= 32u8 {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && b[i] > 32u8 {
+            i = i + 1u64
+        }
+        let tok = std.text.from_utf8_slice(b[start..i]) ?? ""
+        let .Some(v) = parse_u64_ascii(tok) else { return .None }
+        vals[found] = v
+        found = found + 1u64
+    }
+    if found == 3u64 {
+        .Some((vals[0u64], vals[1u64], vals[2u64]))
+    } else {
+        .None
+    }
+}
+
+/// Sums RSS (in KiB) of `root_pid` and all descendant processes via `/bin/ps`.
+priv fn process_tree_rss_kib(root_pid: u64) -> (u64, u64) needs { std.sys.Process } {
+    if root_pid == 0u64 {
+        return (0u64, 0u64)
+    }
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args.push("-eo")
+    cmd.args.push("pid=,ppid=,rss=")
+    let stdout_opt: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    let .Some(stdout) = stdout_opt else { return (0u64, 0u64) }
+
+    let pids: Vec<u64> = []
+    let ppids: Vec<u64> = []
+    let rsses: Vec<u64> = []
+    for line in std.text.lines(stdout) {
+        if split_ws_three(line) is .Some((p, pp, r)) {
+            pids.push(p)
+            ppids.push(pp)
+            rsses.push(r)
+        }
+    }
+
+    let seen = Set.new<u64>()
+    let stack: Vec<u64> = [root_pid]
+    let total_kib: u64 = 0u64
+    let proc_count: u64 = 0u64
+    while !stack.is_empty() {
+        let popped: Option<u64> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(cur) = popped else { break }
+        if seen.contains(cur) {
+            continue
+        }
+        let _ = seen.insert(cur)
+        for idx in 0u64..pids.len() {
+            if pids[idx] == cur {
+                total_kib = total_kib + rsses[idx]
+                proc_count = proc_count + 1u64
+            }
+            if ppids[idx] == cur && !seen.contains(pids[idx]) {
+                stack.push(pids[idx])
+            }
+        }
+    }
+    (total_kib, proc_count)
+}
+
+priv fn process_rss_only_kib(pid: u64) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args.push("-o")
+    cmd.args.push("rss=")
+    cmd.args.push("-p")
+    cmd.args.push("${pid}")
+    let stdout_opt: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    match stdout_opt {
+        .Some(s) => parse_u64_ascii(s) ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn kill_sigkill(pid: i32) needs { std.sys.Process } {
+    if pid <= 0i32 {
+        return
+    }
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args.push("-9")
+    cmd.args.push("${pid}")
+    let _: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn drain_frame(host: slat_app.RealEngineHost, sid: slat_core.SlatId) -> bool needs { slat_ipc.SlatMachSys } {
+    if host.take_latest_frame(sid) is .Some(frame) {
+        let ok = frame.width > 0u32 && frame.height > 0u32 && frame.surface_ref != 0u64
+        frame.release()
+        return ok
+    }
+    false
+}
+
+pub fn run_tier4(
+    engine_bin: str,
+    base_url: str,
+    filter_dir: str,
+) -> Result<Vec<BenchEntry>, str>
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process,
+        std.tasks.Tasks, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+        slat_app.SlatMacSys,
+    }
+{
+    let out: Vec<BenchEntry> = []
+    let base = trim_trailing_slash(base_url)
+    let static_url = "${base}/static"
+    let heavy_url = "${base}/heavy"
+    let scroll_url = "${base}/scroll"
+
+    // 1. Cold launch -> EngineMsg.Ready -> first painted IOSurface frame (10 runs)
+    let ready_samples = Vec.with_capacity<f64>(10u64)
+    let first_frame_samples = Vec.with_capacity<f64>(10u64)
+    for run_idx in 0u64..10u64 {
+        let tmp_dir = match new_temp_dir("slat-blood-t4-cold-${run_idx}") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        defer rm_rf_quiet(tmp_dir)
+        let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return .Err("cold run ${run_idx}: mkdir profile failed")
+        }
+
+        let t0 = std.sys.Clock.now()
+        let (host, sup_args) = try {
+            slat_app.RealEngineHost.start_with_config(slat_app.EngineStartConfig {
+                engine_bin: engine_bin.clone(),
+                socket_path: "${tmp_dir}/ipc.sock",
+                profile_dir: "${tmp_dir}/profile",
+                filter_dir: filter_dir.clone(),
+                widevine_cdm_path: .None,
+            })?
+        } catch {
+            e => return .Err("cold run ${run_idx}: start_with_config: ${e}")
+        }
+        defer host.close()
+
+        let sid = slat_core.SlatId.new(1u64)
+        host.register_surface(sid)
+        host.send(.CreateSlat {
+            slat_id: sid,
+            url: static_url.clone(),
+            width_pt: 800.0f32,
+            height_pt: 600.0f32,
+            scale: 2.0f32,
+            container_id: .None,
+        })
+
+        let sup_ch: std.sync.Channel<slat_app.EngineSupervisorArgs> = std.sync.Channel.new<slat_app.EngineSupervisorArgs>(1u64)
+        match sup_ch.try_send(move sup_args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+
+        let ready_ms: Option<f64> = .None
+        let frame_ms: Option<f64> = .None
+        scope {
+            let sup_task = fork {
+                let got: Option<slat_app.EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                match move got {
+                    .Some(a) => slat_app.run_engine_supervisor(move a)
+                    .None => {}
+                }
+            }
+            let deadline = std.sys.Clock.now() + 20000000000u64
+            while std.sys.Clock.now() < deadline && (ready_ms.is_none() || frame_ms.is_none()) {
+                for ev in host.drain_events() {
+                    if ev is .Ready { .. } && ready_ms.is_none() {
+                        ready_ms = .Some((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                    }
+                }
+                if frame_ms.is_none() && host.surface_revision(sid) > 0u64 {
+                    let _ = drain_frame(host, sid)
+                    frame_ms = .Some((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                }
+                if ready_ms.is_none() || frame_ms.is_none() {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+            }
+            host.shutdown()
+            sup_ch.close()
+            let _ = sup_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+
+        let .Some(r) = ready_ms else {
+            return .Err("cold run ${run_idx}: timed out waiting for Ready")
+        }
+        let .Some(f) = frame_ms else {
+            return .Err("cold run ${run_idx}: timed out waiting for first frame")
+        }
+        ready_samples.push(r)
+        first_frame_samples.push(f)
+    }
+    out.push(BenchEntry.from_samples("e2e/cold_launch_ready_ms", "ms", 1u64, move ready_samples, .None))
+    out.push(BenchEntry.from_samples("e2e/cold_launch_first_frame_ms", "ms", 1u64, move first_frame_samples, .None))
+
+    // 2. Physical memory footprint at idle, 1 Slat, 5 Slats, 10 Slats
+    {
+        let tmp_dir = match new_temp_dir("slat-blood-t4-mem") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        defer rm_rf_quiet(tmp_dir)
+        let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return .Err("memory bench: mkdir profile failed")
+        }
+
+        let (host, sup_args) = try {
+            slat_app.RealEngineHost.start_with_config(slat_app.EngineStartConfig {
+                engine_bin: engine_bin.clone(),
+                socket_path: "${tmp_dir}/ipc.sock",
+                profile_dir: "${tmp_dir}/profile",
+                filter_dir: filter_dir.clone(),
+                widevine_cdm_path: .None,
+            })?
+        } catch {
+            e => return .Err("memory bench: start_with_config: ${e}")
+        }
+        defer host.close()
+
+        let sup_ch: std.sync.Channel<slat_app.EngineSupervisorArgs> = std.sync.Channel.new<slat_app.EngineSupervisorArgs>(1u64)
+        match sup_ch.try_send(move sup_args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+
+        let mem_err: Option<str> = .None
+        scope {
+            let sup_task = fork {
+                let got: Option<slat_app.EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                match move got {
+                    .Some(a) => slat_app.run_engine_supervisor(move a)
+                    .None => {}
+                }
+            }
+            let ready = false
+            let deadline = std.sys.Clock.now() + 20000000000u64
+            while std.sys.Clock.now() < deadline && !ready {
+                for ev in host.drain_events() {
+                    if ev is .Ready { .. } {
+                        ready = true
+                    }
+                }
+                if !ready {
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+            }
+            if !ready {
+                mem_err = .Some("memory bench: timed out waiting for Ready")
+            } else {
+                std.sys.Clock.sleep(std.time.millis(400i64))
+                let host_pid = std.os.current_pid().to_u64()
+
+                // idle
+                let host_kib0 = process_rss_only_kib(host_pid)
+                let cpid0 = host.child_pid()
+                let (eng_kib0, eng_procs0) = if cpid0 > 0i32 { process_tree_rss_kib(cpid0.to_u64()) } else { (0u64, 0u64) }
+                let total0 = (host_kib0 + eng_kib0).to_f64() / 1024.0
+                let hm0 = host_kib0.to_f64() / 1024.0
+                let em0 = eng_kib0.to_f64() / 1024.0
+                out.push(BenchEntry.from_samples(
+                    "e2e/memory_idle_mib",
+                    "MiB",
+                    1u64,
+                    [total0],
+                    .Some("{\"host_rss_mib\":${hm0},\"engine_tree_rss_mib\":${em0},\"engine_process_count\":${eng_procs0}}"),
+                ))
+
+                let targets: [u64; 3] = [1u64, 5u64, 10u64]
+                let labels: [str; 3] = ["1_slat", "5_slats", "10_slats"]
+                let opened: u64 = 0u64
+                for ti in 0u64..3u64 {
+                    let target = targets[ti]
+                    while opened < target {
+                        opened = opened + 1u64
+                        let sid = slat_core.SlatId.new(opened)
+                        host.register_surface(sid)
+                        host.send(.CreateSlat {
+                            slat_id: sid,
+                            url: "${static_url}?s=${opened}",
+                            width_pt: 800.0f32,
+                            height_pt: 600.0f32,
+                            scale: 2.0f32,
+                            container_id: .None,
+                        })
+                    }
+                    let wait_until = std.sys.Clock.now() + 20000000000u64
+                    while std.sys.Clock.now() < wait_until {
+                        let _ = host.drain_events()
+                        let all_ok = true
+                        for idx in 1u64..(target + 1u64) {
+                            let s = slat_core.SlatId.new(idx)
+                            let _ = drain_frame(host, s)
+                            if host.surface_revision(s) == 0u64 {
+                                all_ok = false
+                            }
+                        }
+                        if all_ok {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(20i64))
+                    }
+                    std.sys.Clock.sleep(std.time.millis(500i64))
+                    let host_kib = process_rss_only_kib(host_pid)
+                    let cpid = host.child_pid()
+                    let (eng_kib, eng_procs) = if cpid > 0i32 { process_tree_rss_kib(cpid.to_u64()) } else { (0u64, 0u64) }
+                    let total_mib = (host_kib + eng_kib).to_f64() / 1024.0
+                    let hm = host_kib.to_f64() / 1024.0
+                    let em = eng_kib.to_f64() / 1024.0
+                    let lbl = labels[ti]
+                    out.push(BenchEntry.from_samples(
+                        "e2e/memory_${lbl}_mib",
+                        "MiB",
+                        1u64,
+                        [total_mib],
+                        .Some("{\"host_rss_mib\":${hm},\"engine_tree_rss_mib\":${em},\"engine_process_count\":${eng_procs}}"),
+                    ))
+                }
+            }
+            host.shutdown()
+            sup_ch.close()
+            let _ = sup_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+        if mem_err is .Some(e) {
+            return .Err(e)
+        }
+    }
+
+    // 3. Heavy local page load + adblock interception latency (5 runs, confirm 0 blocked hits)
+    {
+        let tmp_dir = match new_temp_dir("slat-blood-t4-heavy") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        defer rm_rf_quiet(tmp_dir)
+        let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return .Err("heavy bench: mkdir profile failed")
+        }
+
+        let (host, sup_args) = try {
+            slat_app.RealEngineHost.start_with_config(slat_app.EngineStartConfig {
+                engine_bin: engine_bin.clone(),
+                socket_path: "${tmp_dir}/ipc.sock",
+                profile_dir: "${tmp_dir}/profile",
+                filter_dir: filter_dir.clone(),
+                widevine_cdm_path: .None,
+            })?
+        } catch {
+            e => return .Err("heavy bench: start_with_config: ${e}")
+        }
+        defer host.close()
+
+        let sup_ch: std.sync.Channel<slat_app.EngineSupervisorArgs> = std.sync.Channel.new<slat_app.EngineSupervisorArgs>(1u64)
+        match sup_ch.try_send(move sup_args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+
+        let heavy_samples = Vec.with_capacity<f64>(5u64)
+        let total_server_blocked: u64 = 0u64
+        let max_ipc_blocked: u64 = 0u64
+        let heavy_err: Option<str> = .None
+
+        scope {
+            let sup_task = fork {
+                let got: Option<slat_app.EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                match move got {
+                    .Some(a) => slat_app.run_engine_supervisor(move a)
+                    .None => {}
+                }
+            }
+            let ready = false
+            let deadline = std.sys.Clock.now() + 20000000000u64
+            while std.sys.Clock.now() < deadline && !ready {
+                for ev in host.drain_events() {
+                    if ev is .Ready { .. } { ready = true }
+                }
+                if !ready { std.sys.Clock.sleep(std.time.millis(10i64)) }
+            }
+            if !ready {
+                heavy_err = .Some("heavy bench: timed out waiting for Ready")
+            } else {
+                for run_idx in 0u64..5u64 {
+                    if http_get_body(base_url, "/reset") is .Err(e) {
+                        heavy_err = .Some(e)
+                        break
+                    }
+                    let sid = slat_core.SlatId.new(run_idx + 1u64)
+                    host.register_surface(sid)
+                    let t0 = std.sys.Clock.now()
+                    host.send(.CreateSlat {
+                        slat_id: sid,
+                        url: "${heavy_url}?r=${run_idx}",
+                        width_pt: 1024.0f32,
+                        height_pt: 768.0f32,
+                        scale: 2.0f32,
+                        container_id: .None,
+                    })
+                    let done_ms: Option<f64> = .None
+                    let run_blocked: u64 = 0u64
+                    let wait_until = std.sys.Clock.now() + 20000000000u64
+                    while std.sys.Clock.now() < wait_until && done_ms.is_none() {
+                        for ev in host.drain_events() {
+                            match move ev {
+                                .SlatMeta { slat_id, title, is_loading, .. } => {
+                                    if slat_id == sid && title == "Slat Bench Heavy Done" && !is_loading {
+                                        done_ms = .Some((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                                    }
+                                }
+                                .SlatBlockedCount { slat_id, total_blocked } => {
+                                    if slat_id == sid && total_blocked > run_blocked {
+                                        run_blocked = total_blocked
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = drain_frame(host, sid)
+                        if done_ms.is_none() {
+                            std.sys.Clock.sleep(std.time.millis(2i64))
+                        }
+                    }
+                    host.send(.CloseSlat { slat_id: sid })
+                    host.unregister_surface(sid)
+                    let .Some(ms) = done_ms else {
+                        heavy_err = .Some("heavy run ${run_idx}: timed out waiting for load done")
+                        break
+                    }
+                    heavy_samples.push(ms)
+                    if run_blocked > max_ipc_blocked {
+                        max_ipc_blocked = run_blocked
+                    }
+
+                    match http_get_body(base_url, "/stats") {
+                        .Err(e) => {
+                            heavy_err = .Some(e)
+                            break
+                        }
+                        .Ok(body) => {
+                            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch {
+                                std.json.Bad { .. } => .None
+                            }
+                            let hits: u64 = match parsed {
+                                .Some(val) => {
+                                    let field_opt: Option<u64> = try {
+                                        let v = val.get("blocked_hits")?
+                                        match v.as_i64() {
+                                            .Some(n) => .Some(n.to_u64())
+                                            .None => .None
+                                        }
+                                    } catch {
+                                        std.NotFound { .. } => .None
+                                    }
+                                    field_opt ?? 999999u64
+                                }
+                                .None => 999999u64
+                            }
+                            total_server_blocked = total_server_blocked + hits
+                        }
+                    }
+                }
+            }
+            host.shutdown()
+            sup_ch.close()
+            let _ = sup_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+        if heavy_err is .Some(e) {
+            return .Err(e)
+        }
+        if total_server_blocked != 0u64 {
+            return .Err("adblock leak: fixture_server recorded ${total_server_blocked} hits on blocked endpoints!")
+        }
+        out.push(BenchEntry.from_samples(
+            "e2e/heavy_page_adblock_ms",
+            "ms",
+            1u64,
+            move heavy_samples,
+            .Some("{\"server_blocked_hits\":${total_server_blocked},\"ipc_blocked_count_per_load\":${max_ipc_blocked}}"),
+        ))
+    }
+
+    // 4. OSR 60Hz & 120Hz scroll frame pacing
+    {
+        let tmp_dir = match new_temp_dir("slat-blood-t4-scroll") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        defer rm_rf_quiet(tmp_dir)
+        let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return .Err("scroll bench: mkdir profile failed")
+        }
+
+        let (host, sup_args) = try {
+            slat_app.RealEngineHost.start_with_config(slat_app.EngineStartConfig {
+                engine_bin: engine_bin.clone(),
+                socket_path: "${tmp_dir}/ipc.sock",
+                profile_dir: "${tmp_dir}/profile",
+                filter_dir: filter_dir.clone(),
+                widevine_cdm_path: .None,
+            })?
+        } catch {
+            e => return .Err("scroll bench: start_with_config: ${e}")
+        }
+        defer host.close()
+
+        let sup_ch: std.sync.Channel<slat_app.EngineSupervisorArgs> = std.sync.Channel.new<slat_app.EngineSupervisorArgs>(1u64)
+        match sup_ch.try_send(move sup_args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+
+        scope {
+            let sup_task = fork {
+                let got: Option<slat_app.EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                match move got {
+                    .Some(a) => slat_app.run_engine_supervisor(move a)
+                    .None => {}
+                }
+            }
+            let sid = slat_core.SlatId.new(1u64)
+            host.register_surface(sid)
+            host.send(.CreateSlat {
+                slat_id: sid,
+                url: scroll_url.clone(),
+                width_pt: 1024.0f32,
+                height_pt: 768.0f32,
+                scale: 2.0f32,
+                container_id: .None,
+            })
+            let loaded = false
+            let wait_until = std.sys.Clock.now() + 20000000000u64
+            while std.sys.Clock.now() < wait_until && (!loaded || host.surface_revision(sid) == 0u64) {
+                for ev in host.drain_events() {
+                    if ev is .SlatMeta { slat_id, is_loading, .. } {
+                        if slat_id == sid && !is_loading {
+                            loaded = true
+                        }
+                    }
+                }
+                let _ = drain_frame(host, sid)
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            std.sys.Clock.sleep(std.time.millis(200i64))
+
+            let hz_list: [u64; 2] = [60u64, 120u64]
+            let hz_labels: [str; 2] = ["60hz", "120hz"]
+            for hi in 0u64..2u64 {
+                let hz = hz_list[hi]
+                let lbl = hz_labels[hi]
+                let target_period_ms = 1000.0 / hz.to_f64()
+                let tick_ns = 1000000000u64 / hz
+                let total_ticks = hz * 2u64
+                let last_rev = host.surface_revision(sid)
+                let frame_ts: Vec<u64> = Vec.with_capacity<u64>(total_ticks * 2u64)
+                let run_start = std.sys.Clock.now()
+
+                for tick in 0u64..total_ticks {
+                    let dir = if (tick / (hz / 2u64)) % 2u64 == 0u64 { -48.0f32 } else { 48.0f32 }
+                    host.send(.WheelEvent {
+                        slat_id: sid,
+                        x: 512.0f32,
+                        y: 384.0f32,
+                        delta_x: 0.0f32,
+                        delta_y: dir,
+                        modifiers: slat_core.Modifiers {},
+                    })
+                    let next_tick = run_start + tick_ns * (tick + 1u64)
+                    while std.sys.Clock.now() < next_tick {
+                        let _ = host.drain_events()
+                        let rev = host.surface_revision(sid)
+                        if rev > last_rev {
+                            last_rev = rev
+                            let _ = drain_frame(host, sid)
+                            frame_ts.push(std.sys.Clock.now())
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(500000u64))
+                    }
+                }
+                let total_secs = (std.sys.Clock.now() - run_start).to_f64() / 1000000000.0
+                let intervals_ms: Vec<f64> = []
+                let dropped: u64 = 0u64
+                if frame_ts.len() >= 2u64 {
+                    for fi in 1u64..frame_ts.len() {
+                        let dt = (frame_ts[fi] - frame_ts[fi - 1u64]).to_f64() / 1000000.0
+                        if dt > target_period_ms * 1.5 {
+                            dropped = dropped + 1u64
+                        }
+                        intervals_ms.push(dt)
+                    }
+                }
+                let achieved_fps = if total_secs > 0.0 { frame_ts.len().to_f64() / total_secs } else { 0.0 }
+                out.push(BenchEntry.from_samples(
+                    "e2e/scroll_pacing_${lbl}_interval_ms",
+                    "ms",
+                    1u64,
+                    move intervals_ms,
+                    .Some("{\"target_hz\":${hz},\"frames_received\":${frame_ts.len()},\"achieved_fps\":${achieved_fps},\"dropped_frames\":${dropped}}"),
+                ))
+            }
+
+            host.shutdown()
+            sup_ch.close()
+            let _ = sup_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+    }
+
+    // 5. Simulated engine crash (SIGKILL) -> auto-recovery -> first re-painted IOSurface frame (5 runs)
+    let recovery_samples = Vec.with_capacity<f64>(5u64)
+    for run_idx in 0u64..5u64 {
+        let tmp_dir = match new_temp_dir("slat-blood-t4-crash-${run_idx}") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        defer rm_rf_quiet(tmp_dir)
+        let mk_ok: bool = try { std.sys.Fs.make_dir_all("${tmp_dir}/profile")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return .Err("crash run ${run_idx}: mkdir profile failed")
+        }
+
+        let (host, sup_args) = try {
+            slat_app.RealEngineHost.start_with_config(slat_app.EngineStartConfig {
+                engine_bin: engine_bin.clone(),
+                socket_path: "${tmp_dir}/ipc.sock",
+                profile_dir: "${tmp_dir}/profile",
+                filter_dir: filter_dir.clone(),
+                widevine_cdm_path: .None,
+            })?
+        } catch {
+            e => return .Err("crash run ${run_idx}: start_with_config: ${e}")
+        }
+        defer host.close()
+
+        let sid = slat_core.SlatId.new(1u64)
+        host.register_surface(sid)
+        host.send(.CreateSlat {
+            slat_id: sid,
+            url: static_url.clone(),
+            width_pt: 800.0f32,
+            height_pt: 600.0f32,
+            scale: 2.0f32,
+            container_id: .None,
+        })
+
+        let sup_ch: std.sync.Channel<slat_app.EngineSupervisorArgs> = std.sync.Channel.new<slat_app.EngineSupervisorArgs>(1u64)
+        match sup_ch.try_send(move sup_args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+
+        let recovered_ms: Option<f64> = .None
+        let crash_err: Option<str> = .None
+        scope {
+            let sup_task = fork {
+                let got: Option<slat_app.EngineSupervisorArgs> = try { .Some(sup_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                match move got {
+                    .Some(a) => slat_app.run_engine_supervisor(move a)
+                    .None => {}
+                }
+            }
+            let init_deadline = std.sys.Clock.now() + 20000000000u64
+            while std.sys.Clock.now() < init_deadline && host.surface_revision(sid) == 0u64 {
+                let _ = host.drain_events()
+                let _ = drain_frame(host, sid)
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            let pre_crash_rev = host.surface_revision(sid)
+            let victim_pid = host.child_pid()
+            let _ = host.drain_events()
+            if victim_pid <= 0i32 {
+                crash_err = .Some("crash run ${run_idx}: missing child_pid")
+            } else {
+                let t0 = std.sys.Clock.now()
+                kill_sigkill(victim_pid)
+
+                let saw_crashed = false
+                let saw_new_ready = false
+                let wait_until = std.sys.Clock.now() + 25000000000u64
+                while std.sys.Clock.now() < wait_until && recovered_ms.is_none() {
+                    for ev in host.drain_events() {
+                        match move ev {
+                            .SlatCrashed { .. } => saw_crashed = true
+                            .Ready { .. } => {
+                                if saw_crashed {
+                                    saw_new_ready = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if saw_new_ready && host.surface_revision(sid) > pre_crash_rev {
+                        let _ = drain_frame(host, sid)
+                        recovered_ms = .Some((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(2i64))
+                    }
+                }
+                if recovered_ms.is_none() {
+                    crash_err = .Some("crash run ${run_idx}: timed out (crashed=${saw_crashed}, ready=${saw_new_ready})")
+                }
+            }
+            host.shutdown()
+            sup_ch.close()
+            let _ = sup_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move sup_ch) { move a => a.close() }
+        if crash_err is .Some(e) {
+            return .Err(e)
+        }
+        if recovered_ms is .Some(ms) {
+            recovery_samples.push(ms)
+        }
+    }
+    out.push(BenchEntry.from_samples("e2e/crash_recovery_ms", "ms", 1u64, move recovery_samples, .None))
+
+    .Ok(move out)
+}

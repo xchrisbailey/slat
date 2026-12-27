@@ -1,0 +1,252 @@
+namespace slat_bench
+
+priv const UI_VIEWPORT_W: f32 = 1280.0f32
+priv const UI_VIEWPORT_H: f32 = 800.0f32
+priv const UI_WORKSPACE_H: f32 = UI_VIEWPORT_H - slat_app.SPACE_RAIL_HEIGHT
+
+priv fn make_headless_app(slat_count: u64) -> Result<slat_app.SlatApp, str>
+    needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock }
+{
+    let store = try { slat_core.Store.open_in_memory()? } catch {
+        e => return .Err("Store.open_in_memory: ${e}")
+    }
+    for i in 0u64..200u64 {
+        let bucket = i % 10u64
+        let ok: bool = try {
+            store.record_visit(
+                "https://docs-${bucket}.example.com/guide/${i}",
+                "Guide #${i} — Rust & Blood Systems Design",
+                1760000000i64 + (i.to_i64()) * 60i64,
+            )?
+            true
+        } catch {
+            slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => false
+        }
+        if !ok {
+            store.close()
+            return .Err("seed history failed")
+        }
+    }
+    let app = slat_app.SlatApp.with_backends(
+        slat_core.Config.default(),
+        move store,
+        slat_app.EngineBackend.from_mock(slat_app.MockEngineHost.new()),
+        slat_deadbolt.DeadboltBackend.from_mock(slat_deadbolt.MockDeadboltBackend.ready()),
+        true,
+    )
+    app.sync_viewport(UI_VIEWPORT_W, UI_WORKSPACE_H, 2.0f32)
+    for i in 2u64..(slat_count + 1u64) {
+        let _ = app.open_slat("https://tab-${i}.example.com/page/${i}")
+    }
+    .Ok(move app)
+}
+
+pub fn run_tier3() -> Result<Vec<BenchEntry>, str>
+    needs {
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys,
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net,
+        slat_app.SlatMacPlatform, slat_app.SlatMacSys,
+    }
+{
+    let out: Vec<BenchEntry> = []
+    let outline = ui.OutlineText {}
+
+    // 1. Cold initial frame build time (15 fresh headless runtimes)
+    let cold_samples = Vec.with_capacity<f64>(15u64)
+    for _ in 0u64..15u64 {
+        let app = match make_headless_app(5u64) {
+            .Ok(a) => move a
+            .Err(e) => return .Err(e)
+        }
+        let t0 = std.sys.Clock.now()
+        let w = ui.Scene.open<slat_app.SlatMsg>(4096u64, UI_VIEWPORT_W, UI_VIEWPORT_H)
+        let shell = ui.FakeShell {}
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(shell.quads)
+        app.close()
+        cold_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("ui/cold_initial_frame", "us", 1u64, move cold_samples, .None))
+
+    // Shared headless runtime for warm steady-state and interactive transitions
+    let app = match make_headless_app(6u64) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    defer app.close()
+
+    let w = ui.Scene.open<slat_app.SlatMsg>(4096u64, UI_VIEWPORT_W, UI_VIEWPORT_H)
+    let shell = ui.FakeShell {}
+    for _ in 0u64..20u64 {
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+    }
+
+    // 2a. Warm steady-state full frame rebuild (200 frames + exact heap_allocs per frame)
+    let warm_samples = Vec.with_capacity<f64>(200u64)
+    let total_allocs: u64 = 0u64
+    for _ in 0u64..200u64 {
+        let t0 = std.sys.Clock.now()
+        let allocs = slat_app.benchmark_frame_step(app, mut shell, outline, mut w, true)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        total_allocs = total_allocs + allocs
+        let _ = std.u64.black_box(shell.quads)
+        warm_samples.push(dt)
+    }
+    let avg_allocs = total_allocs.to_f64() / 200.0
+    // 2b. Warm idle frame step (non-invalidated, batched 1,000x/sample + exact idle allocs)
+    let idle_batch: u64 = 1000u64
+    let idle_batch_f = idle_batch.to_f64()
+    let idle_allocs: u64 = 0u64
+    let idle_samples = Vec.with_capacity<f64>(50u64)
+    for _ in 0u64..50u64 {
+        let t0 = std.sys.Clock.now()
+        for _b in 0u64..idle_batch {
+            let a = slat_app.benchmark_frame_step(app, mut shell, outline, mut w, false)
+            idle_allocs = idle_allocs + a
+        }
+        let dt = (std.sys.Clock.now() - t0).to_f64() / (1000.0 * idle_batch_f)
+        idle_samples.push(dt)
+    }
+    let avg_idle_allocs = idle_allocs.to_f64() / (50.0 * idle_batch_f)
+    out.push(BenchEntry.from_samples(
+        "ui/warm_frame_rebuild",
+        "us",
+        1u64,
+        move warm_samples,
+        .Some("{\"allocs_per_frame\":${avg_allocs},\"idle_allocs_per_frame\":${avg_idle_allocs}}"),
+    ))
+    out.push(BenchEntry.from_samples(
+        "ui/warm_frame_idle",
+        "us",
+        1u64,
+        move idle_samples,
+        .Some("{\"allocs_per_frame\":${avg_idle_allocs}}"),
+    ))
+
+    // 3. Interactive transition: Strip scroll (100 steps)
+    let scroll_samples = Vec.with_capacity<f64>(100u64)
+    for i in 0u64..100u64 {
+        let dx = if i % 2u64 == 0u64 { 120.0f32 } else { -80.0f32 }
+        let t0 = std.sys.Clock.now()
+        app.pan_strip_horizontal(dx)
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.f32.black_box(app.workspace.active_space_view().strip_scroll_x)
+        scroll_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("ui/transition_strip_scroll", "us", 1u64, move scroll_samples, .None))
+
+    // 4. Interactive transition: Tile reflow toggle (100 toggles)
+    let no_mods = ui.Mods {}
+    let tile_samples = Vec.with_capacity<f64>(100u64)
+    for _ in 0u64..100u64 {
+        let t0 = std.sys.Clock.now()
+        let _ = app.handle_global_key(.Char { ch: 116u32 }, no_mods, false)
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(shell.quads)
+        tile_samples.push(dt)
+    }
+    out.push(BenchEntry.from_samples("ui/transition_tile_reflow", "us", 1u64, move tile_samples, .None))
+
+    // 5. Interactive transition: Hint filter typing (100 steps with 60 hint targets)
+    let targets = Vec.with_capacity<slat_core.HintTarget>(60u64)
+    for i in 0u64..60u64 {
+        targets.push(slat_core.HintTarget {
+            id: i + 1u64,
+            x: 40.0f32 + ((i % 6u64).to_f32()) * 180.0f32,
+            y: 60.0f32 + ((i / 6u64).to_f32()) * 60.0f32,
+            width: 140.0f32,
+            height: 28.0f32,
+            tag: "a",
+        })
+    }
+    app.hint_session = .Some(slat_core.HintSession.new(move targets, false))
+    app.input_mode = .Hint
+    w.invalidate()
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+
+    let first_ch: u32 = match app.hint_session {
+        .Some(hs) => {
+            if !hs.entries.is_empty() {
+                let lb: [u8] = hs.entries[0u64].label
+                if !lb.is_empty() { lb[0u64].to_u32() } else { 115u32 }
+            } else {
+                115u32
+            }
+        }
+        .None => 115u32
+    }
+    let hint_samples = Vec.with_capacity<f64>(100u64)
+    for i in 0u64..100u64 {
+        let t0 = std.sys.Clock.now()
+        if i % 2u64 == 0u64 {
+            let _ = app.handle_global_key(.Char { ch: first_ch }, no_mods, false)
+        } else {
+            let _ = app.handle_global_key(.Backspace, no_mods, false)
+        }
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(shell.quads)
+        hint_samples.push(dt)
+    }
+    let _ = app.handle_global_key(.Escape, no_mods, false)
+    w.invalidate()
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+    out.push(BenchEntry.from_samples("ui/transition_hint_filter", "us", 1u64, move hint_samples, .None))
+
+    // 6. Interactive transition: Omnibar typing + history hit refresh (100 steps)
+    let cmd_mods = ui.Mods { cmd: true }
+    let _ = app.handle_global_key(.Char { ch: 108u32 }, cmd_mods, false)
+    w.invalidate()
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+
+    let omni_queries: [str; 10] = [
+        "r", "ru", "rus", "rust", "rust g", "rust gu", "b", "bl", "blo", "blood",
+    ]
+    let omni_samples = Vec.with_capacity<f64>(100u64)
+    for i in 0u64..100u64 {
+        let q = omni_queries[i % 10u64]
+        let t0 = std.sys.Clock.now()
+        app.omnibar.query = q.clone()
+        app.refresh_omnibar_hits()
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(app.omnibar.history_hits.len())
+        omni_samples.push(dt)
+    }
+    app.close_omnibar()
+    w.invalidate()
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+    out.push(BenchEntry.from_samples("ui/transition_omnibar_typing", "us", 1u64, move omni_samples, .None))
+
+    // 7. Interactive transition: Settings panel tab switches (100 steps)
+    let _ = app.handle_global_key(.Char { ch: 44u32 }, cmd_mods, false)
+    w.invalidate()
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+
+    let tabs: [slat_app.SettingsTab; 5] = [
+        .General, .Appearance, .Keybindings, .Privacy, .Deadbolt,
+    ]
+    let settings_samples = Vec.with_capacity<f64>(100u64)
+    for i in 0u64..100u64 {
+        let tab = tabs[i % 5u64]
+        let t0 = std.sys.Clock.now()
+        app.set_settings_tab(tab)
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+        let dt = (std.sys.Clock.now() - t0).to_f64() / 1000.0
+        let _ = std.u64.black_box(shell.quads)
+        settings_samples.push(dt)
+    }
+    app.close_settings()
+    out.push(BenchEntry.from_samples("ui/transition_settings_tabs", "us", 1u64, move settings_samples, .None))
+
+    .Ok(move out)
+}

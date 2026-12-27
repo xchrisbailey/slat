@@ -1,11 +1,13 @@
 Package {
     name: "slat_bench"
     version: "0.1.1"
+    entry: "slat_bench.main"
     deps: [
         Dep { name: "slat_core", allow_ffi: true }
         Dep { name: "slat_privacy" }
         Dep { name: "slat_ipc", allow_ffi: true }
         Dep { name: "slat_deadbolt" }
         Dep { name: "slat_app", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }
