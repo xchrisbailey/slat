@@ -4,6 +4,7 @@ namespace slat_ipc
 pub const DEFAULT_MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 priv const READ_CHUNK_BYTES: u64 = 4096u64
+priv const HOT_POLL_ITERS: u64 = 24u64
 
 /// Thin FFI helper for duplicating an open socket fd with `FD_CLOEXEC`.
 pub shareable extern service SlatIpcFdSys {
@@ -150,6 +151,7 @@ pub linear struct IpcReader {
     priv fd: std.os.Fd
     priv pending: std.bytes.Bytes
     priv max_line_bytes: u64
+    priv hot: bool
 }
 
 pub fn IpcReader.new(move fd: std.os.Fd) -> IpcReader {
@@ -157,15 +159,17 @@ pub fn IpcReader.new(move fd: std.os.Fd) -> IpcReader {
         fd: move fd,
         pending: std.bytes.Bytes.with_capacity(1024u64),
         max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        hot: false,
     }
 }
 
 pub fn IpcReader.with_max_line_bytes(move r: IpcReader, max_line_bytes: u64) -> IpcReader {
     match r {
-        IpcReader { fd, pending, max_line_bytes: _ } => IpcReader {
+        IpcReader { fd, pending, max_line_bytes: _, hot } => IpcReader {
             fd: move fd,
             pending: move pending,
             max_line_bytes,
+            hot,
         }
     }
 }
@@ -174,13 +178,18 @@ pub fn IpcReader.max_line_bytes(r: IpcReader) -> u64 {
     r.max_line_bytes
 }
 
-priv fn find_newline(bytes: [u8]) -> Option<u64> {
-    for i in 0u64..bytes.len() {
-        if bytes[i] == 10u8 {
-            return .Some(i)
-        }
+@inline
+priv fn find_newline_from(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if start >= n {
+        return .None
     }
-    .None
+    let pos = std.bytes.find_byte(bytes, start, n, 10u8)
+    if pos < n {
+        .Some(pos)
+    } else {
+        .None
+    }
 }
 
 priv fn all_ascii_ws(bytes: [u8]) -> bool {
@@ -192,27 +201,78 @@ priv fn all_ascii_ws(bytes: [u8]) -> bool {
     true
 }
 
+@inline
+priv fn is_blank_line(bytes: [u8]) -> bool {
+    if bytes.is_empty() {
+        return true
+    }
+    let b0 = bytes[0u64]
+    if b0 == 123u8 || b0 == 34u8 {
+        return false
+    }
+    all_ascii_ws(bytes)
+}
+
+@inline
+priv fn consume_pending(mut pending: std.bytes.Bytes, consumed: u64) {
+    if consumed >= pending.len() {
+        pending.clear()
+    } else {
+        pending.consume(consumed)
+    }
+}
+
 priv fn IpcReader.next_line_span(mut r: IpcReader) -> Option<u64> needs { std.sys.Net } fails { IpcError } {
+    let scan_from: u64 = 0u64
     while true {
-        let pend_view: [u8] = r.pending.view_of()
-        if find_newline(pend_view) is .Some(nl_pos) {
-            let consumed = nl_pos + 1u64
-            if consumed > r.max_line_bytes {
-                r.pending.consume(consumed)
-                fail IpcError.LineTooLarge { len: consumed, max: r.max_line_bytes }
+        if !r.pending.is_empty() {
+            let pend_view: [u8] = r.pending.view_of()
+            if find_newline_from(pend_view, scan_from) is .Some(nl_pos) {
+                let consumed = nl_pos + 1u64
+                if consumed > r.max_line_bytes {
+                    consume_pending(mut r.pending, consumed)
+                    fail IpcError.LineTooLarge { len: consumed, max: r.max_line_bytes }
+                }
+                let line_slice = pend_view[0u64..nl_pos]
+                if is_blank_line(line_slice) {
+                    consume_pending(mut r.pending, consumed)
+                    scan_from = 0u64
+                    continue
+                }
+                return .Some(nl_pos)
             }
-            let line_slice = pend_view[0u64..nl_pos]
-            if all_ascii_ws(line_slice) {
-                r.pending.consume(consumed)
-                continue
+
+            if r.pending.len() > r.max_line_bytes {
+                let oversize = r.pending.len()
+                r.pending.clear()
+                fail IpcError.LineTooLarge { len: oversize, max: r.max_line_bytes }
             }
-            return .Some(nl_pos)
+            scan_from = r.pending.len()
         }
 
-        if r.pending.len() > r.max_line_bytes {
-            let oversize = r.pending.len()
-            r.pending.clear()
-            fail IpcError.LineTooLarge { len: oversize, max: r.max_line_bytes }
+        // On active request/reply bursts, briefly poll kernel readability (`FIONREAD`)
+        // so `recv_upto` succeeds on its immediate non-blocking try without entering
+        // the blocking `fcntl`/`getsockopt`/`poll` slow path. Idle sockets drop out
+        // immediately after one burst window and sleep in `recv_upto` with 0% CPU.
+        if r.hot {
+            let ready = false
+            for _ in 0u64..HOT_POLL_ITERS {
+                let avail: u64 = try {
+                    std.sys.Net.readable(r.fd)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        r.hot = false
+                        break
+                    }
+                }
+                if avail > 0u64 {
+                    ready = true
+                    break
+                }
+            }
+            if !ready {
+                r.hot = false
+            }
         }
 
         let n = try {
@@ -222,10 +282,12 @@ priv fn IpcReader.next_line_span(mut r: IpcReader) -> Option<u64> needs { std.sy
                 if e.is_interrupted() {
                     continue
                 }
+                r.hot = false
                 fail io_err(e)
             }
         }
         if n == 0u64 {
+            r.hot = false
             if r.pending.is_empty() {
                 return .None
             }
@@ -237,6 +299,7 @@ priv fn IpcReader.next_line_span(mut r: IpcReader) -> Option<u64> needs { std.sy
             r.pending.clear()
             fail IpcError.TruncatedFrame
         }
+        r.hot = true
     }
     .None
 }
@@ -253,7 +316,7 @@ pub fn IpcReader.recv_line(mut r: IpcReader) -> Option<str> needs { std.sys.Net 
                 std.Malformed { .. } => .None,
             }
         }
-        r.pending.consume(consumed)
+        consume_pending(mut r.pending, consumed)
         if decoded is .Some(line_str) {
             return .Some(line_str)
         }
@@ -270,7 +333,7 @@ pub fn IpcReader.recv_host(mut r: IpcReader) -> Option<HostMsg> needs { std.sys.
             let line_slice = r.pending.view_range(0u64, nl_pos)
             try { HostMsg.from_ndjson_bytes(line_slice)? }
         }
-        r.pending.consume(consumed)
+        consume_pending(mut r.pending, consumed)
         match move res {
             .Ok(msg) => return .Some(move msg),
             .Err(err) => fail IpcError.Protocol { err },
@@ -287,7 +350,7 @@ pub fn IpcReader.recv_engine(mut r: IpcReader) -> Option<EngineMsg> needs { std.
             let line_slice = r.pending.view_range(0u64, nl_pos)
             try { EngineMsg.from_ndjson_bytes(line_slice)? }
         }
-        r.pending.consume(consumed)
+        consume_pending(mut r.pending, consumed)
         match move res {
             .Ok(msg) => return .Some(move msg),
             .Err(err) => fail IpcError.Protocol { err },
@@ -299,7 +362,7 @@ pub fn IpcReader.recv_engine(mut r: IpcReader) -> Option<EngineMsg> needs { std.
 /// Closes the reader's socket descriptor.
 pub fn IpcReader.close(move r: IpcReader) needs { std.sys.Net } {
     match r {
-        IpcReader { fd, pending: _, max_line_bytes: _ } => {
+        IpcReader { fd, pending: _, max_line_bytes: _, hot: _ } => {
             std.sys.Net.close_quiet(move fd)
         }
     }
@@ -331,9 +394,36 @@ pub fn IpcWriter.max_line_bytes(w: IpcWriter) -> u64 {
     w.max_line_bytes
 }
 
-/// Sends a raw `\n`-terminated NDJSON line, enforcing `max_line_bytes`.
-pub fn IpcWriter.send_line(w: IpcWriter, line: str) needs { std.sys.Net } fails { IpcError } {
-    let bytes: [u8] = line
+@inline
+priv fn stack_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let n = src.len()
+    for i in 0u64..n {
+        dst[pos + i] = src[i]
+    }
+    pos + n
+}
+
+@inline
+priv fn stack_put_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    if val == 0u64 {
+        dst[pos] = 48u8
+        return pos + 1u64
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = val
+    while v > 0u64 {
+        tmp[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n = n + 1u64
+    }
+    for i in 0u64..n {
+        dst[pos + i] = tmp[n - 1u64 - i]
+    }
+    pos + n
+}
+
+priv fn IpcWriter.send_bytes(w: IpcWriter, bytes: [u8]) needs { std.sys.Net } fails { IpcError } {
     if bytes.len() > w.max_line_bytes {
         fail IpcError.LineTooLarge { len: bytes.len(), max: w.max_line_bytes }
     }
@@ -344,14 +434,90 @@ pub fn IpcWriter.send_line(w: IpcWriter, line: str) needs { std.sys.Net } fails 
     }
 }
 
+/// Sends a raw `\n`-terminated NDJSON line, enforcing `max_line_bytes`.
+pub fn IpcWriter.send_line(w: IpcWriter, line: str) needs { std.sys.Net } fails { IpcError } {
+    let bytes: [u8] = line
+    w.send_bytes(bytes)?
+}
+
 /// Serializes and sends a `HostMsg`.
 pub fn IpcWriter.send_host(w: IpcWriter, msg: HostMsg) needs { std.sys.Net } fails { IpcError } {
+    match msg {
+        .FocusSlat { slat_id, focused } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"focus_slat\":{\"slat_id\":")
+            p = stack_put_u64(mut buf, p, slat_id.raw)
+            if focused {
+                p = stack_put_bytes(mut buf, p, ",\"focused\":true}}\n")
+            } else {
+                p = stack_put_bytes(mut buf, p, ",\"focused\":false}}\n")
+            }
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        .Shutdown => {
+            w.send_bytes("\"shutdown\"\n")?
+            return
+        }
+        .ReloadFilters => {
+            w.send_bytes("\"reload_filters\"\n")?
+            return
+        }
+        .CloseSlat { slat_id } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"close_slat\":{\"slat_id\":")
+            p = stack_put_u64(mut buf, p, slat_id.raw)
+            p = stack_put_bytes(mut buf, p, "}}\n")
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        _ => {}
+    }
     let line = msg.to_ndjson_line()
     w.send_line(line)?
 }
 
 /// Serializes and sends an `EngineMsg`.
 pub fn IpcWriter.send_engine(w: IpcWriter, msg: EngineMsg) needs { std.sys.Net } fails { IpcError } {
+    match msg {
+        .FrameAck { slat_id, frame_id } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"frame_ack\":{\"slat_id\":")
+            p = stack_put_u64(mut buf, p, slat_id.raw)
+            p = stack_put_bytes(mut buf, p, ",\"frame_id\":")
+            p = stack_put_u64(mut buf, p, frame_id)
+            p = stack_put_bytes(mut buf, p, "}}\n")
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        .Ready { version } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"ready\":{\"version\":")
+            p = stack_put_u64(mut buf, p, version.to_u64())
+            p = stack_put_bytes(mut buf, p, "}}\n")
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        .SlatBlockedCount { slat_id, total_blocked } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"slat_blocked_count\":{\"slat_id\":")
+            p = stack_put_u64(mut buf, p, slat_id.raw)
+            p = stack_put_bytes(mut buf, p, ",\"total_blocked\":")
+            p = stack_put_u64(mut buf, p, total_blocked)
+            p = stack_put_bytes(mut buf, p, "}}\n")
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        .SlatCrashed { slat_id } => {
+            let buf: [u8; 128] = [0u8; 128]
+            let p = stack_put_bytes(mut buf, 0u64, "{\"slat_crashed\":{\"slat_id\":")
+            p = stack_put_u64(mut buf, p, slat_id.raw)
+            p = stack_put_bytes(mut buf, p, "}}\n")
+            w.send_bytes(buf[0u64..p])?
+            return
+        }
+        _ => {}
+    }
     let line = msg.to_ndjson_line()
     w.send_line(line)?
 }

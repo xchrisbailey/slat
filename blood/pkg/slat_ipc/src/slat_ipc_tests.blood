@@ -838,3 +838,112 @@ test "decode handles reordered keys, escapes, unknown fields, and rejects malfor
         assert r is .Err(_)
     }
 }
+
+test "fast-path stack encoding, pipelined frames, blank lines, and cooperative cancel" {
+    provide { std.sys.Host, SlatIpcFdSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "sf")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock_path = dir.join("fast.sock")?
+        let listener = IpcListener.bind(sock_path)?
+        defer IpcListener.close(move listener)
+
+        let host_msgs: Vec<HostMsg> = [
+            HostMsg.FocusSlat { slat_id: slat_core.SlatId.new(0u64), focused: false },
+            HostMsg.FocusSlat { slat_id: slat_core.SlatId.new(18446744073709551615u64), focused: true },
+            HostMsg.CloseSlat { slat_id: slat_core.SlatId.new(42u64) },
+            HostMsg.ReloadFilters,
+            HostMsg.Shutdown,
+        ]
+        let engine_msgs: Vec<EngineMsg> = [
+            EngineMsg.Ready { version: PROTOCOL_VERSION },
+            EngineMsg.FrameAck { slat_id: slat_core.SlatId.new(0u64), frame_id: 0u64 },
+            EngineMsg.FrameAck { slat_id: slat_core.SlatId.new(7u64), frame_id: 18446744073709551615u64 },
+            EngineMsg.SlatBlockedCount { slat_id: slat_core.SlatId.new(9u64), total_blocked: 123456u64 },
+            EngineMsg.SlatCrashed { slat_id: slat_core.SlatId.new(99u64) },
+        ]
+
+        let client_host_msgs = host_msgs.clone()
+        let client_engine_msgs = engine_msgs.clone()
+        let client_path = sock_path.clone()
+        scope {
+            let client = fork {
+                let (rx, tx) = connect(client_path)?
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move tx)
+
+                // Send raw blank lines interleaved with pipelined fast-path host messages.
+                tx.send_line("   \r\n")?
+                tx.send_line("\n")?
+                for m in client_host_msgs {
+                    tx.send_host(m)?
+                }
+                tx.shutdown()?
+
+                // Verify every fast-path EngineMsg arrives matching `to_ndjson_line()` byte-for-byte.
+                for expected in client_engine_msgs {
+                    let raw = rx.recv_line()?
+                    assert raw is .Some(_)
+                    if raw is .Some(line) {
+                        assert "${line}\n" == expected.to_ndjson_line()
+                    }
+                }
+                assert rx.recv_line()? == .None
+            }
+
+            let server_res = try {
+                let (rx, tx) = listener.accept()?
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move tx)
+
+                for expected in host_msgs {
+                    let raw = rx.recv_line()?
+                    assert raw is .Some(_)
+                    if raw is .Some(line) {
+                        assert "${line}\n" == expected.to_ndjson_line()
+                    }
+                }
+                assert rx.recv_line()? == .None
+
+                for m in engine_msgs {
+                    tx.send_engine(m)?
+                }
+                tx.shutdown()?
+            }
+            match server_res {
+                .Ok(()) => { std.tasks.Task.join(move client)? },
+                .Err(e) => { std.tasks.Task.cancel(move client); fail e },
+            }
+        }
+
+        // Verify cooperative cancellation of an idle reader right after a hot burst.
+        let cancel_path = sock_path.clone()
+        scope {
+            let reader_task = fork {
+                let (rx, tx) = connect(cancel_path)?
+                defer IpcReader.close(move rx)
+                defer IpcWriter.close(move tx)
+                // Warm up reader into hot state, then park waiting for a message that never comes.
+                let first = rx.recv_engine()?
+                assert first == .Some(EngineMsg.Ready { version: PROTOCOL_VERSION })
+                tx.send_host(HostMsg.FocusSlat { slat_id: slat_core.SlatId.new(1u64), focused: true })?
+                let _ = try { rx.recv_engine()? }
+            }
+
+            let cancel_res = try {
+                let (srv_rx, srv_tx) = listener.accept()?
+                defer IpcReader.close(move srv_rx)
+                defer IpcWriter.close(move srv_tx)
+
+                srv_tx.send_engine(EngineMsg.Ready { version: PROTOCOL_VERSION })?
+                let got = srv_rx.recv_host()?
+                assert got == .Some(HostMsg.FocusSlat { slat_id: slat_core.SlatId.new(1u64), focused: true })
+            }
+            // Cancel the blocked reader task while keeping srv_tx open.
+            std.tasks.Task.cancel(move reader_task)
+            match cancel_res {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
