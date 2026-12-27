@@ -123,6 +123,31 @@ int32_t slat_mac_system_is_dark(void) {
     }
 }
 
+static void sanitize_menu_recursive(NSMenu *menu) {
+    if (!menu) {
+        return;
+    }
+    for (NSMenuItem *item in menu.itemArray) {
+        NSString *eq = item.keyEquivalent;
+        if (eq.length > 0) {
+            NSEventModifierFlags mask = item.keyEquivalentModifierMask;
+            BOOL has_cmd = (mask & NSEventModifierFlagCommand) != 0;
+            BOOL has_shift = (mask & NSEventModifierFlagShift) != 0;
+            // Keep Cmd+Q, Cmd+H, Cmd+M, and Cmd+Shift+W intact, but never let AppKit's menu bar
+            // swallow Cmd+W (close focused Slat) or Cmd+, (toggle Slat Settings).
+            BOOL is_plain_cmd_w = [eq isEqualToString:@"w"] && has_cmd && !has_shift;
+            BOOL is_comma = [eq isEqualToString:@","];
+            if (is_plain_cmd_w || is_comma) {
+                item.keyEquivalent = @"";
+                item.keyEquivalentModifierMask = 0;
+            }
+        }
+        if (item.hasSubmenu) {
+            sanitize_menu_recursive(item.submenu);
+        }
+    }
+}
+
 static void position_traffic_lights(NSWindow *win, CGFloat left_x, CGFloat top_y) {
     if (!win) {
         return;
@@ -147,9 +172,12 @@ static void position_traffic_lights(NSWindow *win, CGFloat left_x, CGFloat top_y
     CGFloat spacing = 20.0;
     for (int i = 0; i < 3; i++) {
         NSRect f = btns[i].frame;
-        f.origin.x = left_x + (CGFloat)i * spacing;
-        f.origin.y = y;
-        [btns[i] setFrameOrigin:f.origin];
+        CGFloat want_x = left_x + (CGFloat)i * spacing;
+        if (fabs(f.origin.x - want_x) > 0.5 || fabs(f.origin.y - y) > 0.5) {
+            f.origin.x = want_x;
+            f.origin.y = y;
+            [btns[i] setFrameOrigin:f.origin];
+        }
     }
 }
 
@@ -158,6 +186,7 @@ int32_t slat_mac_configure_window_chrome(void) {
         if (NSApp == nil) {
             return 0;
         }
+        sanitize_menu_recursive([NSApp mainMenu]);
         NSWindow *win = [NSApp keyWindow];
         if (!win) {
             win = [NSApp mainWindow];
@@ -171,10 +200,18 @@ int32_t slat_mac_configure_window_chrome(void) {
         if (!win) {
             return 0;
         }
-        win.styleMask |= NSWindowStyleMaskFullSizeContentView;
-        win.titlebarAppearsTransparent = YES;
-        win.titleVisibility = NSWindowTitleHidden;
-        win.movableByWindowBackground = NO;
+        if ((win.styleMask & NSWindowStyleMaskFullSizeContentView) == 0) {
+            win.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        }
+        if (!win.titlebarAppearsTransparent) {
+            win.titlebarAppearsTransparent = YES;
+        }
+        if (win.titleVisibility != NSWindowTitleHidden) {
+            win.titleVisibility = NSWindowTitleHidden;
+        }
+        if (win.movableByWindowBackground) {
+            win.movableByWindowBackground = NO;
+        }
         position_traffic_lights(win, 12.0, 10.0);
         return 1;
     }
