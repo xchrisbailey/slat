@@ -51,6 +51,7 @@ pub shareable extern service SlatMachSys {
         scale_x100: u32,
         @ptr mut out_kr: [i32],
     ) -> i32 = "slat_mach_tx_send_iosurface"
+    fn tx_raw_port(tx_handle: u64) -> u64 = "slat_mach_tx_raw_port"
     fn tx_close(tx_handle: u64) = "slat_mach_tx_close"
 
     fn test_create_iosurface(width: i32, height: i32) -> u64 = "slat_mach_test_create_iosurface"
@@ -205,8 +206,8 @@ pub fn MachSurfaceSender.connect(service_name: str) -> MachSurfaceSender needs {
 }
 
 /// Returns the raw Mach send right port handle (for diagnostics/tests).
-pub fn MachSurfaceSender.raw_port(sender: MachSurfaceSender) -> u64 {
-    sender.handle
+pub fn MachSurfaceSender.raw_port(sender: MachSurfaceSender) -> u64 needs { SlatMachSys } {
+    SlatMachSys.tx_raw_port(sender.handle)
 }
 
 /// Creates a Mach port right for `surface_ref` (`IOSurfaceRef`) and transmits it with metadata.

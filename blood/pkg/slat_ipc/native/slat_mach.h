@@ -85,7 +85,10 @@ int32_t slat_mach_tx_send_iosurface(
     int32_t *out_kr
 );
 
-// Deallocates the sender's Mach port send right. Safe on 0.
+// Returns the underlying Mach send right port name for `tx_handle` (0 on 0).
+uint64_t slat_mach_tx_raw_port(uint64_t tx_handle);
+
+// Deallocates the sender's Mach port send right and cached IOSurface port rights. Safe on 0.
 void slat_mach_tx_close(uint64_t tx_handle);
 
 // Test helper: creates an in-memory BGRA `IOSurfaceRef` (`+1` retained).

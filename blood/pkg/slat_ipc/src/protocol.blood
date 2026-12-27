@@ -1187,666 +1187,3038 @@ pub fn write_engine_msg(mut w: std.json.Writer, msg: EngineMsg) {
     }
 }
 
+// --- Fast direct NDJSON encoder (zero Writer state machine, zero UTF-8 re-scan) ---
+
+priv const MODIFIERS_JSON: [str; 16] = [
+    ",\"modifiers\":{\"cmd\":false,\"shift\":false,\"ctrl\":false,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":false,\"ctrl\":false,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":false,\"ctrl\":true,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":false,\"ctrl\":true,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":true,\"ctrl\":false,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":true,\"ctrl\":false,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":true,\"ctrl\":true,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":false,\"shift\":true,\"ctrl\":true,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":false,\"ctrl\":false,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":false,\"ctrl\":false,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":false,\"ctrl\":true,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":false,\"ctrl\":true,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":true,\"ctrl\":false,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":true,\"ctrl\":false,\"opt\":true}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":true,\"ctrl\":true,\"opt\":false}",
+    ",\"modifiers\":{\"cmd\":true,\"shift\":true,\"ctrl\":true,\"opt\":true}",
+]
+
+priv const SLAT_META_FLAGS_JSON: [str; 8] = [
+    ",\"is_loading\":false,\"can_go_back\":false,\"can_go_forward\":false}}\n",
+    ",\"is_loading\":false,\"can_go_back\":false,\"can_go_forward\":true}}\n",
+    ",\"is_loading\":false,\"can_go_back\":true,\"can_go_forward\":false}}\n",
+    ",\"is_loading\":false,\"can_go_back\":true,\"can_go_forward\":true}}\n",
+    ",\"is_loading\":true,\"can_go_back\":false,\"can_go_forward\":false}}\n",
+    ",\"is_loading\":true,\"can_go_back\":false,\"can_go_forward\":true}}\n",
+    ",\"is_loading\":true,\"can_go_back\":true,\"can_go_forward\":false}}\n",
+    ",\"is_loading\":true,\"can_go_back\":true,\"can_go_forward\":true}}\n",
+]
+
+@inline
+priv fn push_modifiers_field(mut b: std.text.Builder, m: slat_core.Modifiers) {
+    let idx: u64 = (if m.cmd { 8u64 } else { 0u64 })
+        | (if m.shift { 4u64 } else { 0u64 })
+        | (if m.ctrl { 2u64 } else { 0u64 })
+        | (if m.opt { 1u64 } else { 0u64 })
+    b.push_str(MODIFIERS_JSON[idx])
+}
+
+@cold
+priv fn push_json_str_escaped(mut b: std.text.Builder, s: str, bytes: [u8], first_esc: u64) {
+    let n = bytes.len()
+    b.push_byte(34u8)
+    let seg: u64 = 0u64
+    let esc: u64 = first_esc
+    while esc < n {
+        if esc > seg {
+            b.push_str_range(s, seg, esc - seg)
+        }
+        let c = bytes[esc]
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 8u8 {
+            b.push_str("\\b")
+        } else if c == 12u8 {
+            b.push_str("\\f")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else {
+            b.push_str("\\u00")
+            b.push_hex(c.to_u64(), 2u64, .Lower)
+        }
+        seg = esc + 1u64
+        esc = std.json.find_escape(bytes, seg)
+    }
+    if seg < n {
+        b.push_str_range(s, seg, n - seg)
+    }
+    b.push_byte(34u8)
+}
+
+@inline
+priv fn push_json_str(mut b: std.text.Builder, s: str) {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let esc = std.json.find_escape(bytes, 0u64)
+    if esc == n {
+        b.push_byte(34u8)
+        b.push_str(s)
+        b.push_byte(34u8)
+        return
+    }
+    push_json_str_escaped(mut b, s, bytes, esc)
+}
+
+@inline
+priv fn push_opt_json_str(mut b: std.text.Builder, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+}
+
+@inline
+priv fn push_opt_u64_val(mut b: std.text.Builder, v: Option<u64>) {
+    match v {
+        .Some(n) => b.push_u64(n),
+        .None => b.push_str("null"),
+    }
+}
+
+@inline
+priv fn push_f32_val(mut b: std.text.Builder, v: f32) {
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0u64
+    std.json.put_f32(mut scratch, mut at, v)
+    b.push_utf8_lossy(scratch[0u64..at])
+}
+
+@inline
+priv fn push_f64_val(mut b: std.text.Builder, v: f64) {
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0u64
+    std.json.put_f64(mut scratch, mut at, v)
+    b.push_utf8_lossy(scratch[0u64..at])
+}
+
+@inline
+priv fn push_opt_f32_val(mut b: std.text.Builder, v: Option<f32>) {
+    match v {
+        .Some(n) => push_f32_val(mut b, n),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_passkey_reply_json(mut b: std.text.Builder, reply: PasskeyReplyPayload) {
+    match reply {
+        .Capabilities { ready } => {
+            if ready {
+                b.push_str("{\"capabilities\":{\"ready\":true}}")
+            } else {
+                b.push_str("{\"capabilities\":{\"ready\":false}}")
+            }
+        },
+        .Created(p) => {
+            b.push_str("{\"created\":{\"credential_id\":")
+            push_json_str(mut b, p.credential_id)
+            b.push_str(",\"client_data_json\":")
+            push_json_str(mut b, p.client_data_json)
+            b.push_str(",\"attestation_object\":")
+            push_json_str(mut b, p.attestation_object)
+            b.push_str(",\"authenticator_data\":")
+            push_json_str(mut b, p.authenticator_data)
+            b.push_str(",\"public_key\":")
+            push_json_str(mut b, p.public_key)
+            b.push_str("}}")
+        },
+        .Assertion(p) => {
+            b.push_str("{\"assertion\":{\"credential_id\":")
+            push_json_str(mut b, p.credential_id)
+            b.push_str(",\"client_data_json\":")
+            push_json_str(mut b, p.client_data_json)
+            b.push_str(",\"authenticator_data\":")
+            push_json_str(mut b, p.authenticator_data)
+            b.push_str(",\"signature\":")
+            push_json_str(mut b, p.signature)
+            b.push_str(",\"user_handle\":")
+            push_json_str(mut b, p.user_handle)
+            b.push_str("}}")
+        },
+        .Fallback => {
+            b.push_str("\"fallback\"")
+        },
+        .Error { name, message } => {
+            b.push_str("{\"error\":{\"name\":")
+            push_json_str(mut b, name)
+            b.push_str(",\"message\":")
+            push_json_str(mut b, message)
+            b.push_str("}}")
+        },
+    }
+}
+
+/// Encodes `msg` as a `\n`-terminated NDJSON line directly into `b`.
+pub fn encode_host_ndjson_into(msg: HostMsg, mut b: std.text.Builder) {
+    match msg {
+        .Hello { mach_service, profile_dir, filter_dir, widevine_cdm_path } => {
+            b.push_str("{\"hello\":{\"mach_service\":")
+            push_json_str(mut b, mach_service)
+            b.push_str(",\"profile_dir\":")
+            push_json_str(mut b, profile_dir)
+            b.push_str(",\"filter_dir\":")
+            push_json_str(mut b, filter_dir)
+            b.push_str(",\"widevine_cdm_path\":")
+            push_opt_json_str(mut b, widevine_cdm_path)
+            b.push_str("}}\n")
+        },
+        .CreateSlat { slat_id, url, width_pt, height_pt, scale, container_id } => {
+            b.push_str("{\"create_slat\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str(",\"width_pt\":")
+            push_f32_val(mut b, width_pt)
+            b.push_str(",\"height_pt\":")
+            push_f32_val(mut b, height_pt)
+            b.push_str(",\"scale\":")
+            push_f32_val(mut b, scale)
+            b.push_str(",\"container_id\":")
+            push_opt_json_str(mut b, container_id)
+            b.push_str("}}\n")
+        },
+        .CloseSlat { slat_id } => {
+            b.push_str("{\"close_slat\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .Navigate { slat_id, url } => {
+            b.push_str("{\"navigate\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str("}}\n")
+        },
+        .GoBack { slat_id } => {
+            b.push_str("{\"go_back\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .GoForward { slat_id } => {
+            b.push_str("{\"go_forward\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .Reload { slat_id } => {
+            b.push_str("{\"reload\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .Stop { slat_id } => {
+            b.push_str("{\"stop\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .SetVisibility { slat_id, visible, width_pt, height_pt, scale } => {
+            b.push_str("{\"set_visibility\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            if visible {
+                b.push_str(",\"visible\":true,\"width_pt\":")
+            } else {
+                b.push_str(",\"visible\":false,\"width_pt\":")
+            }
+            push_f32_val(mut b, width_pt)
+            b.push_str(",\"height_pt\":")
+            push_f32_val(mut b, height_pt)
+            b.push_str(",\"scale\":")
+            push_f32_val(mut b, scale)
+            b.push_str("}}\n")
+        },
+        .PointerEvent { slat_id, kind, x, y, button, click_count, modifiers } => {
+            b.push_str("{\"pointer_event\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"kind\":\"")
+            b.push_str(kind.as_wire())
+            b.push_str("\",\"x\":")
+            push_f32_val(mut b, x)
+            b.push_str(",\"y\":")
+            push_f32_val(mut b, y)
+            match button {
+                .Some(btn) => {
+                    b.push_str(",\"button\":\"")
+                    b.push_str(btn.as_wire())
+                    b.push_str("\",\"click_count\":")
+                },
+                .None => {
+                    b.push_str(",\"button\":null,\"click_count\":")
+                },
+            }
+            b.push_u64(click_count.to_u64())
+            push_modifiers_field(mut b, modifiers)
+            b.push_str("}}\n")
+        },
+        .WheelEvent { slat_id, x, y, delta_x, delta_y, modifiers } => {
+            b.push_str("{\"wheel_event\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"x\":")
+            push_f32_val(mut b, x)
+            b.push_str(",\"y\":")
+            push_f32_val(mut b, y)
+            b.push_str(",\"delta_x\":")
+            push_f32_val(mut b, delta_x)
+            b.push_str(",\"delta_y\":")
+            push_f32_val(mut b, delta_y)
+            push_modifiers_field(mut b, modifiers)
+            b.push_str("}}\n")
+        },
+        .KeyEvent { slat_id, kind, key, text, key_code, native_key_code, modifiers, is_repeat } => {
+            b.push_str("{\"key_event\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"kind\":\"")
+            b.push_str(kind.as_wire())
+            b.push_str("\",\"key\":")
+            push_json_str(mut b, key)
+            b.push_str(",\"text\":")
+            push_opt_json_str(mut b, text)
+            b.push_str(",\"key_code\":")
+            b.push_u64(key_code.to_u64())
+            b.push_str(",\"native_key_code\":")
+            b.push_u64(native_key_code.to_u64())
+            push_modifiers_field(mut b, modifiers)
+            if is_repeat {
+                b.push_str(",\"is_repeat\":true}}\n")
+            } else {
+                b.push_str(",\"is_repeat\":false}}\n")
+            }
+        },
+        .FocusSlat { slat_id, focused } => {
+            b.push_str("{\"focus_slat\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            if focused {
+                b.push_str(",\"focused\":true}}\n")
+            } else {
+                b.push_str(",\"focused\":false}}\n")
+            }
+        },
+        .SetZoom { slat_id, zoom_level } => {
+            b.push_str("{\"set_zoom\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"zoom_level\":")
+            push_f64_val(mut b, zoom_level)
+            b.push_str("}}\n")
+        },
+        .SetSiteShield { host, enabled } => {
+            b.push_str("{\"set_site_shield\":{\"host\":")
+            push_json_str(mut b, host)
+            if enabled {
+                b.push_str(",\"enabled\":true}}\n")
+            } else {
+                b.push_str(",\"enabled\":false}}\n")
+            }
+        },
+        .ReloadFilters => {
+            b.push_str("\"reload_filters\"\n")
+        },
+        .ScrollBy { slat_id, dx, dy } => {
+            b.push_str("{\"scroll_by\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"dx\":")
+            push_f32_val(mut b, dx)
+            b.push_str(",\"dy\":")
+            push_f32_val(mut b, dy)
+            b.push_str("}}\n")
+        },
+        .ScrollTo { slat_id, edge } => {
+            b.push_str("{\"scroll_to\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            match edge {
+                .Top => b.push_str(",\"edge\":\"top\"}}\n"),
+                .Bottom => b.push_str(",\"edge\":\"bottom\"}}\n"),
+            }
+        },
+        .BlurActiveInput { slat_id } => {
+            b.push_str("{\"blur_active_input\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .ScanHints { slat_id } => {
+            b.push_str("{\"scan_hints\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .ActivateHint { slat_id, target_id, new_slat } => {
+            b.push_str("{\"activate_hint\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"target_id\":")
+            b.push_u64(target_id)
+            if new_slat {
+                b.push_str(",\"new_slat\":true}}\n")
+            } else {
+                b.push_str(",\"new_slat\":false}}\n")
+            }
+        },
+        .Find { slat_id, query, forward, match_case } => {
+            b.push_str("{\"find\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"query\":")
+            push_json_str(mut b, query)
+            b.push_str(",\"forward\":")
+            b.push_bool(forward)
+            b.push_str(",\"match_case\":")
+            b.push_bool(match_case)
+            b.push_str("}}\n")
+        },
+        .StopFind { slat_id } => {
+            b.push_str("{\"stop_find\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .FillCredentials { slat_id, frame_id, username, password, otp } => {
+            b.push_str("{\"fill_credentials\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"frame_id\":")
+            push_json_str(mut b, frame_id)
+            b.push_str(",\"username\":")
+            push_json_str(mut b, username)
+            b.push_str(",\"password\":")
+            push_json_str(mut b, password)
+            b.push_str(",\"otp\":")
+            push_opt_json_str(mut b, otp)
+            b.push_str("}}\n")
+        },
+        .PasskeyReply { slat_id, request_id, reply } => {
+            b.push_str("{\"passkey_reply\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"request_id\":")
+            b.push_u64(request_id)
+            b.push_str(",\"reply\":")
+            push_passkey_reply_json(mut b, reply)
+            b.push_str("}}\n")
+        },
+        .EditAction { slat_id, command } => {
+            b.push_str("{\"edit_action\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"command\":\"")
+            b.push_str(command.as_wire())
+            b.push_str("\"}}\n")
+        },
+        .CancelDownload { download_id } => {
+            b.push_str("{\"cancel_download\":{\"download_id\":")
+            b.push_u64(download_id)
+            b.push_str("}}\n")
+        },
+        .OpenDevTools { slat_id, devtools_slat_id, width_pt, height_pt, scale, inspect_x, inspect_y } => {
+            b.push_str("{\"open_dev_tools\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"devtools_slat_id\":")
+            b.push_u64(devtools_slat_id.raw)
+            b.push_str(",\"width_pt\":")
+            push_f32_val(mut b, width_pt)
+            b.push_str(",\"height_pt\":")
+            push_f32_val(mut b, height_pt)
+            b.push_str(",\"scale\":")
+            push_f32_val(mut b, scale)
+            b.push_str(",\"inspect_x\":")
+            push_opt_f32_val(mut b, inspect_x)
+            b.push_str(",\"inspect_y\":")
+            push_opt_f32_val(mut b, inspect_y)
+            b.push_str("}}\n")
+        },
+        .CloseDevTools { slat_id } => {
+            b.push_str("{\"close_dev_tools\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .Shutdown => {
+            b.push_str("\"shutdown\"\n")
+        },
+    }
+}
+
+/// Encodes `msg` as a `\n`-terminated NDJSON line directly into `b`.
+pub fn encode_engine_ndjson_into(msg: EngineMsg, mut b: std.text.Builder) {
+    match msg {
+        .Ready { version } => {
+            b.push_str("{\"ready\":{\"version\":")
+            b.push_u64(version.to_u64())
+            b.push_str("}}\n")
+        },
+        .SlatMeta { slat_id, url, title, is_loading, can_go_back, can_go_forward } => {
+            b.push_str("{\"slat_meta\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str(",\"title\":")
+            push_json_str(mut b, title)
+            let idx: u64 = (if is_loading { 4u64 } else { 0u64 })
+                | (if can_go_back { 2u64 } else { 0u64 })
+                | (if can_go_forward { 1u64 } else { 0u64 })
+            b.push_str(SLAT_META_FLAGS_JSON[idx])
+        },
+        .SlatOpenRequested { source_slat_id, url } => {
+            b.push_str("{\"slat_open_requested\":{\"source_slat_id\":")
+            b.push_u64(source_slat_id.raw)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str("}}\n")
+        },
+        .SlatCursor { slat_id, cursor } => {
+            b.push_str("{\"slat_cursor\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"cursor\":\"")
+            b.push_str(cursor.as_wire())
+            b.push_str("\"}}\n")
+        },
+        .SlatInputFocus { slat_id, focused } => {
+            b.push_str("{\"slat_input_focus\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            if focused {
+                b.push_str(",\"focused\":true}}\n")
+            } else {
+                b.push_str(",\"focused\":false}}\n")
+            }
+        },
+        .SlatBlockedCount { slat_id, total_blocked } => {
+            b.push_str("{\"slat_blocked_count\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"total_blocked\":")
+            b.push_u64(total_blocked)
+            b.push_str("}}\n")
+        },
+        .HintsScanned { slat_id, hints } => {
+            b.push_str("{\"hints_scanned\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"hints\":[")
+            let first = true
+            for h in hints {
+                if !first {
+                    b.push_byte(44u8)
+                }
+                first = false
+                b.push_str("{\"id\":")
+                b.push_u64(h.id)
+                b.push_str(",\"x\":")
+                push_f32_val(mut b, h.x)
+                b.push_str(",\"y\":")
+                push_f32_val(mut b, h.y)
+                b.push_str(",\"width\":")
+                push_f32_val(mut b, h.width)
+                b.push_str(",\"height\":")
+                push_f32_val(mut b, h.height)
+                b.push_str(",\"tag\":")
+                push_json_str(mut b, h.tag)
+                b.push_byte(125u8)
+            }
+            b.push_str("]}}\n")
+        },
+        .LoginFormDetected { slat_id, frame_id, origin, has_username, has_password, is_new_password } => {
+            b.push_str("{\"login_form_detected\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"frame_id\":")
+            push_json_str(mut b, frame_id)
+            b.push_str(",\"origin\":")
+            push_json_str(mut b, origin)
+            b.push_str(",\"has_username\":")
+            b.push_bool(has_username)
+            b.push_str(",\"has_password\":")
+            b.push_bool(has_password)
+            b.push_str(",\"is_new_password\":")
+            b.push_bool(is_new_password)
+            b.push_str("}}\n")
+        },
+        .LoginSubmitted { slat_id, origin, url, title, username, password } => {
+            b.push_str("{\"login_submitted\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"origin\":")
+            push_json_str(mut b, origin)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str(",\"title\":")
+            push_json_str(mut b, title)
+            b.push_str(",\"username\":")
+            push_json_str(mut b, username)
+            b.push_str(",\"password\":")
+            push_json_str(mut b, password)
+            b.push_str("}}\n")
+        },
+        .FindResult { slat_id, count, active_ordinal } => {
+            b.push_str("{\"find_result\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"count\":")
+            b.push_u64(count.to_u64())
+            b.push_str(",\"active_ordinal\":")
+            b.push_u64(active_ordinal.to_u64())
+            b.push_str("}}\n")
+        },
+        .DownloadStarted { download_id, url, filename, total_bytes } => {
+            b.push_str("{\"download_started\":{\"download_id\":")
+            b.push_u64(download_id)
+            b.push_str(",\"url\":")
+            push_json_str(mut b, url)
+            b.push_str(",\"filename\":")
+            push_json_str(mut b, filename)
+            b.push_str(",\"total_bytes\":")
+            push_opt_u64_val(mut b, total_bytes)
+            b.push_str("}}\n")
+        },
+        .DownloadProgress { download_id, received_bytes, total_bytes } => {
+            b.push_str("{\"download_progress\":{\"download_id\":")
+            b.push_u64(download_id)
+            b.push_str(",\"received_bytes\":")
+            b.push_u64(received_bytes)
+            b.push_str(",\"total_bytes\":")
+            push_opt_u64_val(mut b, total_bytes)
+            b.push_str("}}\n")
+        },
+        .DownloadDone { download_id, path, success, error } => {
+            b.push_str("{\"download_done\":{\"download_id\":")
+            b.push_u64(download_id)
+            b.push_str(",\"path\":")
+            push_json_str(mut b, path)
+            b.push_str(",\"success\":")
+            b.push_bool(success)
+            b.push_str(",\"error\":")
+            push_opt_json_str(mut b, error)
+            b.push_str("}}\n")
+        },
+        .SlatCrashed { slat_id } => {
+            b.push_str("{\"slat_crashed\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str("}}\n")
+        },
+        .FrameAck { slat_id, frame_id } => {
+            b.push_str("{\"frame_ack\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"frame_id\":")
+            b.push_u64(frame_id)
+            b.push_str("}}\n")
+        },
+        .PasskeyCapabilitiesRequested { slat_id, request_id, origin } => {
+            b.push_str("{\"passkey_capabilities_requested\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"request_id\":")
+            b.push_u64(request_id)
+            b.push_str(",\"origin\":")
+            push_json_str(mut b, origin)
+            b.push_str("}}\n")
+        },
+        .PasskeyCreateRequested {
+            slat_id,
+            request_id,
+            origin,
+            rp_id,
+            challenge,
+            user_id,
+            user_name,
+            user_display_name,
+            algorithms,
+            exclude,
+            user_verification,
+            attachment,
+            attestation,
+            has_unsupported_extensions,
+        } => {
+            b.push_str("{\"passkey_create_requested\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"request_id\":")
+            b.push_u64(request_id)
+            b.push_str(",\"origin\":")
+            push_json_str(mut b, origin)
+            b.push_str(",\"rp_id\":")
+            push_opt_json_str(mut b, rp_id)
+            b.push_str(",\"challenge\":")
+            push_json_str(mut b, challenge)
+            b.push_str(",\"user_id\":")
+            push_json_str(mut b, user_id)
+            b.push_str(",\"user_name\":")
+            push_json_str(mut b, user_name)
+            b.push_str(",\"user_display_name\":")
+            push_json_str(mut b, user_display_name)
+            match algorithms {
+                .Some(algs) => {
+                    b.push_str(",\"algorithms\":[")
+                    let first = true
+                    for a in algs {
+                        if !first {
+                            b.push_byte(44u8)
+                        }
+                        first = false
+                        match a {
+                            .Some(v) => b.push_i64(v.to_i64()),
+                            .None => b.push_str("null"),
+                        }
+                    }
+                    b.push_byte(93u8)
+                },
+                .None => b.push_str(",\"algorithms\":null"),
+            }
+            b.push_str(",\"exclude\":[")
+            let first_ex = true
+            for ex in exclude {
+                if !first_ex {
+                    b.push_byte(44u8)
+                }
+                first_ex = false
+                push_json_str(mut b, ex)
+            }
+            b.push_str("],\"user_verification\":")
+            push_opt_json_str(mut b, user_verification)
+            b.push_str(",\"attachment\":")
+            push_opt_json_str(mut b, attachment)
+            b.push_str(",\"attestation\":")
+            push_opt_json_str(mut b, attestation)
+            b.push_str(",\"has_unsupported_extensions\":")
+            b.push_bool(has_unsupported_extensions)
+            b.push_str("}}\n")
+        },
+        .PasskeyGetRequested {
+            slat_id,
+            request_id,
+            origin,
+            rp_id,
+            challenge,
+            allow,
+            user_verification,
+            mediation,
+            has_unsupported_extensions,
+        } => {
+            b.push_str("{\"passkey_get_requested\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"request_id\":")
+            b.push_u64(request_id)
+            b.push_str(",\"origin\":")
+            push_json_str(mut b, origin)
+            b.push_str(",\"rp_id\":")
+            push_opt_json_str(mut b, rp_id)
+            b.push_str(",\"challenge\":")
+            push_json_str(mut b, challenge)
+            match allow {
+                .Some(items) => {
+                    b.push_str(",\"allow\":[")
+                    let first = true
+                    for item in items {
+                        if !first {
+                            b.push_byte(44u8)
+                        }
+                        first = false
+                        push_opt_json_str(mut b, item)
+                    }
+                    b.push_byte(93u8)
+                },
+                .None => b.push_str(",\"allow\":null"),
+            }
+            b.push_str(",\"user_verification\":")
+            push_opt_json_str(mut b, user_verification)
+            b.push_str(",\"mediation\":")
+            push_opt_json_str(mut b, mediation)
+            b.push_str(",\"has_unsupported_extensions\":")
+            b.push_bool(has_unsupported_extensions)
+            b.push_str("}}\n")
+        },
+        .PasskeyCancelled { slat_id, request_id } => {
+            b.push_str("{\"passkey_cancelled\":{\"slat_id\":")
+            b.push_u64(slat_id.raw)
+            b.push_str(",\"request_id\":")
+            b.push_u64(request_id)
+            b.push_str("}}\n")
+        },
+        .ContextMenuRequested(ctx) => {
+            b.push_str("{\"context_menu_requested\":{\"slat_id\":")
+            b.push_u64(ctx.slat_id.raw)
+            b.push_str(",\"x\":")
+            push_f32_val(mut b, ctx.x)
+            b.push_str(",\"y\":")
+            push_f32_val(mut b, ctx.y)
+            b.push_str(",\"link_url\":")
+            push_opt_json_str(mut b, ctx.link_url)
+            b.push_str(",\"src_url\":")
+            push_opt_json_str(mut b, ctx.src_url)
+            b.push_str(",\"has_image\":")
+            b.push_bool(ctx.has_image)
+            b.push_str(",\"selection_text\":")
+            push_opt_json_str(mut b, ctx.selection_text)
+            b.push_str(",\"is_editable\":")
+            b.push_bool(ctx.is_editable)
+            b.push_str(",\"page_url\":")
+            push_opt_json_str(mut b, ctx.page_url)
+            b.push_str(",\"frame_url\":")
+            push_opt_json_str(mut b, ctx.frame_url)
+            b.push_str(",\"can_go_back\":")
+            b.push_bool(ctx.can_go_back)
+            b.push_str(",\"can_go_forward\":")
+            b.push_bool(ctx.can_go_forward)
+            b.push_str("}}\n")
+        },
+    }
+}
+
+priv fn host_msg_capacity_hint(msg: HostMsg) -> u64 {
+    match msg {
+        .PointerEvent { .. } => 208u64,
+        .WheelEvent { .. } => 192u64,
+        .KeyEvent { key, text, .. } => {
+            let extra = match text { .Some(t) => t.len(), .None => 4u64 }
+            224u64 + key.len() + extra
+        },
+        .CreateSlat { url, container_id, .. } => {
+            let extra = match container_id { .Some(c) => c.len(), .None => 4u64 }
+            128u64 + url.len() + extra
+        },
+        .SetVisibility { .. } => 128u64,
+        .Navigate { url, .. } => 64u64 + url.len(),
+        .FocusSlat { .. } | .ScrollTo { .. } | .CloseSlat { .. } | .GoBack { .. }
+        | .GoForward { .. } | .Reload { .. } | .Stop { .. } | .BlurActiveInput { .. }
+        | .ScanHints { .. } | .StopFind { .. } | .CancelDownload { .. } | .CloseDevTools { .. } => 72u64,
+        .Hello { mach_service, profile_dir, filter_dir, .. } => 128u64 + mach_service.len() + profile_dir.len() + filter_dir.len(),
+        .FillCredentials { frame_id, username, password, .. } => 128u64 + frame_id.len() + username.len() + password.len(),
+        _ => 192u64,
+    }
+}
+
+priv fn engine_msg_capacity_hint(msg: EngineMsg) -> u64 {
+    match msg {
+        .Ready { .. } | .SlatCursor { .. } | .SlatInputFocus { .. } | .SlatBlockedCount { .. }
+        | .SlatCrashed { .. } | .FrameAck { .. } | .FindResult { .. } | .PasskeyCancelled { .. } => 80u64,
+        .SlatMeta { url, title, .. } => 112u64 + url.len() + title.len(),
+        .SlatOpenRequested { url, .. } => 72u64 + url.len(),
+        .HintsScanned { hints, .. } => 64u64 + hints.len() * 88u64,
+        _ => 256u64,
+    }
+}
+
 /// Encodes `msg` as a single `\n`-terminated NDJSON line.
 pub fn HostMsg.to_ndjson_line(msg: HostMsg) -> str {
-    let w = std.json.Writer.with_capacity(128u64)
-    write_host_msg(mut w, msg)
-    w.newline()
-    w.finish()
+    if msg is .Shutdown {
+        return "\"shutdown\"\n"
+    }
+    if msg is .ReloadFilters {
+        return "\"reload_filters\"\n"
+    }
+    let b = std.text.Builder.with_capacity(host_msg_capacity_hint(msg))
+    encode_host_ndjson_into(msg, mut b)
+    b.finish()
 }
 
 /// Encodes `msg` as a single `\n`-terminated NDJSON line.
 pub fn EngineMsg.to_ndjson_line(msg: EngineMsg) -> str {
-    let w = std.json.Writer.with_capacity(128u64)
-    write_engine_msg(mut w, msg)
-    w.newline()
-    w.finish()
+    let b = std.text.Builder.with_capacity(engine_msg_capacity_hint(msg))
+    encode_engine_ndjson_into(msg, mut b)
+    b.finish()
 }
 
-// --- JSON Value decode helpers ---
+// --- Zero-DOM single-pass streaming JSON decoder (`std.json.Pull`) ---
 
-priv fn trim_line_end(line: str) -> str {
-    let b: [u8] = line
-    let end = b.len()
-    while end > 0u64 && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
-        end = end - 1u64
-    }
-    std.text.from_utf8_slice(b[0u64..end]) ?? ""
-}
-
-priv fn parse_json_line(line: str) -> std.json.Value fails { ProtocolError } {
-    let trimmed = trim_line_end(line)
-    try {
-        std.json.Value.parse(trimmed)?
-    } catch {
-        err => fail ProtocolError.Json { message: err.format() }
-    }
-}
-
-priv fn req_field(obj: std.json.Value, key: str) -> view std.json.Value from { obj } fails { ProtocolError } {
-    if obj.get_view(key) is .Some(v) {
-        return v
-    }
-    fail ProtocolError.InvalidMessage { message: "missing field `${key}`" }
-}
-
-priv fn req_str(obj: std.json.Value, key: str) -> str fails { ProtocolError } {
-    let v = req_field(obj, key)?
-    if v.as_str() is .Some(s) {
-        return s
-    }
-    fail ProtocolError.InvalidMessage { message: "field `${key}` must be a string" }
-}
-
-priv fn opt_str(obj: std.json.Value, key: str) -> Option<str> fails { ProtocolError } {
-    if obj.get_view(key) is .Some(v) {
-        if v.is_null() {
-            return .None
+@inline
+priv fn has_backslash(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 92u8 {
+            return true
         }
-        if v.as_str() is .Some(s) {
-            return .Some(s)
-        }
-        fail ProtocolError.InvalidMessage { message: "field `${key}` must be a string or null" }
     }
-    .None
+    false
 }
 
-priv fn req_bool(obj: std.json.Value, key: str) -> bool fails { ProtocolError } {
-    let v = req_field(obj, key)?
-    if v.as_bool() is .Some(b) {
-        return b
-    }
-    fail ProtocolError.InvalidMessage { message: "field `${key}` must be a bool" }
-}
-
-priv fn req_u64(obj: std.json.Value, key: str) -> u64 fails { ProtocolError } {
-    let v = req_field(obj, key)?
-    if v.as_u64() is .Some(n) {
-        return n
-    }
-    fail ProtocolError.InvalidMessage { message: "field `${key}` must be a u64" }
-}
-
-priv fn opt_u64(obj: std.json.Value, key: str) -> Option<u64> fails { ProtocolError } {
-    if obj.get_view(key) is .Some(v) {
-        if v.is_null() {
-            return .None
-        }
-        if v.as_u64() is .Some(n) {
-            return .Some(n)
-        }
-        fail ProtocolError.InvalidMessage { message: "field `${key}` must be a u64 or null" }
-    }
-    .None
-}
-
-priv fn req_u32(obj: std.json.Value, key: str) -> u32 fails { ProtocolError } {
-    let n = req_u64(obj, key)?
+@inline
+priv fn pull_u32(mut p: std.json.Pull, field: str) -> u32 fails { std.json.Bad, ProtocolError } {
+    let n = p.read_u64()?
     if n > 4294967295u64 {
-        fail ProtocolError.InvalidMessage { message: "field `${key}` out of u32 range" }
+        fail ProtocolError.InvalidMessage { message: "field `${field}` out of u32 range" }
     }
     n.to_u32()
 }
 
-priv fn req_slat_id(obj: std.json.Value, key: str) -> slat_core.SlatId fails { ProtocolError } {
-    slat_core.SlatId.new(req_u64(obj, key)?)
-}
-
-priv fn req_f64(obj: std.json.Value, key: str) -> f64 fails { ProtocolError } {
-    let v = req_field(obj, key)?
-    if v.as_f64() is .Some(n) {
-        return n
+@inline
+priv fn pull_opt_str(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
     }
-    fail ProtocolError.InvalidMessage { message: "field `${key}` must be a number" }
+    .Some(p.read_str()?)
 }
 
-priv fn req_f32(obj: std.json.Value, key: str) -> f32 fails { ProtocolError } {
-    req_f64(obj, key)?.to_f32()
+@inline
+priv fn pull_opt_u64(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_u64()?)
 }
 
-priv fn opt_f32(obj: std.json.Value, key: str) -> Option<f32> fails { ProtocolError } {
-    if obj.get_view(key) is .Some(v) {
-        if v.is_null() {
-            return .None
+@inline
+priv fn pull_opt_f32(mut p: std.json.Pull) -> Option<f32> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_f64()?.to_f32())
+}
+
+@inline
+priv fn parse_scroll_edge_raw(raw: [u8]) -> ScrollEdge fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 3u64 && std.bytes.eq(raw, "top") { return .Top }
+    if n == 6u64 && std.bytes.eq(raw, "bottom") { return .Bottom }
+    ScrollEdge.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn parse_pointer_kind_raw(raw: [u8]) -> PointerEventKind fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 4u64 {
+        if std.bytes.eq(raw, "move") { return .Move }
+        if std.bytes.eq(raw, "down") { return .Down }
+    } else if n == 2u64 && std.bytes.eq(raw, "up") {
+        return .Up
+    } else if n == 5u64 && std.bytes.eq(raw, "leave") {
+        return .Leave
+    }
+    PointerEventKind.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn parse_mouse_button_raw(raw: [u8]) -> MouseButton fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 4u64 && std.bytes.eq(raw, "left") { return .Left }
+    if n == 5u64 && std.bytes.eq(raw, "right") { return .Right }
+    if n == 6u64 && std.bytes.eq(raw, "middle") { return .Middle }
+    MouseButton.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn parse_key_kind_raw(raw: [u8]) -> KeyEventKind fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 8u64 && std.bytes.eq(raw, "key_down") { return .KeyDown }
+    if n == 6u64 && std.bytes.eq(raw, "key_up") { return .KeyUp }
+    if n == 4u64 && std.bytes.eq(raw, "char") { return .Char }
+    if n == 12u64 && std.bytes.eq(raw, "raw_key_down") { return .RawKeyDown }
+    KeyEventKind.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn parse_edit_command_raw(raw: [u8]) -> EditCommand fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 4u64 && std.bytes.eq(raw, "copy") { return .Copy }
+    if n == 3u64 && std.bytes.eq(raw, "cut") { return .Cut }
+    if n == 5u64 && std.bytes.eq(raw, "paste") { return .Paste }
+    if n == 10u64 && std.bytes.eq(raw, "select_all") { return .SelectAll }
+    EditCommand.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn parse_cursor_kind_raw(raw: [u8]) -> CursorKind fails { std.json.Bad, ProtocolError } {
+    let n = raw.len()
+    if n == 7u64 {
+        if std.bytes.eq(raw, "pointer") { return .Pointer }
+        if std.bytes.eq(raw, "default") { return .Default }
+    } else if n == 6u64 {
+        if std.bytes.eq(raw, "i_beam") { return .IBeam }
+        if std.bytes.eq(raw, "custom") { return .Custom }
+    } else if n == 4u64 {
+        if std.bytes.eq(raw, "hand") { return .Hand }
+        if std.bytes.eq(raw, "grab") { return .Grab }
+        if std.bytes.eq(raw, "wait") { return .Wait }
+    } else if n == 9u64 {
+        if std.bytes.eq(raw, "crosshair") { return .Crosshair }
+        if std.bytes.eq(raw, "resize_ns") { return .ResizeNs }
+        if std.bytes.eq(raw, "resize_ew") { return .ResizeEw }
+    } else if n == 8u64 {
+        if std.bytes.eq(raw, "grabbing") { return .Grabbing }
+        if std.bytes.eq(raw, "progress") { return .Progress }
+    } else if n == 11u64 {
+        if std.bytes.eq(raw, "not_allowed") { return .NotAllowed }
+        if std.bytes.eq(raw, "resize_nwse") { return .ResizeNwse }
+        if std.bytes.eq(raw, "resize_nesw") { return .ResizeNesw }
+    }
+    CursorKind.from_wire(std.json.key_str(raw)?)?
+}
+
+@inline
+priv fn pull_modifiers(mut p: std.json.Pull) -> slat_core.Modifiers fails { std.json.Bad, ProtocolError } {
+    p.enter_object()?
+    let cmd = false
+    let shift = false
+    let ctrl = false
+    let opt = false
+    let seen: u32 = 0u32
+    while p.next_field_key()? is .Some(raw_k) {
+        let kl = raw_k.len()
+        if kl == 3u64 && std.bytes.eq(raw_k, "cmd") {
+            cmd = p.read_bool()?
+            seen = seen | 1u32
+        } else if kl == 5u64 && std.bytes.eq(raw_k, "shift") {
+            shift = p.read_bool()?
+            seen = seen | 2u32
+        } else if kl == 4u64 && std.bytes.eq(raw_k, "ctrl") {
+            ctrl = p.read_bool()?
+            seen = seen | 4u32
+        } else if kl == 3u64 && std.bytes.eq(raw_k, "opt") {
+            opt = p.read_bool()?
+            seen = seen | 8u32
+        } else if has_backslash(raw_k) {
+            let uk = std.json.key_str(raw_k)?
+            if uk == "cmd" { cmd = p.read_bool()?; seen = seen | 1u32 }
+            else if uk == "shift" { shift = p.read_bool()?; seen = seen | 2u32 }
+            else if uk == "ctrl" { ctrl = p.read_bool()?; seen = seen | 4u32 }
+            else if uk == "opt" { opt = p.read_bool()?; seen = seen | 8u32 }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
         }
-        if v.as_f64() is .Some(n) {
-            return .Some(n.to_f32())
+    }
+    if seen != 15u32 {
+        fail ProtocolError.InvalidMessage { message: "missing field in modifiers" }
+    }
+    slat_core.Modifiers { cmd, shift, ctrl, opt }
+}
+
+@inline
+priv fn pull_single_slat_id_obj(mut p: std.json.Pull) -> slat_core.SlatId fails { std.json.Bad, ProtocolError } {
+    p.enter_object()?
+    let slat_id: u64 = 0u64
+    let has_id = false
+    while p.next_field_key()? is .Some(raw_k) {
+        if raw_k.len() == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+            slat_id = p.read_u64()?
+            has_id = true
+        } else if has_backslash(raw_k) && std.json.key_eq(raw_k, "slat_id") {
+            slat_id = p.read_u64()?
+            has_id = true
+        } else {
+            p.skip_value()?
         }
-        fail ProtocolError.InvalidMessage { message: "field `${key}` must be a number or null" }
     }
-    .None
+    if !has_id {
+        fail ProtocolError.InvalidMessage { message: "missing field `slat_id`" }
+    }
+    slat_core.SlatId.new(slat_id)
 }
 
-priv fn req_modifiers(obj: std.json.Value, key: str) -> slat_core.Modifiers fails { ProtocolError } {
-    let m = req_field(obj, key)?
-    if !m.is_object() {
-        fail ProtocolError.InvalidMessage { message: "field `${key}` must be an object" }
+priv fn pull_hint_target(mut p: std.json.Pull) -> slat_core.HintTarget fails { std.json.Bad, ProtocolError } {
+    p.enter_object()?
+    let id: u64 = 0u64
+    let x: f32 = 0.0f32
+    let y: f32 = 0.0f32
+    let width: f32 = 0.0f32
+    let height: f32 = 0.0f32
+    let tag = ""
+    let seen: u32 = 0u32
+    while p.next_field_key()? is .Some(raw_k) {
+        let kl = raw_k.len()
+        if kl == 2u64 && std.bytes.eq(raw_k, "id") {
+            id = p.read_u64()?
+            seen = seen | 1u32
+        } else if kl == 1u64 && raw_k[0u64] == 120u8 {
+            x = p.read_f64()?.to_f32()
+            seen = seen | 2u32
+        } else if kl == 1u64 && raw_k[0u64] == 121u8 {
+            y = p.read_f64()?.to_f32()
+            seen = seen | 4u32
+        } else if kl == 5u64 && std.bytes.eq(raw_k, "width") {
+            width = p.read_f64()?.to_f32()
+            seen = seen | 8u32
+        } else if kl == 6u64 && std.bytes.eq(raw_k, "height") {
+            height = p.read_f64()?.to_f32()
+            seen = seen | 16u32
+        } else if kl == 3u64 && std.bytes.eq(raw_k, "tag") {
+            tag = p.read_str()?
+            seen = seen | 32u32
+        } else if has_backslash(raw_k) {
+            let uk = std.json.key_str(raw_k)?
+            if uk == "id" { id = p.read_u64()?; seen = seen | 1u32 }
+            else if uk == "x" { x = p.read_f64()?.to_f32(); seen = seen | 2u32 }
+            else if uk == "y" { y = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+            else if uk == "width" { width = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+            else if uk == "height" { height = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+            else if uk == "tag" { tag = p.read_str()?; seen = seen | 32u32 }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
     }
-    slat_core.Modifiers {
-        cmd: req_bool(m, "cmd")?,
-        shift: req_bool(m, "shift")?,
-        ctrl: req_bool(m, "ctrl")?,
-        opt: req_bool(m, "opt")?,
+    if seen != 63u32 {
+        fail ProtocolError.InvalidMessage { message: "missing field in hint target" }
     }
+    slat_core.HintTarget { id, x, y, width, height, tag }
 }
 
-priv fn decode_hint_target(v: std.json.Value) -> slat_core.HintTarget fails { ProtocolError } {
-    if !v.is_object() {
-        fail ProtocolError.InvalidMessage { message: "hint target must be an object" }
+priv fn pull_context_menu(mut p: std.json.Pull) -> ContextMenuContext fails { std.json.Bad, ProtocolError } {
+    p.enter_object()?
+    let slat_id: u64 = 0u64
+    let x: f32 = 0.0f32
+    let y: f32 = 0.0f32
+    let link_url: Option<str> = .None
+    let src_url: Option<str> = .None
+    let has_image = false
+    let selection_text: Option<str> = .None
+    let is_editable = false
+    let page_url: Option<str> = .None
+    let frame_url: Option<str> = .None
+    let can_go_back = false
+    let can_go_forward = false
+    let seen: u32 = 0u32
+    while p.next_field_key()? is .Some(raw_k) {
+        let kl = raw_k.len()
+        if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+            slat_id = p.read_u64()?
+            seen = seen | 1u32
+        } else if kl == 1u64 && raw_k[0u64] == 120u8 {
+            x = p.read_f64()?.to_f32()
+            seen = seen | 2u32
+        } else if kl == 1u64 && raw_k[0u64] == 121u8 {
+            y = p.read_f64()?.to_f32()
+            seen = seen | 4u32
+        } else if kl == 8u64 && std.bytes.eq(raw_k, "link_url") {
+            link_url = pull_opt_str(mut p)?
+        } else if kl == 7u64 && std.bytes.eq(raw_k, "src_url") {
+            src_url = pull_opt_str(mut p)?
+        } else if kl == 9u64 && std.bytes.eq(raw_k, "has_image") {
+            has_image = p.read_bool()?
+            seen = seen | 8u32
+        } else if kl == 14u64 && std.bytes.eq(raw_k, "selection_text") {
+            selection_text = pull_opt_str(mut p)?
+        } else if kl == 11u64 && std.bytes.eq(raw_k, "is_editable") {
+            is_editable = p.read_bool()?
+            seen = seen | 16u32
+        } else if kl == 8u64 && std.bytes.eq(raw_k, "page_url") {
+            page_url = pull_opt_str(mut p)?
+        } else if kl == 9u64 && std.bytes.eq(raw_k, "frame_url") {
+            frame_url = pull_opt_str(mut p)?
+        } else if kl == 11u64 && std.bytes.eq(raw_k, "can_go_back") {
+            can_go_back = p.read_bool()?
+            seen = seen | 32u32
+        } else if kl == 14u64 && std.bytes.eq(raw_k, "can_go_forward") {
+            can_go_forward = p.read_bool()?
+            seen = seen | 64u32
+        } else if has_backslash(raw_k) {
+            let uk = std.json.key_str(raw_k)?
+            if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if uk == "x" { x = p.read_f64()?.to_f32(); seen = seen | 2u32 }
+            else if uk == "y" { y = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+            else if uk == "link_url" { link_url = pull_opt_str(mut p)? }
+            else if uk == "src_url" { src_url = pull_opt_str(mut p)? }
+            else if uk == "has_image" { has_image = p.read_bool()?; seen = seen | 8u32 }
+            else if uk == "selection_text" { selection_text = pull_opt_str(mut p)? }
+            else if uk == "is_editable" { is_editable = p.read_bool()?; seen = seen | 16u32 }
+            else if uk == "page_url" { page_url = pull_opt_str(mut p)? }
+            else if uk == "frame_url" { frame_url = pull_opt_str(mut p)? }
+            else if uk == "can_go_back" { can_go_back = p.read_bool()?; seen = seen | 32u32 }
+            else if uk == "can_go_forward" { can_go_forward = p.read_bool()?; seen = seen | 64u32 }
+            else { p.skip_value()? }
+        } else {
+            p.skip_value()?
+        }
     }
-    slat_core.HintTarget {
-        id: req_u64(v, "id")?,
-        x: req_f32(v, "x")?,
-        y: req_f32(v, "y")?,
-        width: req_f32(v, "width")?,
-        height: req_f32(v, "height")?,
-        tag: req_str(v, "tag")?,
-    }
-}
-
-priv fn decode_context_menu(v: std.json.Value) -> ContextMenuContext fails { ProtocolError } {
-    if !v.is_object() {
-        fail ProtocolError.InvalidMessage { message: "context_menu_requested payload must be an object" }
+    if seen != 127u32 {
+        fail ProtocolError.InvalidMessage { message: "missing field in context_menu_requested" }
     }
     ContextMenuContext {
-        slat_id: req_slat_id(v, "slat_id")?,
-        x: req_f32(v, "x")?,
-        y: req_f32(v, "y")?,
-        link_url: opt_str(v, "link_url")?,
-        src_url: opt_str(v, "src_url")?,
-        has_image: req_bool(v, "has_image")?,
-        selection_text: opt_str(v, "selection_text")?,
-        is_editable: req_bool(v, "is_editable")?,
-        page_url: opt_str(v, "page_url")?,
-        frame_url: opt_str(v, "frame_url")?,
-        can_go_back: req_bool(v, "can_go_back")?,
-        can_go_forward: req_bool(v, "can_go_forward")?,
+        slat_id: slat_core.SlatId.new(slat_id),
+        x,
+        y,
+        link_url,
+        src_url,
+        has_image,
+        selection_text,
+        is_editable,
+        page_url,
+        frame_url,
+        can_go_back,
+        can_go_forward,
     }
 }
 
-priv fn decode_passkey_reply(v: std.json.Value) -> PasskeyReplyPayload fails { ProtocolError } {
-    match v {
-        std.json.Value.Str { value } => {
-            if value == "fallback" {
+priv fn pull_passkey_reply(mut p: std.json.Pull) -> PasskeyReplyPayload fails { std.json.Bad, ProtocolError } {
+    match p.peek_kind()? {
+        .Str => {
+            let raw = p.read_str_raw()?
+            if raw.len() == 8u64 && std.bytes.eq(raw, "fallback") {
                 return .Fallback
             }
-            fail ProtocolError.InvalidMessage { message: "unknown PasskeyReplyPayload unit tag: ${value}" }
+            let s = std.json.key_str(raw)?
+            if s == "fallback" {
+                return .Fallback
+            }
+            fail ProtocolError.InvalidMessage { message: "unknown PasskeyReplyPayload unit tag: ${s}" }
         },
-        std.json.Value.Object { keys, values } => {
-            if keys.len() != 1u64 || values.len() != 1u64 {
+        .Object => {
+            p.enter_object()?
+            let .Some(tag_raw) = p.next_field_key()? else {
                 fail ProtocolError.InvalidMessage { message: "PasskeyReplyPayload must have exactly one tag" }
             }
-            let tag = keys[0u64]
-            let p = values[0u64]
-            if tag == "capabilities" {
-                return .Capabilities { ready: req_bool(p, "ready")? }
-            }
-            if tag == "created" {
-                return .Created(PasskeyCreatedPayload {
-                    credential_id: req_str(p, "credential_id")?,
-                    client_data_json: req_str(p, "client_data_json")?,
-                    attestation_object: req_str(p, "attestation_object")?,
-                    authenticator_data: req_str(p, "authenticator_data")?,
-                    public_key: req_str(p, "public_key")?,
-                })
-            }
-            if tag == "assertion" {
-                return .Assertion(PasskeyAssertionPayload {
-                    credential_id: req_str(p, "credential_id")?,
-                    client_data_json: req_str(p, "client_data_json")?,
-                    authenticator_data: req_str(p, "authenticator_data")?,
-                    signature: req_str(p, "signature")?,
-                    user_handle: req_str(p, "user_handle")?,
-                })
-            }
-            if tag == "error" {
-                return .Error {
-                    name: req_str(p, "name")?,
-                    message: req_str(p, "message")?,
+            let tag_str = if has_backslash(tag_raw) { std.json.key_str(tag_raw)? } else { "" }
+            let tag: [u8] = if tag_str.is_empty() { tag_raw } else { tag_str }
+            let out: PasskeyReplyPayload = if tag.len() == 12u64 && std.bytes.eq(tag, "capabilities") {
+                p.enter_object()?
+                let ready = false
+                let has_ready = false
+                while p.next_field_key()? is .Some(k) {
+                    if std.json.key_eq(k, "ready") {
+                        ready = p.read_bool()?
+                        has_ready = true
+                    } else {
+                        p.skip_value()?
+                    }
                 }
+                if !has_ready {
+                    fail ProtocolError.InvalidMessage { message: "missing field `ready`" }
+                }
+                .Capabilities { ready }
+            } else if tag.len() == 7u64 && std.bytes.eq(tag, "created") {
+                p.enter_object()?
+                let credential_id = ""
+                let client_data_json = ""
+                let attestation_object = ""
+                let authenticator_data = ""
+                let public_key = ""
+                let seen: u32 = 0u32
+                while p.next_field_key()? is .Some(k) {
+                    if std.json.key_eq(k, "credential_id") { credential_id = p.read_str()?; seen = seen | 1u32 }
+                    else if std.json.key_eq(k, "client_data_json") { client_data_json = p.read_str()?; seen = seen | 2u32 }
+                    else if std.json.key_eq(k, "attestation_object") { attestation_object = p.read_str()?; seen = seen | 4u32 }
+                    else if std.json.key_eq(k, "authenticator_data") { authenticator_data = p.read_str()?; seen = seen | 8u32 }
+                    else if std.json.key_eq(k, "public_key") { public_key = p.read_str()?; seen = seen | 16u32 }
+                    else { p.skip_value()? }
+                }
+                if seen != 31u32 {
+                    fail ProtocolError.InvalidMessage { message: "missing field in passkey created payload" }
+                }
+                .Created(PasskeyCreatedPayload {
+                    credential_id,
+                    client_data_json,
+                    attestation_object,
+                    authenticator_data,
+                    public_key,
+                })
+            } else if tag.len() == 9u64 && std.bytes.eq(tag, "assertion") {
+                p.enter_object()?
+                let credential_id = ""
+                let client_data_json = ""
+                let authenticator_data = ""
+                let signature = ""
+                let user_handle = ""
+                let seen: u32 = 0u32
+                while p.next_field_key()? is .Some(k) {
+                    if std.json.key_eq(k, "credential_id") { credential_id = p.read_str()?; seen = seen | 1u32 }
+                    else if std.json.key_eq(k, "client_data_json") { client_data_json = p.read_str()?; seen = seen | 2u32 }
+                    else if std.json.key_eq(k, "authenticator_data") { authenticator_data = p.read_str()?; seen = seen | 4u32 }
+                    else if std.json.key_eq(k, "signature") { signature = p.read_str()?; seen = seen | 8u32 }
+                    else if std.json.key_eq(k, "user_handle") { user_handle = p.read_str()?; seen = seen | 16u32 }
+                    else { p.skip_value()? }
+                }
+                if seen != 31u32 {
+                    fail ProtocolError.InvalidMessage { message: "missing field in passkey assertion payload" }
+                }
+                .Assertion(PasskeyAssertionPayload {
+                    credential_id,
+                    client_data_json,
+                    authenticator_data,
+                    signature,
+                    user_handle,
+                })
+            } else if tag.len() == 5u64 && std.bytes.eq(tag, "error") {
+                p.enter_object()?
+                let name = ""
+                let message = ""
+                let seen: u32 = 0u32
+                while p.next_field_key()? is .Some(k) {
+                    if std.json.key_eq(k, "name") { name = p.read_str()?; seen = seen | 1u32 }
+                    else if std.json.key_eq(k, "message") { message = p.read_str()?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                }
+                if seen != 3u32 {
+                    fail ProtocolError.InvalidMessage { message: "missing field in passkey error payload" }
+                }
+                .Error { name, message }
+            } else {
+                let s = std.json.key_str(tag_raw)?
+                fail ProtocolError.InvalidMessage { message: "unknown PasskeyReplyPayload tag: ${s}" }
             }
-            fail ProtocolError.InvalidMessage { message: "unknown PasskeyReplyPayload tag: ${tag}" }
+            if p.next_field_key()?.is_some() {
+                fail ProtocolError.InvalidMessage { message: "PasskeyReplyPayload must have exactly one tag" }
+            }
+            move out
         },
         _ => fail ProtocolError.InvalidMessage { message: "PasskeyReplyPayload must be a string or object" },
     }
 }
 
-/// Decodes a `HostMsg` from an NDJSON line (trailing `\n` / `\r\n` tolerated).
-pub fn HostMsg.from_ndjson_line(line: str) -> HostMsg fails { ProtocolError } {
-    let val = parse_json_line(line)?
-    match val {
-        std.json.Value.Str { value } => {
-            if value == "reload_filters" { return .ReloadFilters }
-            if value == "shutdown" { return .Shutdown }
-            fail ProtocolError.InvalidMessage { message: "unknown HostMsg unit tag: ${value}" }
+priv fn match_host_tag(tag: [u8]) -> u32 {
+    let tl = tag.len()
+    if tl == 13u64 {
+        if std.bytes.eq(tag, "pointer_event") { return 1u32 }
+        if std.bytes.eq(tag, "activate_hint") { return 2u32 }
+        if std.bytes.eq(tag, "passkey_reply") { return 3u32 }
+    } else if tl == 11u64 {
+        if std.bytes.eq(tag, "wheel_event") { return 4u32 }
+        if std.bytes.eq(tag, "create_slat") { return 5u32 }
+        if std.bytes.eq(tag, "edit_action") { return 6u32 }
+    } else if tl == 9u64 {
+        if std.bytes.eq(tag, "key_event") { return 7u32 }
+        if std.bytes.eq(tag, "scroll_to") { return 8u32 }
+        if std.bytes.eq(tag, "scroll_by") { return 9u32 }
+        if std.bytes.eq(tag, "stop_find") { return 10u32 }
+    } else if tl == 10u64 {
+        if std.bytes.eq(tag, "focus_slat") { return 11u32 }
+        if std.bytes.eq(tag, "close_slat") { return 12u32 }
+        if std.bytes.eq(tag, "go_forward") { return 13u32 }
+        if std.bytes.eq(tag, "scan_hints") { return 14u32 }
+    } else if tl == 8u64 {
+        if std.bytes.eq(tag, "navigate") { return 15u32 }
+        if std.bytes.eq(tag, "set_zoom") { return 16u32 }
+    } else if tl == 14u64 {
+        if std.bytes.eq(tag, "set_visibility") { return 17u32 }
+        if std.bytes.eq(tag, "open_dev_tools") { return 18u32 }
+    } else if tl == 5u64 && std.bytes.eq(tag, "hello") {
+        return 19u32
+    } else if tl == 7u64 && std.bytes.eq(tag, "go_back") {
+        return 20u32
+    } else if tl == 6u64 && std.bytes.eq(tag, "reload") {
+        return 21u32
+    } else if tl == 4u64 {
+        if std.bytes.eq(tag, "stop") { return 22u32 }
+        if std.bytes.eq(tag, "find") { return 23u32 }
+    } else if tl == 15u64 {
+        if std.bytes.eq(tag, "set_site_shield") { return 24u32 }
+        if std.bytes.eq(tag, "cancel_download") { return 25u32 }
+        if std.bytes.eq(tag, "close_dev_tools") { return 26u32 }
+    } else if tl == 16u64 && std.bytes.eq(tag, "fill_credentials") {
+        return 27u32
+    } else if tl == 17u64 && std.bytes.eq(tag, "blur_active_input") {
+        return 28u32
+    }
+    0u32
+}
+
+priv fn decode_host_tag(mut p: std.json.Pull, tag_id: u32) -> HostMsg fails { std.json.Bad, ProtocolError } {
+    if tag_id == 1u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let kind = PointerEventKind.Move
+            let x: f32 = 0.0f32
+            let y: f32 = 0.0f32
+            let button: Option<MouseButton> = .None
+            let click_count: u32 = 0u32
+            let modifiers = slat_core.Modifiers {}
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 4u64 && std.bytes.eq(raw_k, "kind") {
+                    kind = parse_pointer_kind_raw(p.read_str_raw()?)?
+                    seen = seen | 2u32
+                } else if kl == 1u64 && raw_k[0u64] == 120u8 {
+                    x = p.read_f64()?.to_f32()
+                    seen = seen | 4u32
+                } else if kl == 1u64 && raw_k[0u64] == 121u8 {
+                    y = p.read_f64()?.to_f32()
+                    seen = seen | 8u32
+                } else if kl == 6u64 && std.bytes.eq(raw_k, "button") {
+                    if p.peek_kind()? is .Null {
+                        p.read_null()?
+                        button = .None
+                    } else {
+                        button = .Some(parse_mouse_button_raw(p.read_str_raw()?)?)
+                    }
+                } else if kl == 11u64 && std.bytes.eq(raw_k, "click_count") {
+                    click_count = pull_u32(mut p, "click_count")?
+                    seen = seen | 16u32
+                } else if kl == 9u64 && std.bytes.eq(raw_k, "modifiers") {
+                    modifiers = pull_modifiers(mut p)?
+                    seen = seen | 32u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "kind" { kind = parse_pointer_kind_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                    else if uk == "x" { x = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                    else if uk == "y" { y = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                    else if uk == "button" {
+                        if p.peek_kind()? is .Null { p.read_null()?; button = .None }
+                        else { button = .Some(parse_mouse_button_raw(p.read_str_raw()?)?) }
+                    } else if uk == "click_count" { click_count = pull_u32(mut p, "click_count")?; seen = seen | 16u32 }
+                    else if uk == "modifiers" { modifiers = pull_modifiers(mut p)?; seen = seen | 32u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 63u32 {
+                fail ProtocolError.InvalidMessage { message: "missing field in pointer_event" }
+            }
+            return .PointerEvent {
+                slat_id: slat_core.SlatId.new(slat_id),
+                kind,
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            }
+    } else if tag_id == 2u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let target_id: u64 = 0u64
+            let new_slat = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "target_id") { target_id = p.read_u64()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "new_slat") { new_slat = p.read_bool()?; seen = seen | 4u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in activate_hint" } }
+            return .ActivateHint { slat_id: slat_core.SlatId.new(slat_id), target_id, new_slat }
+    } else if tag_id == 3u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let request_id: u64 = 0u64
+            let reply: Option<PasskeyReplyPayload> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "request_id") { request_id = p.read_u64()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "reply") { reply = .Some(pull_passkey_reply(mut p)?); seen = seen | 4u32 }
+                else { p.skip_value()? }
+            }
+            let .Some(r) = move reply else {
+                fail ProtocolError.InvalidMessage { message: "missing field `reply`" }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in passkey_reply" } }
+            return .PasskeyReply { slat_id: slat_core.SlatId.new(slat_id), request_id, reply: move r }
+    } else if tag_id == 4u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let x: f32 = 0.0f32
+            let y: f32 = 0.0f32
+            let delta_x: f32 = 0.0f32
+            let delta_y: f32 = 0.0f32
+            let modifiers = slat_core.Modifiers {}
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 {
+                    if std.bytes.eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if std.bytes.eq(raw_k, "delta_x") { delta_x = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                    else if std.bytes.eq(raw_k, "delta_y") { delta_y = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+                    else { p.skip_value()? }
+                } else if kl == 1u64 && raw_k[0u64] == 120u8 {
+                    x = p.read_f64()?.to_f32()
+                    seen = seen | 2u32
+                } else if kl == 1u64 && raw_k[0u64] == 121u8 {
+                    y = p.read_f64()?.to_f32()
+                    seen = seen | 4u32
+                } else if kl == 9u64 && std.bytes.eq(raw_k, "modifiers") {
+                    modifiers = pull_modifiers(mut p)?
+                    seen = seen | 32u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "x" { x = p.read_f64()?.to_f32(); seen = seen | 2u32 }
+                    else if uk == "y" { y = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                    else if uk == "delta_x" { delta_x = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                    else if uk == "delta_y" { delta_y = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+                    else if uk == "modifiers" { modifiers = pull_modifiers(mut p)?; seen = seen | 32u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 63u32 { fail ProtocolError.InvalidMessage { message: "missing field in wheel_event" } }
+            return .WheelEvent { slat_id: slat_core.SlatId.new(slat_id), x, y, delta_x, delta_y, modifiers }
+    } else if tag_id == 5u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let url = ""
+            let width_pt: f32 = 0.0f32
+            let height_pt: f32 = 0.0f32
+            let scale: f32 = 0.0f32
+            let container_id: Option<str> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 3u64 && std.bytes.eq(raw_k, "url") {
+                    url = p.read_str()?
+                    seen = seen | 2u32
+                } else if kl == 8u64 && std.bytes.eq(raw_k, "width_pt") {
+                    width_pt = p.read_f64()?.to_f32()
+                    seen = seen | 4u32
+                } else if kl == 9u64 && std.bytes.eq(raw_k, "height_pt") {
+                    height_pt = p.read_f64()?.to_f32()
+                    seen = seen | 8u32
+                } else if kl == 5u64 && std.bytes.eq(raw_k, "scale") {
+                    scale = p.read_f64()?.to_f32()
+                    seen = seen | 16u32
+                } else if kl == 12u64 && std.bytes.eq(raw_k, "container_id") {
+                    container_id = pull_opt_str(mut p)?
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "url" { url = p.read_str()?; seen = seen | 2u32 }
+                    else if uk == "width_pt" { width_pt = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                    else if uk == "height_pt" { height_pt = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                    else if uk == "scale" { scale = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+                    else if uk == "container_id" { container_id = pull_opt_str(mut p)? }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 31u32 { fail ProtocolError.InvalidMessage { message: "missing field in create_slat" } }
+            return .CreateSlat {
+                slat_id: slat_core.SlatId.new(slat_id),
+                url,
+                width_pt,
+                height_pt,
+                scale,
+                container_id,
+            }
+    } else if tag_id == 6u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let command = EditCommand.Copy
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "command") { command = parse_edit_command_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in edit_action" } }
+            return .EditAction { slat_id: slat_core.SlatId.new(slat_id), command }
+    } else if tag_id == 7u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let kind = KeyEventKind.KeyDown
+            let key = ""
+            let text: Option<str> = .None
+            let key_code: u32 = 0u32
+            let native_key_code: u32 = 0u32
+            let modifiers = slat_core.Modifiers {}
+            let is_repeat = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 4u64 {
+                    if std.bytes.eq(raw_k, "kind") { kind = parse_key_kind_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                    else if std.bytes.eq(raw_k, "text") { text = pull_opt_str(mut p)? }
+                    else { p.skip_value()? }
+                } else if kl == 3u64 && std.bytes.eq(raw_k, "key") {
+                    key = p.read_str()?
+                    seen = seen | 4u32
+                } else if kl == 8u64 && std.bytes.eq(raw_k, "key_code") {
+                    key_code = pull_u32(mut p, "key_code")?
+                    seen = seen | 8u32
+                } else if kl == 15u64 && std.bytes.eq(raw_k, "native_key_code") {
+                    native_key_code = pull_u32(mut p, "native_key_code")?
+                    seen = seen | 16u32
+                } else if kl == 9u64 {
+                    if std.bytes.eq(raw_k, "modifiers") { modifiers = pull_modifiers(mut p)?; seen = seen | 32u32 }
+                    else if std.bytes.eq(raw_k, "is_repeat") { is_repeat = p.read_bool()?; seen = seen | 64u32 }
+                    else { p.skip_value()? }
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "kind" { kind = parse_key_kind_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                    else if uk == "key" { key = p.read_str()?; seen = seen | 4u32 }
+                    else if uk == "text" { text = pull_opt_str(mut p)? }
+                    else if uk == "key_code" { key_code = pull_u32(mut p, "key_code")?; seen = seen | 8u32 }
+                    else if uk == "native_key_code" { native_key_code = pull_u32(mut p, "native_key_code")?; seen = seen | 16u32 }
+                    else if uk == "modifiers" { modifiers = pull_modifiers(mut p)?; seen = seen | 32u32 }
+                    else if uk == "is_repeat" { is_repeat = p.read_bool()?; seen = seen | 64u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 127u32 { fail ProtocolError.InvalidMessage { message: "missing field in key_event" } }
+            return .KeyEvent {
+                slat_id: slat_core.SlatId.new(slat_id),
+                kind,
+                key,
+                text,
+                key_code,
+                native_key_code,
+                modifiers,
+                is_repeat,
+            }
+    } else if tag_id == 8u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let edge = ScrollEdge.Top
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 4u64 && std.bytes.eq(raw_k, "edge") {
+                    edge = parse_scroll_edge_raw(p.read_str_raw()?)?
+                    seen = seen | 2u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "edge" { edge = parse_scroll_edge_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in scroll_to" } }
+            return .ScrollTo { slat_id: slat_core.SlatId.new(slat_id), edge }
+    } else if tag_id == 9u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let dx: f32 = 0.0f32
+            let dy: f32 = 0.0f32
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "dx") { dx = p.read_f64()?.to_f32(); seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "dy") { dy = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in scroll_by" } }
+            return .ScrollBy { slat_id: slat_core.SlatId.new(slat_id), dx, dy }
+    } else if tag_id == 10u32 {
+            return .StopFind { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 11u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let focused = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 7u64 && std.bytes.eq(raw_k, "focused") {
+                    focused = p.read_bool()?
+                    seen = seen | 2u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "focused" { focused = p.read_bool()?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in focus_slat" } }
+            return .FocusSlat { slat_id: slat_core.SlatId.new(slat_id), focused }
+    } else if tag_id == 12u32 {
+            return .CloseSlat { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 13u32 {
+            return .GoForward { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 14u32 {
+            return .ScanHints { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 15u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let url = ""
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 3u64 && std.bytes.eq(raw_k, "url") {
+                    url = p.read_str()?
+                    seen = seen | 2u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "url" { url = p.read_str()?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in navigate" } }
+            return .Navigate { slat_id: slat_core.SlatId.new(slat_id), url }
+    } else if tag_id == 16u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let zoom_level: f64 = 0.0
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "zoom_level") { zoom_level = p.read_f64()?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in set_zoom" } }
+            return .SetZoom { slat_id: slat_core.SlatId.new(slat_id), zoom_level }
+    } else if tag_id == 17u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let visible = false
+            let width_pt: f32 = 0.0f32
+            let height_pt: f32 = 0.0f32
+            let scale: f32 = 0.0f32
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 {
+                    if std.bytes.eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if std.bytes.eq(raw_k, "visible") { visible = p.read_bool()?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else if kl == 8u64 && std.bytes.eq(raw_k, "width_pt") {
+                    width_pt = p.read_f64()?.to_f32()
+                    seen = seen | 4u32
+                } else if kl == 9u64 && std.bytes.eq(raw_k, "height_pt") {
+                    height_pt = p.read_f64()?.to_f32()
+                    seen = seen | 8u32
+                } else if kl == 5u64 && std.bytes.eq(raw_k, "scale") {
+                    scale = p.read_f64()?.to_f32()
+                    seen = seen | 16u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "visible" { visible = p.read_bool()?; seen = seen | 2u32 }
+                    else if uk == "width_pt" { width_pt = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                    else if uk == "height_pt" { height_pt = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                    else if uk == "scale" { scale = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 31u32 { fail ProtocolError.InvalidMessage { message: "missing field in set_visibility" } }
+            return .SetVisibility {
+                slat_id: slat_core.SlatId.new(slat_id),
+                visible,
+                width_pt,
+                height_pt,
+                scale,
+            }
+    } else if tag_id == 18u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let devtools_slat_id: u64 = 0u64
+            let width_pt: f32 = 0.0f32
+            let height_pt: f32 = 0.0f32
+            let scale: f32 = 0.0f32
+            let inspect_x: Option<f32> = .None
+            let inspect_y: Option<f32> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "devtools_slat_id") { devtools_slat_id = p.read_u64()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "width_pt") { width_pt = p.read_f64()?.to_f32(); seen = seen | 4u32 }
+                else if std.json.key_eq(raw_k, "height_pt") { height_pt = p.read_f64()?.to_f32(); seen = seen | 8u32 }
+                else if std.json.key_eq(raw_k, "scale") { scale = p.read_f64()?.to_f32(); seen = seen | 16u32 }
+                else if std.json.key_eq(raw_k, "inspect_x") { inspect_x = pull_opt_f32(mut p)? }
+                else if std.json.key_eq(raw_k, "inspect_y") { inspect_y = pull_opt_f32(mut p)? }
+                else { p.skip_value()? }
+            }
+            if seen != 31u32 { fail ProtocolError.InvalidMessage { message: "missing field in open_dev_tools" } }
+            return .OpenDevTools {
+                slat_id: slat_core.SlatId.new(slat_id),
+                devtools_slat_id: slat_core.SlatId.new(devtools_slat_id),
+                width_pt,
+                height_pt,
+                scale,
+                inspect_x,
+                inspect_y,
+            }
+    } else if tag_id == 19u32 {
+        p.enter_object()?
+        let mach_service = ""
+        let profile_dir = ""
+        let filter_dir = ""
+        let widevine_cdm_path: Option<str> = .None
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "mach_service") { mach_service = p.read_str()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "profile_dir") { profile_dir = p.read_str()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "filter_dir") { filter_dir = p.read_str()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "widevine_cdm_path") { widevine_cdm_path = pull_opt_str(mut p)? }
+            else { p.skip_value()? }
+        }
+        if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in hello" } }
+        return .Hello { mach_service, profile_dir, filter_dir, widevine_cdm_path }
+    } else if tag_id == 20u32 {
+        return .GoBack { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 21u32 {
+        return .Reload { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 22u32 {
+        return .Stop { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 23u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let query = ""
+        let forward = false
+        let match_case = false
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "query") { query = p.read_str()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "forward") { forward = p.read_bool()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "match_case") { match_case = p.read_bool()?; seen = seen | 8u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 15u32 { fail ProtocolError.InvalidMessage { message: "missing field in find" } }
+        return .Find { slat_id: slat_core.SlatId.new(slat_id), query, forward, match_case }
+    } else if tag_id == 24u32 {
+        p.enter_object()?
+        let host = ""
+        let enabled = false
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "host") { host = p.read_str()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "enabled") { enabled = p.read_bool()?; seen = seen | 2u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in set_site_shield" } }
+        return .SetSiteShield { host, enabled }
+    } else if tag_id == 25u32 {
+        p.enter_object()?
+        let download_id: u64 = 0u64
+        let has_id = false
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "download_id") { download_id = p.read_u64()?; has_id = true }
+            else { p.skip_value()? }
+        }
+        if !has_id { fail ProtocolError.InvalidMessage { message: "missing field `download_id`" } }
+        return .CancelDownload { download_id }
+    } else if tag_id == 26u32 {
+        return .CloseDevTools { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 27u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let frame_id = ""
+        let username = ""
+        let password = ""
+        let otp: Option<str> = .None
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "frame_id") { frame_id = p.read_str()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "username") { username = p.read_str()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "password") { password = p.read_str()?; seen = seen | 8u32 }
+            else if std.json.key_eq(raw_k, "otp") { otp = pull_opt_str(mut p)? }
+            else { p.skip_value()? }
+        }
+        if seen != 15u32 { fail ProtocolError.InvalidMessage { message: "missing field in fill_credentials" } }
+        return .FillCredentials { slat_id: slat_core.SlatId.new(slat_id), frame_id, username, password, otp }
+    } else if tag_id == 28u32 {
+        return .BlurActiveInput { slat_id: pull_single_slat_id_obj(mut p)? }
+    }
+    fail ProtocolError.InvalidMessage { message: "unknown HostMsg tag" }
+}
+
+priv fn decode_host_pull(bytes: [u8]) -> HostMsg fails { std.json.Bad, ProtocolError } {
+    let p = std.json.Pull.new(bytes)
+    let out: HostMsg = match p.peek_kind()? {
+        .Str => {
+            let raw = p.read_str_raw()?
+            let n = raw.len()
+            if n == 8u64 && std.bytes.eq(raw, "shutdown") {
+                HostMsg.Shutdown
+            } else if n == 14u64 && std.bytes.eq(raw, "reload_filters") {
+                HostMsg.ReloadFilters
+            } else {
+                let s = std.json.key_str(raw)?
+                if s == "shutdown" {
+                    HostMsg.Shutdown
+                } else if s == "reload_filters" {
+                    HostMsg.ReloadFilters
+                } else {
+                    fail ProtocolError.InvalidMessage { message: "unknown HostMsg unit tag: ${s}" }
+                }
+            }
         },
-        std.json.Value.Object { keys, values } => {
-            if keys.len() != 1u64 || values.len() != 1u64 {
+        .Object => {
+            p.enter_object()?
+            let tag_id: u32 = {
+                let .Some(tag_raw) = p.next_field_key()? else {
+                    fail ProtocolError.InvalidMessage { message: "HostMsg object must have exactly one tag" }
+                }
+                let id = match_host_tag(tag_raw)
+                if id != 0u32 {
+                    id
+                } else if has_backslash(tag_raw) {
+                    let unesc = std.json.key_str(tag_raw)?
+                    let ub: [u8] = unesc
+                    let uid = match_host_tag(ub)
+                    if uid == 0u32 {
+                        fail ProtocolError.InvalidMessage { message: "unknown HostMsg tag: ${unesc}" }
+                    }
+                    uid
+                } else {
+                    let tag_s = std.json.key_str(tag_raw)?
+                    fail ProtocolError.InvalidMessage { message: "unknown HostMsg tag: ${tag_s}" }
+                }
+            }
+            let msg = decode_host_tag(mut p, tag_id)?
+            if p.next_field_key()?.is_some() {
                 fail ProtocolError.InvalidMessage { message: "HostMsg object must have exactly one tag" }
             }
-            let tag = keys[0u64]
-            let p = values[0u64]
-            if tag == "hello" {
-                return .Hello {
-                    mach_service: req_str(p, "mach_service")?,
-                    profile_dir: req_str(p, "profile_dir")?,
-                    filter_dir: req_str(p, "filter_dir")?,
-                    widevine_cdm_path: opt_str(p, "widevine_cdm_path")?,
-                }
-            }
-            if tag == "create_slat" {
-                return .CreateSlat {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    url: req_str(p, "url")?,
-                    width_pt: req_f32(p, "width_pt")?,
-                    height_pt: req_f32(p, "height_pt")?,
-                    scale: req_f32(p, "scale")?,
-                    container_id: opt_str(p, "container_id")?,
-                }
-            }
-            if tag == "close_slat" {
-                return .CloseSlat { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "navigate" {
-                return .Navigate {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    url: req_str(p, "url")?,
-                }
-            }
-            if tag == "go_back" {
-                return .GoBack { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "go_forward" {
-                return .GoForward { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "reload" {
-                return .Reload { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "stop" {
-                return .Stop { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "set_visibility" {
-                return .SetVisibility {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    visible: req_bool(p, "visible")?,
-                    width_pt: req_f32(p, "width_pt")?,
-                    height_pt: req_f32(p, "height_pt")?,
-                    scale: req_f32(p, "scale")?,
-                }
-            }
-            if tag == "pointer_event" {
-                let button_str = opt_str(p, "button")?
-                let button: Option<MouseButton> = match button_str {
-                    .Some(bs) => .Some(MouseButton.from_wire(bs)?),
-                    .None => .None,
-                }
-                return .PointerEvent {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    kind: PointerEventKind.from_wire(req_str(p, "kind")?)?,
-                    x: req_f32(p, "x")?,
-                    y: req_f32(p, "y")?,
-                    button,
-                    click_count: req_u32(p, "click_count")?,
-                    modifiers: req_modifiers(p, "modifiers")?,
-                }
-            }
-            if tag == "wheel_event" {
-                return .WheelEvent {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    x: req_f32(p, "x")?,
-                    y: req_f32(p, "y")?,
-                    delta_x: req_f32(p, "delta_x")?,
-                    delta_y: req_f32(p, "delta_y")?,
-                    modifiers: req_modifiers(p, "modifiers")?,
-                }
-            }
-            if tag == "key_event" {
-                return .KeyEvent {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    kind: KeyEventKind.from_wire(req_str(p, "kind")?)?,
-                    key: req_str(p, "key")?,
-                    text: opt_str(p, "text")?,
-                    key_code: req_u32(p, "key_code")?,
-                    native_key_code: req_u32(p, "native_key_code")?,
-                    modifiers: req_modifiers(p, "modifiers")?,
-                    is_repeat: req_bool(p, "is_repeat")?,
-                }
-            }
-            if tag == "focus_slat" {
-                return .FocusSlat {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    focused: req_bool(p, "focused")?,
-                }
-            }
-            if tag == "set_zoom" {
-                return .SetZoom {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    zoom_level: req_f64(p, "zoom_level")?,
-                }
-            }
-            if tag == "set_site_shield" {
-                return .SetSiteShield {
-                    host: req_str(p, "host")?,
-                    enabled: req_bool(p, "enabled")?,
-                }
-            }
-            if tag == "scroll_by" {
-                return .ScrollBy {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    dx: req_f32(p, "dx")?,
-                    dy: req_f32(p, "dy")?,
-                }
-            }
-            if tag == "scroll_to" {
-                return .ScrollTo {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    edge: ScrollEdge.from_wire(req_str(p, "edge")?)?,
-                }
-            }
-            if tag == "blur_active_input" {
-                return .BlurActiveInput { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "scan_hints" {
-                return .ScanHints { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "activate_hint" {
-                return .ActivateHint {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    target_id: req_u64(p, "target_id")?,
-                    new_slat: req_bool(p, "new_slat")?,
-                }
-            }
-            if tag == "find" {
-                return .Find {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    query: req_str(p, "query")?,
-                    forward: req_bool(p, "forward")?,
-                    match_case: req_bool(p, "match_case")?,
-                }
-            }
-            if tag == "stop_find" {
-                return .StopFind { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "fill_credentials" {
-                return .FillCredentials {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    frame_id: req_str(p, "frame_id")?,
-                    username: req_str(p, "username")?,
-                    password: req_str(p, "password")?,
-                    otp: opt_str(p, "otp")?,
-                }
-            }
-            if tag == "passkey_reply" {
-                let r = req_field(p, "reply")?
-                return .PasskeyReply {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    request_id: req_u64(p, "request_id")?,
-                    reply: decode_passkey_reply(r)?,
-                }
-            }
-            if tag == "edit_action" {
-                return .EditAction {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    command: EditCommand.from_wire(req_str(p, "command")?)?,
-                }
-            }
-            if tag == "cancel_download" {
-                return .CancelDownload { download_id: req_u64(p, "download_id")? }
-            }
-            if tag == "open_dev_tools" {
-                return .OpenDevTools {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    devtools_slat_id: req_slat_id(p, "devtools_slat_id")?,
-                    width_pt: req_f32(p, "width_pt")?,
-                    height_pt: req_f32(p, "height_pt")?,
-                    scale: req_f32(p, "scale")?,
-                    inspect_x: opt_f32(p, "inspect_x")?,
-                    inspect_y: opt_f32(p, "inspect_y")?,
-                }
-            }
-            if tag == "close_dev_tools" {
-                return .CloseDevTools { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            fail ProtocolError.InvalidMessage { message: "unknown HostMsg tag: ${tag}" }
+            move msg
         },
         _ => fail ProtocolError.InvalidMessage { message: "HostMsg must be a JSON string or object" },
+    }
+    if !p.at_end() {
+        fail ProtocolError.Json { message: "trailing characters after JSON value" }
+    }
+    move out
+}
+
+// --- Compact-wire fast path (falls back to full RFC 8259 Pull parser on any deviation) ---
+
+priv const POW10_F32: [f32; 7] = [
+    1.0f32,
+    10.0f32,
+    100.0f32,
+    1000.0f32,
+    10000.0f32,
+    100000.0f32,
+    1000000.0f32,
+]
+
+@inline
+priv fn scan_lit(src: [u8], mut pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n = lb.len()
+    if n > src.len() - pos {
+        return false
+    }
+    if std.bytes.eq(src[pos..pos + n], lb) {
+        pos = pos + n
+        return true
+    }
+    false
+}
+
+@inline
+priv fn scan_end_obj2(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if pos + 2u64 > n || src[pos] != 125u8 || src[pos + 1u64] != 125u8 {
+        return false
+    }
+    let rem = n - (pos + 2u64)
+    if rem == 0u64 {
+        return true
+    }
+    if rem == 1u64 {
+        return src[pos + 2u64] == 10u8
+    }
+    rem == 2u64 && src[pos + 2u64] == 13u8 && src[pos + 3u64] == 10u8
+}
+
+@inline
+priv fn scan_u64_fast(src: [u8], mut pos: u64, mut out: u64) -> bool {
+    let n = src.len()
+    if pos >= n {
+        return false
+    }
+    let b0 = src[pos]
+    if b0 < 48u8 || b0 > 57u8 {
+        return false
+    }
+    if b0 == 48u8 {
+        let next = pos + 1u64
+        if next < n && src[next] >= 48u8 && src[next] <= 57u8 {
+            return false
+        }
+        pos = next
+        out = 0u64
+        return true
+    }
+    let val: u64 = (b0 - 48u8).to_u64()
+    let i = pos + 1u64
+    let digits: u64 = 1u64
+    while i < n {
+        let c = src[i]
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        digits = digits + 1u64
+        if digits > 19u64 {
+            return false
+        }
+        val = val * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    pos = i
+    out = val
+    true
+}
+
+@inline
+priv fn scan_u32_fast(src: [u8], mut pos: u64, mut out: u32) -> bool {
+    let v: u64 = 0u64
+    if !scan_u64_fast(src, mut pos, mut v) || v > 4294967295u64 {
+        return false
+    }
+    out = v.to_u32()
+    true
+}
+
+@inline
+priv fn scan_bool_fast(src: [u8], mut pos: u64, mut out: bool) -> bool {
+    let n = src.len()
+    if pos + 4u64 <= n && std.bytes.load_u32_le(src, pos) == 0x65757274u32 {
+        pos = pos + 4u64
+        out = true
+        return true
+    }
+    if pos + 5u64 <= n && std.bytes.load_u32_le(src, pos) == 0x736c6166u32 && src[pos + 4u64] == 101u8 {
+        pos = pos + 5u64
+        out = false
+        return true
+    }
+    false
+}
+
+@inline
+priv fn scan_f32_fast(src: [u8], mut pos: u64, mut out: f32) -> bool {
+    let n = src.len()
+    let i = pos
+    if i >= n {
+        return false
+    }
+    let neg = false
+    if src[i] == 45u8 {
+        neg = true
+        i = i + 1u64
+        if i >= n {
+            return false
+        }
+    }
+    let c0 = src[i]
+    if c0 < 48u8 || c0 > 57u8 {
+        return false
+    }
+    let mant: u64 = (c0 - 48u8).to_u64()
+    let sig_digits: u64 = if c0 == 48u8 { 0u64 } else { 1u64 }
+    i = i + 1u64
+    if c0 == 48u8 {
+        if i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            return false
+        }
+    } else {
+        while i < n {
+            let c = src[i]
+            if c < 48u8 || c > 57u8 {
+                break
+            }
+            sig_digits = sig_digits + 1u64
+            if sig_digits > 7u64 {
+                return false
+            }
+            mant = mant * 10u64 + (c - 48u8).to_u64()
+            i = i + 1u64
+        }
+    }
+    let frac: u64 = 0u64
+    if i < n && src[i] == 46u8 {
+        i = i + 1u64
+        if i >= n || src[i] < 48u8 || src[i] > 57u8 {
+            return false
+        }
+        while i < n {
+            let c = src[i]
+            if c < 48u8 || c > 57u8 {
+                break
+            }
+            if c != 48u8 || sig_digits > 0u64 {
+                sig_digits = sig_digits + 1u64
+            }
+            frac = frac + 1u64
+            if sig_digits > 7u64 || frac > 6u64 {
+                return false
+            }
+            mant = mant * 10u64 + (c - 48u8).to_u64()
+            i = i + 1u64
+        }
+    }
+    if i < n && (src[i] == 101u8 || src[i] == 69u8) {
+        return false
+    }
+    let v = if frac == 0u64 { mant.to_f32() } else { mant.to_f32() / POW10_F32[frac] }
+    out = if neg { -v } else { v }
+    pos = i
+    true
+}
+
+@inline
+priv fn scan_str_fast(src: [u8], mut pos: u64, mut out: str) -> bool {
+    let n = src.len()
+    if pos >= n || src[pos] != 34u8 {
+        return false
+    }
+    let start = pos + 1u64
+    let stop = std.json.find_escape(src, start)
+    if stop >= n || src[stop] != 34u8 {
+        return false
+    }
+    if stop == start {
+        out = ""
+        pos = stop + 1u64
+        return true
+    }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(src[start..stop])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if decoded is .Some(s) {
+        out = s
+        pos = stop + 1u64
+        return true
+    }
+    false
+}
+
+@inline
+priv fn scan_opt_str_fast(src: [u8], mut pos: u64, mut out: Option<str>) -> bool {
+    let n = src.len()
+    if pos + 4u64 <= n && std.bytes.load_u32_le(src, pos) == 0x6c6c756eu32 {
+        pos = pos + 4u64
+        out = .None
+        return true
+    }
+    let s = ""
+    if !scan_str_fast(src, mut pos, mut s) {
+        return false
+    }
+    out = .Some(s)
+    true
+}
+
+@inline
+priv fn scan_modifiers_fast(src: [u8], mut pos: u64, mut out: slat_core.Modifiers) -> bool {
+    if !scan_lit(src, mut pos, ",\"modifiers\":{\"cmd\":") { return false }
+    let cmd = false
+    if !scan_bool_fast(src, mut pos, mut cmd) { return false }
+    if !scan_lit(src, mut pos, ",\"shift\":") { return false }
+    let shift = false
+    if !scan_bool_fast(src, mut pos, mut shift) { return false }
+    if !scan_lit(src, mut pos, ",\"ctrl\":") { return false }
+    let ctrl = false
+    if !scan_bool_fast(src, mut pos, mut ctrl) { return false }
+    if !scan_lit(src, mut pos, ",\"opt\":") { return false }
+    let opt = false
+    if !scan_bool_fast(src, mut pos, mut opt) { return false }
+    if pos >= src.len() || src[pos] != 125u8 { return false }
+    pos = pos + 1u64
+    out = slat_core.Modifiers { cmd, shift, ctrl, opt }
+    true
+}
+
+priv fn try_decode_host_fast(src: [u8]) -> Option<HostMsg> {
+    let n = src.len()
+    if n < 10u64 {
+        return .None
+    }
+    if src[0u64] == 34u8 {
+        if n >= 10u64 && std.bytes.eq(src[0u64..10u64], "\"shutdown\"") {
+            let rem = n - 10u64
+            if rem == 0u64 || (rem == 1u64 && src[10u64] == 10u8) || (rem == 2u64 && src[10u64] == 13u8 && src[11u64] == 10u8) {
+                return .Some(.Shutdown)
+            }
+        }
+        return .None
+    }
+    if src[0u64] != 123u8 || src[1u64] != 34u8 {
+        return .None
+    }
+    let tag_end: u64 = 2u64
+    while tag_end < n && src[tag_end] != 34u8 {
+        if src[tag_end] == 92u8 {
+            return .None
+        }
+        tag_end = tag_end + 1u64
+    }
+    if tag_end + 3u64 >= n || src[tag_end + 1u64] != 58u8 || src[tag_end + 2u64] != 123u8 {
+        return .None
+    }
+    let tag = src[2u64..tag_end]
+    let pos = tag_end + 3u64
+    let tl = tag.len()
+
+    if tl == 13u64 && std.bytes.eq(tag, "pointer_event") {
+        let slat_id: u64 = 0u64
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"kind\":\"") { return .None }
+        let kind = if scan_lit(src, mut pos, "move\"") {
+            PointerEventKind.Move
+        } else if scan_lit(src, mut pos, "down\"") {
+            PointerEventKind.Down
+        } else if scan_lit(src, mut pos, "up\"") {
+            PointerEventKind.Up
+        } else if scan_lit(src, mut pos, "leave\"") {
+            PointerEventKind.Leave
+        } else {
+            return .None
+        }
+        let x: f32 = 0.0f32
+        let y: f32 = 0.0f32
+        if !scan_lit(src, mut pos, ",\"x\":") || !scan_f32_fast(src, mut pos, mut x) { return .None }
+        if !scan_lit(src, mut pos, ",\"y\":") || !scan_f32_fast(src, mut pos, mut y) { return .None }
+        if !scan_lit(src, mut pos, ",\"button\":") { return .None }
+        let button: Option<MouseButton> = if scan_lit(src, mut pos, "null") {
+            .None
+        } else if scan_lit(src, mut pos, "\"left\"") {
+            .Some(.Left)
+        } else if scan_lit(src, mut pos, "\"right\"") {
+            .Some(.Right)
+        } else if scan_lit(src, mut pos, "\"middle\"") {
+            .Some(.Middle)
+        } else {
+            return .None
+        }
+        let click_count: u32 = 0u32
+        if !scan_lit(src, mut pos, ",\"click_count\":") || !scan_u32_fast(src, mut pos, mut click_count) { return .None }
+        let modifiers = slat_core.Modifiers {}
+        if !scan_modifiers_fast(src, mut pos, mut modifiers) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.PointerEvent {
+            slat_id: slat_core.SlatId.new(slat_id),
+            kind,
+            x,
+            y,
+            button,
+            click_count,
+            modifiers,
+        })
+    }
+    if tl == 11u64 {
+        if std.bytes.eq(tag, "wheel_event") {
+            let slat_id: u64 = 0u64
+            let x: f32 = 0.0f32
+            let y: f32 = 0.0f32
+            let delta_x: f32 = 0.0f32
+            let delta_y: f32 = 0.0f32
+            let modifiers = slat_core.Modifiers {}
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"x\":") || !scan_f32_fast(src, mut pos, mut x) { return .None }
+            if !scan_lit(src, mut pos, ",\"y\":") || !scan_f32_fast(src, mut pos, mut y) { return .None }
+            if !scan_lit(src, mut pos, ",\"delta_x\":") || !scan_f32_fast(src, mut pos, mut delta_x) { return .None }
+            if !scan_lit(src, mut pos, ",\"delta_y\":") || !scan_f32_fast(src, mut pos, mut delta_y) { return .None }
+            if !scan_modifiers_fast(src, mut pos, mut modifiers) { return .None }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.WheelEvent {
+                slat_id: slat_core.SlatId.new(slat_id),
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            })
+        }
+        if std.bytes.eq(tag, "create_slat") {
+            let slat_id: u64 = 0u64
+            let url = ""
+            let width_pt: f32 = 0.0f32
+            let height_pt: f32 = 0.0f32
+            let scale: f32 = 0.0f32
+            let container_id: Option<str> = .None
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"url\":") || !scan_str_fast(src, mut pos, mut url) { return .None }
+            if !scan_lit(src, mut pos, ",\"width_pt\":") || !scan_f32_fast(src, mut pos, mut width_pt) { return .None }
+            if !scan_lit(src, mut pos, ",\"height_pt\":") || !scan_f32_fast(src, mut pos, mut height_pt) { return .None }
+            if !scan_lit(src, mut pos, ",\"scale\":") || !scan_f32_fast(src, mut pos, mut scale) { return .None }
+            if !scan_lit(src, mut pos, ",\"container_id\":") || !scan_opt_str_fast(src, mut pos, mut container_id) { return .None }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.CreateSlat {
+                slat_id: slat_core.SlatId.new(slat_id),
+                url,
+                width_pt,
+                height_pt,
+                scale,
+                container_id,
+            })
+        }
+    }
+    if tl == 9u64 {
+        if std.bytes.eq(tag, "key_event") {
+            let slat_id: u64 = 0u64
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"kind\":\"") { return .None }
+            let kind = if scan_lit(src, mut pos, "key_down\"") {
+                KeyEventKind.KeyDown
+            } else if scan_lit(src, mut pos, "key_up\"") {
+                KeyEventKind.KeyUp
+            } else if scan_lit(src, mut pos, "char\"") {
+                KeyEventKind.Char
+            } else if scan_lit(src, mut pos, "raw_key_down\"") {
+                KeyEventKind.RawKeyDown
+            } else {
+                return .None
+            }
+            let key = ""
+            let text: Option<str> = .None
+            let key_code: u32 = 0u32
+            let native_key_code: u32 = 0u32
+            let modifiers = slat_core.Modifiers {}
+            let is_repeat = false
+            if !scan_lit(src, mut pos, ",\"key\":") || !scan_str_fast(src, mut pos, mut key) { return .None }
+            if !scan_lit(src, mut pos, ",\"text\":") || !scan_opt_str_fast(src, mut pos, mut text) { return .None }
+            if !scan_lit(src, mut pos, ",\"key_code\":") || !scan_u32_fast(src, mut pos, mut key_code) { return .None }
+            if !scan_lit(src, mut pos, ",\"native_key_code\":") || !scan_u32_fast(src, mut pos, mut native_key_code) { return .None }
+            if !scan_modifiers_fast(src, mut pos, mut modifiers) { return .None }
+            if !scan_lit(src, mut pos, ",\"is_repeat\":") || !scan_bool_fast(src, mut pos, mut is_repeat) { return .None }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.KeyEvent {
+                slat_id: slat_core.SlatId.new(slat_id),
+                kind,
+                key,
+                text,
+                key_code,
+                native_key_code,
+                modifiers,
+                is_repeat,
+            })
+        }
+        if std.bytes.eq(tag, "scroll_to") {
+            let slat_id: u64 = 0u64
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"edge\":\"") { return .None }
+            let edge = if scan_lit(src, mut pos, "top\"") {
+                ScrollEdge.Top
+            } else if scan_lit(src, mut pos, "bottom\"") {
+                ScrollEdge.Bottom
+            } else {
+                return .None
+            }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.ScrollTo { slat_id: slat_core.SlatId.new(slat_id), edge })
+        }
+    }
+    if tl == 14u64 && std.bytes.eq(tag, "set_visibility") {
+        let slat_id: u64 = 0u64
+        let visible = false
+        let width_pt: f32 = 0.0f32
+        let height_pt: f32 = 0.0f32
+        let scale: f32 = 0.0f32
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"visible\":") || !scan_bool_fast(src, mut pos, mut visible) { return .None }
+        if !scan_lit(src, mut pos, ",\"width_pt\":") || !scan_f32_fast(src, mut pos, mut width_pt) { return .None }
+        if !scan_lit(src, mut pos, ",\"height_pt\":") || !scan_f32_fast(src, mut pos, mut height_pt) { return .None }
+        if !scan_lit(src, mut pos, ",\"scale\":") || !scan_f32_fast(src, mut pos, mut scale) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.SetVisibility {
+            slat_id: slat_core.SlatId.new(slat_id),
+            visible,
+            width_pt,
+            height_pt,
+            scale,
+        })
+    }
+    if tl == 8u64 && std.bytes.eq(tag, "navigate") {
+        let slat_id: u64 = 0u64
+        let url = ""
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"url\":") || !scan_str_fast(src, mut pos, mut url) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.Navigate { slat_id: slat_core.SlatId.new(slat_id), url })
+    }
+    if tl == 10u64 && std.bytes.eq(tag, "focus_slat") {
+        let slat_id: u64 = 0u64
+        let focused = false
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"focused\":") || !scan_bool_fast(src, mut pos, mut focused) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.FocusSlat { slat_id: slat_core.SlatId.new(slat_id), focused })
+    }
+    .None
+}
+
+priv fn try_decode_engine_fast(src: [u8]) -> Option<EngineMsg> {
+    let n = src.len()
+    if n < 14u64 || src[0u64] != 123u8 || src[1u64] != 34u8 {
+        return .None
+    }
+    let tag_end: u64 = 2u64
+    while tag_end < n && src[tag_end] != 34u8 {
+        if src[tag_end] == 92u8 {
+            return .None
+        }
+        tag_end = tag_end + 1u64
+    }
+    if tag_end + 3u64 >= n || src[tag_end + 1u64] != 58u8 || src[tag_end + 2u64] != 123u8 {
+        return .None
+    }
+    let tag = src[2u64..tag_end]
+    let pos = tag_end + 3u64
+    let tl = tag.len()
+
+    if tl == 9u64 {
+        if std.bytes.eq(tag, "frame_ack") {
+            let slat_id: u64 = 0u64
+            let frame_id: u64 = 0u64
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"frame_id\":") || !scan_u64_fast(src, mut pos, mut frame_id) { return .None }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.FrameAck { slat_id: slat_core.SlatId.new(slat_id), frame_id })
+        }
+        if std.bytes.eq(tag, "slat_meta") {
+            let slat_id: u64 = 0u64
+            let url = ""
+            let title = ""
+            let is_loading = false
+            let can_go_back = false
+            let can_go_forward = false
+            if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+            if !scan_lit(src, mut pos, ",\"url\":") || !scan_str_fast(src, mut pos, mut url) { return .None }
+            if !scan_lit(src, mut pos, ",\"title\":") || !scan_str_fast(src, mut pos, mut title) { return .None }
+            if !scan_lit(src, mut pos, ",\"is_loading\":") || !scan_bool_fast(src, mut pos, mut is_loading) { return .None }
+            if !scan_lit(src, mut pos, ",\"can_go_back\":") || !scan_bool_fast(src, mut pos, mut can_go_back) { return .None }
+            if !scan_lit(src, mut pos, ",\"can_go_forward\":") || !scan_bool_fast(src, mut pos, mut can_go_forward) { return .None }
+            if !scan_end_obj2(src, pos) { return .None }
+            return .Some(.SlatMeta {
+                slat_id: slat_core.SlatId.new(slat_id),
+                url,
+                title,
+                is_loading,
+                can_go_back,
+                can_go_forward,
+            })
+        }
+    }
+    if tl == 5u64 && std.bytes.eq(tag, "ready") {
+        let version: u32 = 0u32
+        if !scan_lit(src, mut pos, "\"version\":") || !scan_u32_fast(src, mut pos, mut version) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.Ready { version })
+    }
+    if tl == 11u64 && std.bytes.eq(tag, "slat_cursor") {
+        let slat_id: u64 = 0u64
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"cursor\":\"") { return .None }
+        let start = pos
+        while pos < n && src[pos] != 34u8 {
+            if src[pos] == 92u8 {
+                return .None
+            }
+            pos = pos + 1u64
+        }
+        if pos >= n { return .None }
+        let cslice = src[start..pos]
+        pos = pos + 1u64
+        if !scan_end_obj2(src, pos) { return .None }
+        let cl = cslice.len()
+        let cursor = if cl == 7u64 && std.bytes.eq(cslice, "pointer") {
+            CursorKind.Pointer
+        } else if cl == 7u64 && std.bytes.eq(cslice, "default") {
+            CursorKind.Default
+        } else if cl == 6u64 && std.bytes.eq(cslice, "i_beam") {
+            CursorKind.IBeam
+        } else if cl == 4u64 && std.bytes.eq(cslice, "hand") {
+            CursorKind.Hand
+        } else {
+            return .None
+        }
+        return .Some(.SlatCursor { slat_id: slat_core.SlatId.new(slat_id), cursor })
+    }
+    if tl == 18u64 && std.bytes.eq(tag, "slat_blocked_count") {
+        let slat_id: u64 = 0u64
+        let total_blocked: u64 = 0u64
+        if !scan_lit(src, mut pos, "\"slat_id\":") || !scan_u64_fast(src, mut pos, mut slat_id) { return .None }
+        if !scan_lit(src, mut pos, ",\"total_blocked\":") || !scan_u64_fast(src, mut pos, mut total_blocked) { return .None }
+        if !scan_end_obj2(src, pos) { return .None }
+        return .Some(.SlatBlockedCount { slat_id: slat_core.SlatId.new(slat_id), total_blocked })
+    }
+    .None
+}
+
+/// Decodes a `HostMsg` directly from raw UTF-8 NDJSON bytes without allocating a line copy.
+pub fn HostMsg.from_ndjson_bytes(bytes: [u8]) -> HostMsg fails { ProtocolError } {
+    if try_decode_host_fast(bytes) is .Some(msg) {
+        return move msg
+    }
+    try {
+        decode_host_pull(bytes)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at, field, expected, found }
+            fail ProtocolError.Json { message: bad.format() }
+        },
+        ProtocolError.Json { message } => fail ProtocolError.Json { message },
+        ProtocolError.InvalidMessage { message } => fail ProtocolError.InvalidMessage { message },
+    }
+}
+
+/// Decodes a `HostMsg` from an NDJSON line (trailing `\n` / `\r\n` tolerated).
+pub fn HostMsg.from_ndjson_line(line: str) -> HostMsg fails { ProtocolError } {
+    let bytes: [u8] = line
+    HostMsg.from_ndjson_bytes(bytes)?
+}
+
+priv fn match_engine_tag(tag: [u8]) -> u32 {
+    let tl = tag.len()
+    if tl == 9u64 {
+        if std.bytes.eq(tag, "slat_meta") { return 1u32 }
+        if std.bytes.eq(tag, "frame_ack") { return 2u32 }
+    } else if tl == 5u64 && std.bytes.eq(tag, "ready") {
+        return 3u32
+    } else if tl == 11u64 {
+        if std.bytes.eq(tag, "slat_cursor") { return 4u32 }
+        if std.bytes.eq(tag, "find_result") { return 5u32 }
+    } else if tl == 18u64 && std.bytes.eq(tag, "slat_blocked_count") {
+        return 6u32
+    } else if tl == 19u64 {
+        if std.bytes.eq(tag, "slat_open_requested") { return 7u32 }
+        if std.bytes.eq(tag, "login_form_detected") { return 8u32 }
+    } else if tl == 16u64 {
+        if std.bytes.eq(tag, "slat_input_focus") { return 9u32 }
+        if std.bytes.eq(tag, "download_started") { return 10u32 }
+    } else if tl == 13u64 {
+        if std.bytes.eq(tag, "hints_scanned") { return 11u32 }
+        if std.bytes.eq(tag, "download_done") { return 12u32 }
+    } else if tl == 12u64 && std.bytes.eq(tag, "slat_crashed") {
+        return 13u32
+    } else if tl == 15u64 && std.bytes.eq(tag, "login_submitted") {
+        return 14u32
+    } else if tl == 17u64 {
+        if std.bytes.eq(tag, "download_progress") { return 15u32 }
+        if std.bytes.eq(tag, "passkey_cancelled") { return 16u32 }
+    } else if tl == 21u64 && std.bytes.eq(tag, "passkey_get_requested") {
+        return 17u32
+    } else if tl == 22u64 && std.bytes.eq(tag, "context_menu_requested") {
+        return 18u32
+    } else if tl == 24u64 && std.bytes.eq(tag, "passkey_create_requested") {
+        return 19u32
+    } else if tl == 30u64 && std.bytes.eq(tag, "passkey_capabilities_requested") {
+        return 20u32
+    }
+    0u32
+}
+
+priv fn decode_engine_tag(mut p: std.json.Pull, tag_id: u32) -> EngineMsg fails { std.json.Bad, ProtocolError } {
+    if tag_id == 1u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let url = ""
+            let title = ""
+            let is_loading = false
+            let can_go_back = false
+            let can_go_forward = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 3u64 && std.bytes.eq(raw_k, "url") {
+                    url = p.read_str()?
+                    seen = seen | 2u32
+                } else if kl == 5u64 && std.bytes.eq(raw_k, "title") {
+                    title = p.read_str()?
+                    seen = seen | 4u32
+                } else if kl == 10u64 && std.bytes.eq(raw_k, "is_loading") {
+                    is_loading = p.read_bool()?
+                    seen = seen | 8u32
+                } else if kl == 11u64 && std.bytes.eq(raw_k, "can_go_back") {
+                    can_go_back = p.read_bool()?
+                    seen = seen | 16u32
+                } else if kl == 14u64 && std.bytes.eq(raw_k, "can_go_forward") {
+                    can_go_forward = p.read_bool()?
+                    seen = seen | 32u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "url" { url = p.read_str()?; seen = seen | 2u32 }
+                    else if uk == "title" { title = p.read_str()?; seen = seen | 4u32 }
+                    else if uk == "is_loading" { is_loading = p.read_bool()?; seen = seen | 8u32 }
+                    else if uk == "can_go_back" { can_go_back = p.read_bool()?; seen = seen | 16u32 }
+                    else if uk == "can_go_forward" { can_go_forward = p.read_bool()?; seen = seen | 32u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 63u32 { fail ProtocolError.InvalidMessage { message: "missing field in slat_meta" } }
+            return .SlatMeta {
+                slat_id: slat_core.SlatId.new(slat_id),
+                url,
+                title,
+                is_loading,
+                can_go_back,
+                can_go_forward,
+            }
+    } else if tag_id == 2u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let frame_id: u64 = 0u64
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 8u64 && std.bytes.eq(raw_k, "frame_id") {
+                    frame_id = p.read_u64()?
+                    seen = seen | 2u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "frame_id" { frame_id = p.read_u64()?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in frame_ack" } }
+            return .FrameAck { slat_id: slat_core.SlatId.new(slat_id), frame_id }
+    } else if tag_id == 3u32 {
+        p.enter_object()?
+        let version: u32 = 0u32
+        let has_version = false
+        while p.next_field_key()? is .Some(raw_k) {
+            if raw_k.len() == 7u64 && std.bytes.eq(raw_k, "version") {
+                version = pull_u32(mut p, "version")?
+                has_version = true
+            } else if has_backslash(raw_k) && std.json.key_eq(raw_k, "version") {
+                version = pull_u32(mut p, "version")?
+                has_version = true
+            } else {
+                p.skip_value()?
+            }
+        }
+        if !has_version { fail ProtocolError.InvalidMessage { message: "missing field `version`" } }
+        return .Ready { version }
+    } else if tag_id == 4u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let cursor = CursorKind.Default
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                let kl = raw_k.len()
+                if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if kl == 6u64 && std.bytes.eq(raw_k, "cursor") {
+                    cursor = parse_cursor_kind_raw(p.read_str_raw()?)?
+                    seen = seen | 2u32
+                } else if has_backslash(raw_k) {
+                    let uk = std.json.key_str(raw_k)?
+                    if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                    else if uk == "cursor" { cursor = parse_cursor_kind_raw(p.read_str_raw()?)?; seen = seen | 2u32 }
+                    else { p.skip_value()? }
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in slat_cursor" } }
+            return .SlatCursor { slat_id: slat_core.SlatId.new(slat_id), cursor }
+    } else if tag_id == 5u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let count: u32 = 0u32
+            let active_ordinal: u32 = 0u32
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "count") { count = pull_u32(mut p, "count")?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "active_ordinal") { active_ordinal = pull_u32(mut p, "active_ordinal")?; seen = seen | 4u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in find_result" } }
+            return .FindResult { slat_id: slat_core.SlatId.new(slat_id), count, active_ordinal }
+    } else if tag_id == 6u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let total_blocked: u64 = 0u64
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            let kl = raw_k.len()
+            if kl == 7u64 && std.bytes.eq(raw_k, "slat_id") {
+                slat_id = p.read_u64()?
+                seen = seen | 1u32
+            } else if kl == 13u64 && std.bytes.eq(raw_k, "total_blocked") {
+                total_blocked = p.read_u64()?
+                seen = seen | 2u32
+            } else if has_backslash(raw_k) {
+                let uk = std.json.key_str(raw_k)?
+                if uk == "slat_id" { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if uk == "total_blocked" { total_blocked = p.read_u64()?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            } else {
+                p.skip_value()?
+            }
+        }
+        if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in slat_blocked_count" } }
+        return .SlatBlockedCount { slat_id: slat_core.SlatId.new(slat_id), total_blocked }
+    } else if tag_id == 7u32 {
+            p.enter_object()?
+            let source_slat_id: u64 = 0u64
+            let url = ""
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "source_slat_id") { source_slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "url") { url = p.read_str()?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in slat_open_requested" } }
+            return .SlatOpenRequested { source_slat_id: slat_core.SlatId.new(source_slat_id), url }
+    } else if tag_id == 8u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let frame_id = ""
+            let origin = ""
+            let has_username = false
+            let has_password = false
+            let is_new_password = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "frame_id") { frame_id = p.read_str()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "origin") { origin = p.read_str()?; seen = seen | 4u32 }
+                else if std.json.key_eq(raw_k, "has_username") { has_username = p.read_bool()?; seen = seen | 8u32 }
+                else if std.json.key_eq(raw_k, "has_password") { has_password = p.read_bool()?; seen = seen | 16u32 }
+                else if std.json.key_eq(raw_k, "is_new_password") { is_new_password = p.read_bool()?; seen = seen | 32u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 63u32 { fail ProtocolError.InvalidMessage { message: "missing field in login_form_detected" } }
+            return .LoginFormDetected {
+                slat_id: slat_core.SlatId.new(slat_id),
+                frame_id,
+                origin,
+                has_username,
+                has_password,
+                is_new_password,
+            }
+    } else if tag_id == 9u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let focused = false
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "focused") { focused = p.read_bool()?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in slat_input_focus" } }
+            return .SlatInputFocus { slat_id: slat_core.SlatId.new(slat_id), focused }
+    } else if tag_id == 10u32 {
+            p.enter_object()?
+            let download_id: u64 = 0u64
+            let url = ""
+            let filename = ""
+            let total_bytes: Option<u64> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "download_id") { download_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "url") { url = p.read_str()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "filename") { filename = p.read_str()?; seen = seen | 4u32 }
+                else if std.json.key_eq(raw_k, "total_bytes") { total_bytes = pull_opt_u64(mut p)? }
+                else { p.skip_value()? }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in download_started" } }
+            return .DownloadStarted { download_id, url, filename, total_bytes }
+    } else if tag_id == 11u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let hints: Vec<slat_core.HintTarget> = []
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") {
+                    slat_id = p.read_u64()?
+                    seen = seen | 1u32
+                } else if std.json.key_eq(raw_k, "hints") {
+                    p.enter_array()?
+                    while p.next_elem_kind()?.is_some() {
+                        hints.push(pull_hint_target(mut p)?)
+                    }
+                    seen = seen | 2u32
+                } else {
+                    p.skip_value()?
+                }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in hints_scanned" } }
+            return .HintsScanned { slat_id: slat_core.SlatId.new(slat_id), hints: move hints }
+    } else if tag_id == 12u32 {
+            p.enter_object()?
+            let download_id: u64 = 0u64
+            let path = ""
+            let success = false
+            let error: Option<str> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "download_id") { download_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "path") { path = p.read_str()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "success") { success = p.read_bool()?; seen = seen | 4u32 }
+                else if std.json.key_eq(raw_k, "error") { error = pull_opt_str(mut p)? }
+                else { p.skip_value()? }
+            }
+            if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in download_done" } }
+            return .DownloadDone { download_id, path, success, error }
+    } else if tag_id == 13u32 {
+        return .SlatCrashed { slat_id: pull_single_slat_id_obj(mut p)? }
+    } else if tag_id == 14u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let origin = ""
+        let url = ""
+        let title = ""
+        let username = ""
+        let password = ""
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "origin") { origin = p.read_str()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "url") { url = p.read_str()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "title") { title = p.read_str()?; seen = seen | 8u32 }
+            else if std.json.key_eq(raw_k, "username") { username = p.read_str()?; seen = seen | 16u32 }
+            else if std.json.key_eq(raw_k, "password") { password = p.read_str()?; seen = seen | 32u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 63u32 { fail ProtocolError.InvalidMessage { message: "missing field in login_submitted" } }
+        return .LoginSubmitted { slat_id: slat_core.SlatId.new(slat_id), origin, url, title, username, password }
+    } else if tag_id == 15u32 {
+            p.enter_object()?
+            let download_id: u64 = 0u64
+            let received_bytes: u64 = 0u64
+            let total_bytes: Option<u64> = .None
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "download_id") { download_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "received_bytes") { received_bytes = p.read_u64()?; seen = seen | 2u32 }
+                else if std.json.key_eq(raw_k, "total_bytes") { total_bytes = pull_opt_u64(mut p)? }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in download_progress" } }
+            return .DownloadProgress { download_id, received_bytes, total_bytes }
+    } else if tag_id == 16u32 {
+            p.enter_object()?
+            let slat_id: u64 = 0u64
+            let request_id: u64 = 0u64
+            let seen: u32 = 0u32
+            while p.next_field_key()? is .Some(raw_k) {
+                if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+                else if std.json.key_eq(raw_k, "request_id") { request_id = p.read_u64()?; seen = seen | 2u32 }
+                else { p.skip_value()? }
+            }
+            if seen != 3u32 { fail ProtocolError.InvalidMessage { message: "missing field in passkey_cancelled" } }
+            return .PasskeyCancelled { slat_id: slat_core.SlatId.new(slat_id), request_id }
+    } else if tag_id == 17u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let request_id: u64 = 0u64
+        let origin = ""
+        let rp_id: Option<str> = .None
+        let challenge = ""
+        let allow: Option<Vec<Option<str>>> = .None
+        let user_verification: Option<str> = .None
+        let mediation: Option<str> = .None
+        let has_unsupported_extensions = false
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "request_id") { request_id = p.read_u64()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "origin") { origin = p.read_str()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "rp_id") { rp_id = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "challenge") { challenge = p.read_str()?; seen = seen | 8u32 }
+            else if std.json.key_eq(raw_k, "allow") {
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    allow = .None
+                } else {
+                    p.enter_array()?
+                    let items: Vec<Option<str>> = []
+                    while p.next_elem_kind()? is .Some(ek) {
+                        if ek is .Null {
+                            p.read_null()?
+                            items.push(.None)
+                        } else {
+                            items.push(.Some(p.read_str()?))
+                        }
+                    }
+                    allow = .Some(move items)
+                }
+            }
+            else if std.json.key_eq(raw_k, "user_verification") { user_verification = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "mediation") { mediation = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "has_unsupported_extensions") { has_unsupported_extensions = p.read_bool()?; seen = seen | 16u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 31u32 { fail ProtocolError.InvalidMessage { message: "missing field in passkey_get_requested" } }
+        return .PasskeyGetRequested {
+            slat_id: slat_core.SlatId.new(slat_id),
+            request_id,
+            origin,
+            rp_id,
+            challenge,
+            allow: move allow,
+            user_verification,
+            mediation,
+            has_unsupported_extensions,
+        }
+    } else if tag_id == 18u32 {
+        return .ContextMenuRequested(pull_context_menu(mut p)?)
+    } else if tag_id == 19u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let request_id: u64 = 0u64
+        let origin = ""
+        let rp_id: Option<str> = .None
+        let challenge = ""
+        let user_id = ""
+        let user_name = ""
+        let user_display_name = ""
+        let algorithms: Option<Vec<Option<i32>>> = .None
+        let exclude: Vec<str> = []
+        let user_verification: Option<str> = .None
+        let attachment: Option<str> = .None
+        let attestation: Option<str> = .None
+        let has_unsupported_extensions = false
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "request_id") { request_id = p.read_u64()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "origin") { origin = p.read_str()?; seen = seen | 4u32 }
+            else if std.json.key_eq(raw_k, "rp_id") { rp_id = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "challenge") { challenge = p.read_str()?; seen = seen | 8u32 }
+            else if std.json.key_eq(raw_k, "user_id") { user_id = p.read_str()?; seen = seen | 16u32 }
+            else if std.json.key_eq(raw_k, "user_name") { user_name = p.read_str()?; seen = seen | 32u32 }
+            else if std.json.key_eq(raw_k, "user_display_name") { user_display_name = p.read_str()?; seen = seen | 64u32 }
+            else if std.json.key_eq(raw_k, "algorithms") {
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    algorithms = .None
+                } else {
+                    p.enter_array()?
+                    let algs: Vec<Option<i32>> = []
+                    while p.next_elem_kind()? is .Some(ek) {
+                        if ek is .Null {
+                            p.read_null()?
+                            algs.push(.None)
+                        } else {
+                            let n = p.read_i64()?
+                            if n < -2147483648i64 || n > 2147483647i64 {
+                                fail ProtocolError.InvalidMessage { message: "algorithm out of i32 range" }
+                            }
+                            algs.push(.Some(n.to_i32()))
+                        }
+                    }
+                    algorithms = .Some(move algs)
+                }
+            }
+            else if std.json.key_eq(raw_k, "exclude") {
+                p.enter_array()?
+                while p.next_elem_kind()?.is_some() {
+                    exclude.push(p.read_str()?)
+                }
+                seen = seen | 128u32
+            }
+            else if std.json.key_eq(raw_k, "user_verification") { user_verification = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "attachment") { attachment = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "attestation") { attestation = pull_opt_str(mut p)? }
+            else if std.json.key_eq(raw_k, "has_unsupported_extensions") { has_unsupported_extensions = p.read_bool()?; seen = seen | 256u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 511u32 { fail ProtocolError.InvalidMessage { message: "missing field in passkey_create_requested" } }
+        return .PasskeyCreateRequested {
+            slat_id: slat_core.SlatId.new(slat_id),
+            request_id,
+            origin,
+            rp_id,
+            challenge,
+            user_id,
+            user_name,
+            user_display_name,
+            algorithms: move algorithms,
+            exclude: move exclude,
+            user_verification,
+            attachment,
+            attestation,
+            has_unsupported_extensions,
+        }
+    } else if tag_id == 20u32 {
+        p.enter_object()?
+        let slat_id: u64 = 0u64
+        let request_id: u64 = 0u64
+        let origin = ""
+        let seen: u32 = 0u32
+        while p.next_field_key()? is .Some(raw_k) {
+            if std.json.key_eq(raw_k, "slat_id") { slat_id = p.read_u64()?; seen = seen | 1u32 }
+            else if std.json.key_eq(raw_k, "request_id") { request_id = p.read_u64()?; seen = seen | 2u32 }
+            else if std.json.key_eq(raw_k, "origin") { origin = p.read_str()?; seen = seen | 4u32 }
+            else { p.skip_value()? }
+        }
+        if seen != 7u32 { fail ProtocolError.InvalidMessage { message: "missing field in passkey_capabilities_requested" } }
+        return .PasskeyCapabilitiesRequested { slat_id: slat_core.SlatId.new(slat_id), request_id, origin }
+    }
+    fail ProtocolError.InvalidMessage { message: "unknown EngineMsg tag" }
+}
+
+priv fn decode_engine_pull(bytes: [u8]) -> EngineMsg fails { std.json.Bad, ProtocolError } {
+    let p = std.json.Pull.new(bytes)
+    let out: EngineMsg = match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let tag_id: u32 = {
+                let .Some(tag_raw) = p.next_field_key()? else {
+                    fail ProtocolError.InvalidMessage { message: "EngineMsg object must have exactly one tag" }
+                }
+                let id = match_engine_tag(tag_raw)
+                if id != 0u32 {
+                    id
+                } else if has_backslash(tag_raw) {
+                    let unesc = std.json.key_str(tag_raw)?
+                    let ub: [u8] = unesc
+                    let uid = match_engine_tag(ub)
+                    if uid == 0u32 {
+                        fail ProtocolError.InvalidMessage { message: "unknown EngineMsg tag: ${unesc}" }
+                    }
+                    uid
+                } else {
+                    let tag_s = std.json.key_str(tag_raw)?
+                    fail ProtocolError.InvalidMessage { message: "unknown EngineMsg tag: ${tag_s}" }
+                }
+            }
+            let msg = decode_engine_tag(mut p, tag_id)?
+            if p.next_field_key()?.is_some() {
+                fail ProtocolError.InvalidMessage { message: "EngineMsg object must have exactly one tag" }
+            }
+            move msg
+        },
+        _ => fail ProtocolError.InvalidMessage { message: "EngineMsg must be a JSON object" },
+    }
+    if !p.at_end() {
+        fail ProtocolError.Json { message: "trailing characters after JSON value" }
+    }
+    move out
+}
+
+/// Decodes an `EngineMsg` directly from raw UTF-8 NDJSON bytes without allocating a line copy.
+pub fn EngineMsg.from_ndjson_bytes(bytes: [u8]) -> EngineMsg fails { ProtocolError } {
+    if try_decode_engine_fast(bytes) is .Some(msg) {
+        return move msg
+    }
+    try {
+        decode_engine_pull(bytes)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at, field, expected, found }
+            fail ProtocolError.Json { message: bad.format() }
+        },
+        ProtocolError.Json { message } => fail ProtocolError.Json { message },
+        ProtocolError.InvalidMessage { message } => fail ProtocolError.InvalidMessage { message },
     }
 }
 
 /// Decodes an `EngineMsg` from an NDJSON line (trailing `\n` / `\r\n` tolerated).
 pub fn EngineMsg.from_ndjson_line(line: str) -> EngineMsg fails { ProtocolError } {
-    let val = parse_json_line(line)?
-    match val {
-        std.json.Value.Object { keys, values } => {
-            if keys.len() != 1u64 || values.len() != 1u64 {
-                fail ProtocolError.InvalidMessage { message: "EngineMsg object must have exactly one tag" }
-            }
-            let tag = keys[0u64]
-            let p = values[0u64]
-            if tag == "ready" {
-                return .Ready { version: req_u32(p, "version")? }
-            }
-            if tag == "slat_meta" {
-                return .SlatMeta {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    url: req_str(p, "url")?,
-                    title: req_str(p, "title")?,
-                    is_loading: req_bool(p, "is_loading")?,
-                    can_go_back: req_bool(p, "can_go_back")?,
-                    can_go_forward: req_bool(p, "can_go_forward")?,
-                }
-            }
-            if tag == "slat_open_requested" {
-                return .SlatOpenRequested {
-                    source_slat_id: req_slat_id(p, "source_slat_id")?,
-                    url: req_str(p, "url")?,
-                }
-            }
-            if tag == "slat_cursor" {
-                return .SlatCursor {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    cursor: CursorKind.from_wire(req_str(p, "cursor")?)?,
-                }
-            }
-            if tag == "slat_input_focus" {
-                return .SlatInputFocus {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    focused: req_bool(p, "focused")?,
-                }
-            }
-            if tag == "slat_blocked_count" {
-                return .SlatBlockedCount {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    total_blocked: req_u64(p, "total_blocked")?,
-                }
-            }
-            if tag == "hints_scanned" {
-                let arr = req_field(p, "hints")?
-                if !arr.is_array() {
-                    fail ProtocolError.InvalidMessage { message: "hints must be an array" }
-                }
-                let hints = Vec.with_capacity<slat_core.HintTarget>(arr.len())
-                for i in 0u64..arr.len() {
-                    if arr.at_view(i) is .Some(item) {
-                        hints.push(decode_hint_target(item)?)
-                    }
-                }
-                return .HintsScanned {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    hints: move hints,
-                }
-            }
-            if tag == "login_form_detected" {
-                return .LoginFormDetected {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    frame_id: req_str(p, "frame_id")?,
-                    origin: req_str(p, "origin")?,
-                    has_username: req_bool(p, "has_username")?,
-                    has_password: req_bool(p, "has_password")?,
-                    is_new_password: req_bool(p, "is_new_password")?,
-                }
-            }
-            if tag == "login_submitted" {
-                return .LoginSubmitted {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    origin: req_str(p, "origin")?,
-                    url: req_str(p, "url")?,
-                    title: req_str(p, "title")?,
-                    username: req_str(p, "username")?,
-                    password: req_str(p, "password")?,
-                }
-            }
-            if tag == "find_result" {
-                return .FindResult {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    count: req_u32(p, "count")?,
-                    active_ordinal: req_u32(p, "active_ordinal")?,
-                }
-            }
-            if tag == "download_started" {
-                return .DownloadStarted {
-                    download_id: req_u64(p, "download_id")?,
-                    url: req_str(p, "url")?,
-                    filename: req_str(p, "filename")?,
-                    total_bytes: opt_u64(p, "total_bytes")?,
-                }
-            }
-            if tag == "download_progress" {
-                return .DownloadProgress {
-                    download_id: req_u64(p, "download_id")?,
-                    received_bytes: req_u64(p, "received_bytes")?,
-                    total_bytes: opt_u64(p, "total_bytes")?,
-                }
-            }
-            if tag == "download_done" {
-                return .DownloadDone {
-                    download_id: req_u64(p, "download_id")?,
-                    path: req_str(p, "path")?,
-                    success: req_bool(p, "success")?,
-                    error: opt_str(p, "error")?,
-                }
-            }
-            if tag == "slat_crashed" {
-                return .SlatCrashed { slat_id: req_slat_id(p, "slat_id")? }
-            }
-            if tag == "frame_ack" {
-                return .FrameAck {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    frame_id: req_u64(p, "frame_id")?,
-                }
-            }
-            if tag == "passkey_capabilities_requested" {
-                return .PasskeyCapabilitiesRequested {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    request_id: req_u64(p, "request_id")?,
-                    origin: req_str(p, "origin")?,
-                }
-            }
-            if tag == "passkey_create_requested" {
-                let algorithms: Option<Vec<Option<i32>>> = if p.get_view("algorithms") is .Some(av) {
-                    if av.is_null() {
-                        .None
-                    } else if av.is_array() {
-                        let out = Vec.with_capacity<Option<i32>>(av.len())
-                        for i in 0u64..av.len() {
-                            if av.at_view(i) is .Some(item) {
-                                if item.is_null() {
-                                    out.push(.None)
-                                } else if item.as_i64() is .Some(n) {
-                                    if n < -2147483648i64 || n > 2147483647i64 {
-                                        fail ProtocolError.InvalidMessage { message: "algorithm out of i32 range" }
-                                    }
-                                    out.push(.Some(n.to_i32()))
-                                } else {
-                                    fail ProtocolError.InvalidMessage { message: "algorithm entry must be i32 or null" }
-                                }
-                            }
-                        }
-                        .Some(move out)
-                    } else {
-                        fail ProtocolError.InvalidMessage { message: "algorithms must be an array or null" }
-                    }
-                } else {
-                    .None
-                }
-                let ex_val = req_field(p, "exclude")?
-                if !ex_val.is_array() {
-                    fail ProtocolError.InvalidMessage { message: "exclude must be an array" }
-                }
-                let exclude = Vec.with_capacity<str>(ex_val.len())
-                for i in 0u64..ex_val.len() {
-                    if ex_val.at_view(i) is .Some(item) {
-                        if item.as_str() is .Some(s) {
-                            exclude.push(s)
-                        } else {
-                            fail ProtocolError.InvalidMessage { message: "exclude entry must be a string" }
-                        }
-                    }
-                }
-                return .PasskeyCreateRequested {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    request_id: req_u64(p, "request_id")?,
-                    origin: req_str(p, "origin")?,
-                    rp_id: opt_str(p, "rp_id")?,
-                    challenge: req_str(p, "challenge")?,
-                    user_id: req_str(p, "user_id")?,
-                    user_name: req_str(p, "user_name")?,
-                    user_display_name: req_str(p, "user_display_name")?,
-                    algorithms: move algorithms,
-                    exclude: move exclude,
-                    user_verification: opt_str(p, "user_verification")?,
-                    attachment: opt_str(p, "attachment")?,
-                    attestation: opt_str(p, "attestation")?,
-                    has_unsupported_extensions: req_bool(p, "has_unsupported_extensions")?,
-                }
-            }
-            if tag == "passkey_get_requested" {
-                let allow: Option<Vec<Option<str>>> = if p.get_view("allow") is .Some(av) {
-                    if av.is_null() {
-                        .None
-                    } else if av.is_array() {
-                        let out = Vec.with_capacity<Option<str>>(av.len())
-                        for i in 0u64..av.len() {
-                            if av.at_view(i) is .Some(item) {
-                                if item.is_null() {
-                                    out.push(.None)
-                                } else if item.as_str() is .Some(s) {
-                                    out.push(.Some(s))
-                                } else {
-                                    fail ProtocolError.InvalidMessage { message: "allow entry must be string or null" }
-                                }
-                            }
-                        }
-                        .Some(move out)
-                    } else {
-                        fail ProtocolError.InvalidMessage { message: "allow must be an array or null" }
-                    }
-                } else {
-                    .None
-                }
-                return .PasskeyGetRequested {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    request_id: req_u64(p, "request_id")?,
-                    origin: req_str(p, "origin")?,
-                    rp_id: opt_str(p, "rp_id")?,
-                    challenge: req_str(p, "challenge")?,
-                    allow: move allow,
-                    user_verification: opt_str(p, "user_verification")?,
-                    mediation: opt_str(p, "mediation")?,
-                    has_unsupported_extensions: req_bool(p, "has_unsupported_extensions")?,
-                }
-            }
-            if tag == "passkey_cancelled" {
-                return .PasskeyCancelled {
-                    slat_id: req_slat_id(p, "slat_id")?,
-                    request_id: req_u64(p, "request_id")?,
-                }
-            }
-            if tag == "context_menu_requested" {
-                return .ContextMenuRequested(decode_context_menu(p)?)
-            }
-            fail ProtocolError.InvalidMessage { message: "unknown EngineMsg tag: ${tag}" }
-        },
-        _ => fail ProtocolError.InvalidMessage { message: "EngineMsg must be a JSON object" },
-    }
+    let bytes: [u8] = line
+    EngineMsg.from_ndjson_bytes(bytes)?
 }
