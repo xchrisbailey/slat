@@ -1,0 +1,978 @@
+namespace slat_core
+
+/// UI theme selection supporting OS appearance or explicit mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+pub fn ThemeMode.as_str(m: ThemeMode) -> str {
+    match m {
+        .System => "system",
+        .Light => "light",
+        .Dark => "dark",
+    }
+}
+
+pub fn ThemeMode.from_str(raw: str) -> Option<ThemeMode> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "system" { return .Some(.System) }
+    if l == "light" { return .Some(.Light) }
+    if l == "dark" { return .Some(.Dark) }
+    .None
+}
+
+/// Curated visual theme preset for Slat's native chrome.
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemePreset {
+    Classic,
+    NeoTokyo,
+    MacOsGlass,
+    PaperStudio,
+    SpatialAurora,
+}
+
+pub const THEME_PRESET_ALL: [ThemePreset; 5] = [
+    .Classic,
+    .NeoTokyo,
+    .MacOsGlass,
+    .PaperStudio,
+    .SpatialAurora,
+]
+
+pub fn ThemePreset.label(p: ThemePreset) -> str {
+    match p {
+        .Classic => "Classic",
+        .NeoTokyo => "Neo-Tokyo",
+        .MacOsGlass => "macOS Glass",
+        .PaperStudio => "Paper Studio",
+        .SpatialAurora => "Spatial Aurora",
+    }
+}
+
+pub fn ThemePreset.subtitle(p: ThemePreset) -> str {
+    match p {
+        .Classic => "Minimal HUD",
+        .NeoTokyo => "Cyber-noir",
+        .MacOsGlass => "Liquid glass",
+        .PaperStudio => "Warm tactile",
+        .SpatialAurora => "Left rail",
+    }
+}
+
+pub fn ThemePreset.as_str(p: ThemePreset) -> str {
+    match p {
+        .Classic => "classic",
+        .NeoTokyo => "neo_tokyo",
+        .MacOsGlass => "mac_os_glass",
+        .PaperStudio => "paper_studio",
+        .SpatialAurora => "spatial_aurora",
+    }
+}
+
+pub fn ThemePreset.parse_cli(raw: str) -> Option<ThemePreset> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "classic" || l == "vim" || l == "default" { return .Some(.Classic) }
+    if l == "neo-tokyo" || l == "neo_tokyo" || l == "neotokyo" || l == "cyber" || l == "cyberpunk" { return .Some(.NeoTokyo) }
+    if l == "macos" || l == "mac" || l == "macos-glass" || l == "macos_glass" || l == "mac_os_glass" || l == "liquid" || l == "glass" { return .Some(.MacOsGlass) }
+    if l == "studio" || l == "paper" || l == "paper-studio" || l == "paper_studio" || l == "warm" || l == "braun" { return .Some(.PaperStudio) }
+    if l == "aurora" || l == "spatial" || l == "spatial-aurora" || l == "spatial_aurora" || l == "arc" { return .Some(.SpatialAurora) }
+    .None
+}
+
+pub fn ThemePreset.resolve_dark(p: ThemePreset, mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        .Light => false,
+        .Dark => true,
+        .System => match p {
+            .NeoTokyo | .SpatialAurora => true,
+            .PaperStudio => false,
+            .Classic | .MacOsGlass => system_dark,
+        },
+    }
+}
+
+pub fn ThemePreset.default_ui_font(p: ThemePreset) -> UiFont {
+    match p {
+        .Classic => .OpenMono,
+        .NeoTokyo | .MacOsGlass | .PaperStudio | .SpatialAurora => .Geist,
+    }
+}
+
+pub fn ThemePreset.default_rail_position(p: ThemePreset) -> RailPosition {
+    match p {
+        .SpatialAurora => .Left,
+        .Classic | .NeoTokyo | .MacOsGlass | .PaperStudio => .Top,
+    }
+}
+
+pub fn ThemePreset.default_corner_radius(p: ThemePreset) -> CornerRadius {
+    match p {
+        .Classic => .Rounded,
+        .NeoTokyo | .MacOsGlass | .PaperStudio | .SpatialAurora => .Soft,
+    }
+}
+
+pub fn ThemePreset.default_window_padding(p: ThemePreset) -> WindowPadding {
+    match p {
+        .Classic => .None,
+        .NeoTokyo | .MacOsGlass | .PaperStudio | .SpatialAurora => .Cozy,
+    }
+}
+
+pub fn ThemePreset.default_slat_gap(p: ThemePreset) -> SlatGap {
+    match p {
+        .Classic => .Default,
+        .NeoTokyo | .MacOsGlass | .PaperStudio | .SpatialAurora => .Wide,
+    }
+}
+
+pub fn ThemePreset.default_accent(p: ThemePreset) -> AccentColor {
+    match p {
+        .Classic | .MacOsGlass | .NeoTokyo => .Blue,
+        .PaperStudio => .Amber,
+        .SpatialAurora => .Indigo,
+    }
+}
+
+/// Placement of Slat's primary Space & status navigation rail.
+@derive(Copy, Eq, Hash, Show)
+pub enum RailPosition {
+    Top,
+    Left,
+}
+
+pub const RAIL_POSITION_ALL: [RailPosition; 2] = [.Top, .Left]
+
+pub fn RailPosition.label(r: RailPosition) -> str {
+    match r {
+        .Top => "Top Bar",
+        .Left => "Left Sidebar",
+    }
+}
+
+pub fn RailPosition.as_str(r: RailPosition) -> str {
+    match r {
+        .Top => "top",
+        .Left => "left",
+    }
+}
+
+pub fn RailPosition.parse_cli(raw: str) -> Option<RailPosition> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "top" || l == "bar" || l == "horizontal" { return .Some(.Top) }
+    if l == "left" || l == "sidebar" || l == "side" || l == "vertical" { return .Some(.Left) }
+    .None
+}
+
+/// UI font preset bundled into Slat.
+@derive(Copy, Eq, Hash, Show)
+pub enum UiFont {
+    OpenMono,
+    Katagami,
+    Geist,
+    GeistMono,
+    PaperMono,
+}
+
+pub const UI_FONT_ALL: [UiFont; 5] = [.OpenMono, .Katagami, .Geist, .GeistMono, .PaperMono]
+
+pub fn UiFont.label(f: UiFont) -> str {
+    match f {
+        .OpenMono => "OpenMono",
+        .Katagami => "Katagami",
+        .Geist => "Geist",
+        .GeistMono => "Geist Mono",
+        .PaperMono => "Paper Mono",
+    }
+}
+
+pub fn UiFont.as_str(f: UiFont) -> str {
+    match f {
+        .OpenMono => "open_mono",
+        .Katagami => "katagami",
+        .Geist => "geist",
+        .GeistMono => "geist_mono",
+        .PaperMono => "paper_mono",
+    }
+}
+
+pub fn UiFont.from_str(raw: str) -> Option<UiFont> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "open_mono" { return .Some(.OpenMono) }
+    if l == "katagami" { return .Some(.Katagami) }
+    if l == "geist" { return .Some(.Geist) }
+    if l == "geist_mono" { return .Some(.GeistMono) }
+    if l == "paper_mono" { return .Some(.PaperMono) }
+    .None
+}
+
+pub fn UiFont.families(f: UiFont) -> (str, str) {
+    match f {
+        .OpenMono => ("OpenMono", "OpenMono"),
+        .Katagami => ("Katagami Sans", "Katagami Mono"),
+        .Geist => ("Geist", "Geist Mono"),
+        .GeistMono => ("Geist Mono", "Geist Mono"),
+        .PaperMono => ("Paper Mono", "Paper Mono"),
+    }
+}
+
+/// Global UI text size preset.
+@derive(Copy, Eq, Hash, Show)
+pub enum UiFontSize {
+    Small,
+    Regular,
+    Large,
+}
+
+pub const UI_FONT_SIZE_ALL: [UiFontSize; 3] = [.Small, .Regular, .Large]
+
+pub fn UiFontSize.label(s: UiFontSize) -> str {
+    match s {
+        .Small => "Small",
+        .Regular => "Regular",
+        .Large => "Large",
+    }
+}
+
+pub fn UiFontSize.as_str(s: UiFontSize) -> str {
+    match s {
+        .Small => "small",
+        .Regular => "regular",
+        .Large => "large",
+    }
+}
+
+pub fn UiFontSize.from_str(raw: str) -> Option<UiFontSize> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "small" { return .Some(.Small) }
+    if l == "regular" { return .Some(.Regular) }
+    if l == "large" { return .Some(.Large) }
+    .None
+}
+
+pub fn UiFontSize.scale(s: UiFontSize) -> f32 {
+    match s {
+        .Small => 0.90f32,
+        .Regular => 1.00f32,
+        .Large => 1.12f32,
+    }
+}
+
+/// OKLCH accent color preset.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccentColor {
+    Blue,
+    Indigo,
+    Emerald,
+    Amber,
+    Rose,
+    Graphite,
+}
+
+pub const ACCENT_COLOR_ALL: [AccentColor; 6] = [.Blue, .Indigo, .Emerald, .Amber, .Rose, .Graphite]
+
+pub fn AccentColor.label(a: AccentColor) -> str {
+    match a {
+        .Blue => "Blue",
+        .Indigo => "Indigo",
+        .Emerald => "Emerald",
+        .Amber => "Amber",
+        .Rose => "Rose",
+        .Graphite => "Graphite",
+    }
+}
+
+pub fn AccentColor.as_str(a: AccentColor) -> str {
+    match a {
+        .Blue => "blue",
+        .Indigo => "indigo",
+        .Emerald => "emerald",
+        .Amber => "amber",
+        .Rose => "rose",
+        .Graphite => "graphite",
+    }
+}
+
+pub fn AccentColor.from_str(raw: str) -> Option<AccentColor> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "blue" { return .Some(.Blue) }
+    if l == "indigo" { return .Some(.Indigo) }
+    if l == "emerald" { return .Some(.Emerald) }
+    if l == "amber" { return .Some(.Amber) }
+    if l == "rose" { return .Some(.Rose) }
+    if l == "graphite" { return .Some(.Graphite) }
+    .None
+}
+
+/// Outer padding around Slats inside the main window canvas.
+@derive(Copy, Eq, Hash, Show)
+pub enum WindowPadding {
+    None,
+    Subtle,
+    Cozy,
+}
+
+pub const WINDOW_PADDING_ALL: [WindowPadding; 3] = [.None, .Subtle, .Cozy]
+
+pub fn WindowPadding.label(p: WindowPadding) -> str {
+    match p {
+        .None => "None",
+        .Subtle => "Subtle",
+        .Cozy => "Cozy",
+    }
+}
+
+pub fn WindowPadding.as_str(p: WindowPadding) -> str {
+    match p {
+        .None => "none",
+        .Subtle => "subtle",
+        .Cozy => "cozy",
+    }
+}
+
+pub fn WindowPadding.from_str(raw: str) -> Option<WindowPadding> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "none" { return .Some(.None) }
+    if l == "subtle" { return .Some(.Subtle) }
+    if l == "cozy" { return .Some(.Cozy) }
+    .None
+}
+
+pub fn WindowPadding.pts(p: WindowPadding) -> f32 {
+    match p {
+        .None => 0.0f32,
+        .Subtle => 6.0f32,
+        .Cozy => 12.0f32,
+    }
+}
+
+/// Spacing between Slats in Strip and Tile mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum SlatGap {
+    Tight,
+    Default,
+    Wide,
+}
+
+pub const SLAT_GAP_ALL: [SlatGap; 3] = [.Tight, .Default, .Wide]
+
+pub fn SlatGap.label(g: SlatGap) -> str {
+    match g {
+        .Tight => "Tight",
+        .Default => "Default",
+        .Wide => "Wide",
+    }
+}
+
+pub fn SlatGap.as_str(g: SlatGap) -> str {
+    match g {
+        .Tight => "tight",
+        .Default => "default",
+        .Wide => "wide",
+    }
+}
+
+pub fn SlatGap.from_str(raw: str) -> Option<SlatGap> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "tight" { return .Some(.Tight) }
+    if l == "default" { return .Some(.Default) }
+    if l == "wide" { return .Some(.Wide) }
+    .None
+}
+
+pub fn SlatGap.pts(g: SlatGap) -> f32 {
+    match g {
+        .Tight => 4.0f32,
+        .Default => 6.0f32,
+        .Wide => 12.0f32,
+    }
+}
+
+/// Corner radius of Slat frames.
+@derive(Copy, Eq, Hash, Show)
+pub enum CornerRadius {
+    Sharp,
+    Rounded,
+    Soft,
+}
+
+pub const CORNER_RADIUS_ALL: [CornerRadius; 3] = [.Sharp, .Rounded, .Soft]
+
+pub fn CornerRadius.label(r: CornerRadius) -> str {
+    match r {
+        .Sharp => "Sharp",
+        .Rounded => "Rounded",
+        .Soft => "Soft",
+    }
+}
+
+pub fn CornerRadius.as_str(r: CornerRadius) -> str {
+    match r {
+        .Sharp => "sharp",
+        .Rounded => "rounded",
+        .Soft => "soft",
+    }
+}
+
+pub fn CornerRadius.from_str(raw: str) -> Option<CornerRadius> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "sharp" { return .Some(.Sharp) }
+    if l == "rounded" { return .Some(.Rounded) }
+    if l == "soft" { return .Some(.Soft) }
+    .None
+}
+
+pub fn CornerRadius.pts(r: CornerRadius) -> f32 {
+    match r {
+        .Sharp => 0.0f32,
+        .Rounded => 6.0f32,
+        .Soft => 12.0f32,
+    }
+}
+
+/// Grouping category for editable shortcuts in Settings -> Keybindings.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeybindingCategory {
+    Navigation,
+    SpacesAndSlats,
+    ModesAndPrivacy,
+}
+
+pub const KEYBINDING_CATEGORY_ALL: [KeybindingCategory; 3] = [
+    .Navigation,
+    .SpacesAndSlats,
+    .ModesAndPrivacy,
+]
+
+pub fn KeybindingCategory.label(c: KeybindingCategory) -> str {
+    match c {
+        .Navigation => "Navigation & Scrolling",
+        .SpacesAndSlats => "Spaces & Slats",
+        .ModesAndPrivacy => "Modes, Privacy & Deadbolt",
+    }
+}
+
+/// Static specification of a customizable Slat shortcut.
+@derive(Eq, Show)
+pub struct KeybindingSpec {
+    pub id: str
+    pub category: KeybindingCategory
+    pub label: str
+    pub default_key: str
+    pub is_cmd: bool
+}
+
+pub fn keybinding_specs() -> Vec<KeybindingSpec> {
+    [
+        KeybindingSpec { id: "open_omnibar", category: .Navigation, label: "Open Omnibar (current Slat)", default_key: "o", is_cmd: false },
+        KeybindingSpec { id: "open_omnibar_cmd", category: .Navigation, label: "Open Omnibar (Cmd)", default_key: "cmd+l", is_cmd: true },
+        KeybindingSpec { id: "open_omnibar_new_slat", category: .Navigation, label: "Open Omnibar (new Slat)", default_key: "O", is_cmd: false },
+        KeybindingSpec { id: "go_back", category: .Navigation, label: "Back", default_key: "H", is_cmd: false },
+        KeybindingSpec { id: "go_forward", category: .Navigation, label: "Forward", default_key: "L", is_cmd: false },
+        KeybindingSpec { id: "reload", category: .Navigation, label: "Reload page", default_key: "cmd+r", is_cmd: true },
+        KeybindingSpec { id: "scroll_down", category: .Navigation, label: "Scroll down", default_key: "j", is_cmd: false },
+        KeybindingSpec { id: "scroll_up", category: .Navigation, label: "Scroll up", default_key: "k", is_cmd: false },
+        KeybindingSpec { id: "scroll_left", category: .Navigation, label: "Scroll left", default_key: "h", is_cmd: false },
+        KeybindingSpec { id: "scroll_right", category: .Navigation, label: "Scroll right", default_key: "l", is_cmd: false },
+        KeybindingSpec { id: "scroll_half_down", category: .Navigation, label: "Half-page down", default_key: "d", is_cmd: false },
+        KeybindingSpec { id: "scroll_half_up", category: .Navigation, label: "Half-page up", default_key: "u", is_cmd: false },
+        KeybindingSpec { id: "scroll_bottom", category: .Navigation, label: "Scroll to bottom", default_key: "G", is_cmd: false },
+        KeybindingSpec { id: "open_find", category: .Navigation, label: "Find in page", default_key: "cmd+f", is_cmd: true },
+        KeybindingSpec { id: "toggle_downloads", category: .Navigation, label: "Open Downloads manager", default_key: "cmd+shift+j", is_cmd: true },
+        KeybindingSpec { id: "toggle_bookmark", category: .Navigation, label: "Bookmark current page", default_key: "cmd+d", is_cmd: true },
+        KeybindingSpec { id: "open_bookmarks", category: .Navigation, label: "Open Bookmarks manager", default_key: "cmd+shift+b", is_cmd: true },
+        KeybindingSpec { id: "open_history", category: .Navigation, label: "Open History manager", default_key: "cmd+y", is_cmd: true },
+        KeybindingSpec { id: "zoom_in", category: .Navigation, label: "Zoom in", default_key: "cmd+=", is_cmd: true },
+        KeybindingSpec { id: "zoom_out", category: .Navigation, label: "Zoom out", default_key: "cmd+-", is_cmd: true },
+        KeybindingSpec { id: "zoom_reset", category: .Navigation, label: "Reset zoom", default_key: "cmd+0", is_cmd: true },
+        KeybindingSpec { id: "focus_prev_slat", category: .SpacesAndSlats, label: "Focus previous Slat", default_key: "[", is_cmd: false },
+        KeybindingSpec { id: "focus_next_slat", category: .SpacesAndSlats, label: "Focus next Slat", default_key: "]", is_cmd: false },
+        KeybindingSpec { id: "move_slat_left", category: .SpacesAndSlats, label: "Move Slat left", default_key: "{", is_cmd: false },
+        KeybindingSpec { id: "move_slat_right", category: .SpacesAndSlats, label: "Move Slat right", default_key: "}", is_cmd: false },
+        KeybindingSpec { id: "toggle_layout_mode", category: .SpacesAndSlats, label: "Toggle Strip / Tile mode", default_key: "t", is_cmd: false },
+        KeybindingSpec { id: "toggle_overview", category: .SpacesAndSlats, label: "Toggle Space Overview", default_key: "z", is_cmd: false },
+        KeybindingSpec { id: "toggle_overview_cmd", category: .SpacesAndSlats, label: "Toggle Space Overview (Cmd)", default_key: "cmd+shift+o", is_cmd: true },
+        KeybindingSpec { id: "cycle_width_preset", category: .SpacesAndSlats, label: "Cycle Strip width preset", default_key: "r", is_cmd: false },
+        KeybindingSpec { id: "new_slat", category: .SpacesAndSlats, label: "Open new Slat", default_key: "cmd+t", is_cmd: true },
+        KeybindingSpec { id: "close_slat", category: .SpacesAndSlats, label: "Close focused Slat", default_key: "x", is_cmd: false },
+        KeybindingSpec { id: "close_slat_cmd", category: .SpacesAndSlats, label: "Close focused Slat (Cmd)", default_key: "cmd+w", is_cmd: true },
+        KeybindingSpec { id: "reopen_closed_slat", category: .SpacesAndSlats, label: "Reopen closed Slat", default_key: "X", is_cmd: false },
+        KeybindingSpec { id: "reopen_closed_slat_cmd", category: .SpacesAndSlats, label: "Reopen closed Slat (Cmd)", default_key: "cmd+shift+t", is_cmd: true },
+        KeybindingSpec { id: "open_space_switcher", category: .SpacesAndSlats, label: "Space & Slat switcher", default_key: "cmd+k", is_cmd: true },
+        KeybindingSpec { id: "enter_hint_mode", category: .ModesAndPrivacy, label: "Hint mode (current Slat)", default_key: "f", is_cmd: false },
+        KeybindingSpec { id: "enter_hint_mode_new_slat", category: .ModesAndPrivacy, label: "Hint mode (new Slat)", default_key: "F", is_cmd: false },
+        KeybindingSpec { id: "enter_pass_through", category: .ModesAndPrivacy, label: "Enter Pass-through mode", default_key: "i", is_cmd: false },
+        KeybindingSpec { id: "open_deadbolt_picker", category: .ModesAndPrivacy, label: "Deadbolt autofill picker", default_key: "cmd+shift+p", is_cmd: true },
+        KeybindingSpec { id: "toggle_shield", category: .ModesAndPrivacy, label: "Toggle site shield", default_key: "", is_cmd: false },
+        KeybindingSpec { id: "toggle_devtools", category: .ModesAndPrivacy, label: "Toggle DevTools", default_key: "cmd+shift+i", is_cmd: true },
+        KeybindingSpec { id: "toggle_settings", category: .ModesAndPrivacy, label: "Open / toggle Settings", default_key: "cmd+,", is_cmd: true },
+        KeybindingSpec { id: "toggle_sidebar", category: .SpacesAndSlats, label: "Collapse / expand Left Sidebar", default_key: "cmd+shift+s", is_cmd: true },
+        KeybindingSpec { id: "toggle_help", category: .ModesAndPrivacy, label: "Toggle keybinding cheatsheet", default_key: "?", is_cmd: false },
+    ]
+}
+
+/// Optional bare-key & Cmd-chord binding overrides loaded from `config.toml`.
+@derive(Eq, Show)
+pub struct KeymapOverrides {
+    pub bare: Map<str, str>
+    pub cmd: Map<str, str>
+}
+
+pub fn KeymapOverrides.new() -> KeymapOverrides {
+    KeymapOverrides {
+        bare: Map.new<str, str>(),
+        cmd: Map.new<str, str>(),
+    }
+}
+
+pub fn KeymapOverrides.action_from_id(name: str) -> Option<Action> {
+    if name == "open_omnibar" || name == "open_omnibar_cmd" { return .Some(.OpenOmnibar) }
+    if name == "open_omnibar_new_slat" { return .Some(.OpenOmnibarNewSlat) }
+    if name == "open_space_switcher" { return .Some(.OpenSpaceSwitcher) }
+    if name == "focus_prev_slat" { return .Some(.FocusSlatDelta(-1i32)) }
+    if name == "focus_next_slat" { return .Some(.FocusSlatDelta(1i32)) }
+    if name == "move_slat_left" { return .Some(.MoveSlatDelta(-1i32)) }
+    if name == "move_slat_right" { return .Some(.MoveSlatDelta(1i32)) }
+    if name == "toggle_layout_mode" { return .Some(.ToggleLayoutMode) }
+    if name == "toggle_overview" || name == "toggle_overview_cmd" { return .Some(.ToggleOverview) }
+    if name == "cycle_width_preset" { return .Some(.CycleWidthPreset) }
+    if name == "new_slat" { return .Some(.NewSlat) }
+    if name == "close_slat" || name == "close_slat_cmd" { return .Some(.CloseSlat) }
+    if name == "reopen_closed_slat" || name == "reopen_closed_slat_cmd" { return .Some(.ReopenClosedSlat) }
+    if name == "reload" { return .Some(.Reload) }
+    if name == "go_back" { return .Some(.GoBack) }
+    if name == "go_forward" { return .Some(.GoForward) }
+    if name == "scroll_down" { return .Some(.ScrollBy { dx: 0i32, dy: 80i32 }) }
+    if name == "scroll_up" { return .Some(.ScrollBy { dx: 0i32, dy: -80i32 }) }
+    if name == "scroll_left" { return .Some(.ScrollBy { dx: -80i32, dy: 0i32 }) }
+    if name == "scroll_right" { return .Some(.ScrollBy { dx: 80i32, dy: 0i32 }) }
+    if name == "scroll_half_down" { return .Some(.ScrollBy { dx: 0i32, dy: 320i32 }) }
+    if name == "scroll_half_up" { return .Some(.ScrollBy { dx: 0i32, dy: -320i32 }) }
+    if name == "scroll_bottom" { return .Some(.ScrollBottom) }
+    if name == "open_find" { return .Some(.OpenFind) }
+    if name == "toggle_downloads" { return .Some(.ToggleDownloads) }
+    if name == "toggle_bookmark" { return .Some(.ToggleBookmark) }
+    if name == "open_bookmarks" { return .Some(.OpenBookmarks) }
+    if name == "open_history" { return .Some(.OpenHistory) }
+    if name == "zoom_in" { return .Some(.ZoomIn) }
+    if name == "zoom_out" { return .Some(.ZoomOut) }
+    if name == "zoom_reset" { return .Some(.ZoomReset) }
+    if name == "enter_hint_mode" { return .Some(.EnterHintMode { new_slat: false }) }
+    if name == "enter_hint_mode_new_slat" { return .Some(.EnterHintMode { new_slat: true }) }
+    if name == "enter_pass_through" { return .Some(.EnterPassThrough) }
+    if name == "open_deadbolt_picker" { return .Some(.OpenDeadboltPicker) }
+    if name == "toggle_shield" { return .Some(.ToggleShield) }
+    if name == "toggle_devtools" { return .Some(.ToggleDevTools) }
+    if name == "toggle_help" { return .Some(.ToggleHelp) }
+    if name == "toggle_settings" { return .Some(.ToggleSettings) }
+    if name == "toggle_sidebar" { return .Some(.ToggleSidebar) }
+    .None
+}
+
+pub fn KeymapOverrides.spec_by_id(action_id: str) -> Option<KeybindingSpec> {
+    let specs = keybinding_specs()
+    for s in specs {
+        if s.id == action_id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn KeymapOverrides.normalize_cmd_key(key: str, shift: bool) -> str {
+    let lower = to_ascii_lower(key.trim())
+    if shift {
+        "cmd+shift+${lower}"
+    } else {
+        "cmd+${lower}"
+    }
+}
+
+pub fn KeymapOverrides.format_chord(raw: str) -> str {
+    if raw.is_empty() {
+        return "Unbound"
+    }
+    if !raw.starts_with("cmd+") {
+        return raw.clone()
+    }
+    let segs = raw.split("+")
+    let parts: Vec<str> = []
+    for seg in segs {
+        if seg == "cmd" {
+            parts.push("Cmd")
+        } else if seg == "shift" {
+            parts.push("Shift")
+        } else if seg.len() == 1u64 {
+            parts.push(to_ascii_upper(seg))
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "+")
+}
+
+pub fn KeymapOverrides.lookup_bare(km: KeymapOverrides, key: str) -> Option<Action> {
+    if km.bare.len() == 0u64 {
+        return .None
+    }
+    let .Some(name) = km.bare.get_view(key) else { return .None }
+    KeymapOverrides.action_from_id(name)
+}
+
+pub fn KeymapOverrides.lookup_cmd(km: KeymapOverrides, key: str, mods: Modifiers) -> Option<Action> {
+    if !mods.cmd || km.cmd.len() == 0u64 {
+        return .None
+    }
+    let normalized = KeymapOverrides.normalize_cmd_key(key, mods.shift)
+    let .Some(name) = km.cmd.get_view(normalized) else { return .None }
+    KeymapOverrides.action_from_id(name)
+}
+
+pub fn KeymapOverrides.has_override_for(km: KeymapOverrides, action_id: str) -> bool {
+    let found = false
+    km.bare.for_each { _k, v =>
+        if v == action_id { found = true }
+    }
+    if found { return true }
+    km.cmd.for_each { _k, v =>
+        if v == action_id { found = true }
+    }
+    found
+}
+
+pub fn KeymapOverrides.is_action_rebound(km: KeymapOverrides, action_id: str) -> bool {
+    if km.bare.len() == 0u64 && km.cmd.len() == 0u64 {
+        return false
+    }
+    if km.has_override_for(action_id) {
+        return true
+    }
+    let .Some(spec) = KeymapOverrides.spec_by_id(action_id) else { return false }
+    if spec.default_key.is_empty() {
+        return false
+    }
+    if spec.default_key.starts_with("cmd+") {
+        if km.cmd.get_view(spec.default_key) is .Some(v) {
+            return v != action_id
+        }
+        false
+    } else {
+        if km.bare.get_view(spec.default_key) is .Some(v) {
+            return v != action_id
+        }
+        false
+    }
+}
+
+pub fn KeymapOverrides.effective_key_for(km: KeymapOverrides, action_id: str) -> str {
+    let found_cmd: Option<str> = .None
+    km.cmd.for_each { k, v =>
+        if found_cmd.is_none() && v == action_id {
+            found_cmd = .Some(k.clone())
+        }
+    }
+    if found_cmd is .Some(k) { return k }
+
+    let found_bare: Option<str> = .None
+    km.bare.for_each { k, v =>
+        if found_bare.is_none() && v == action_id {
+            found_bare = .Some(k.clone())
+        }
+    }
+    if found_bare is .Some(k) { return k }
+
+    let .Some(spec) = KeymapOverrides.spec_by_id(action_id) else { return "" }
+    if spec.default_key.is_empty() {
+        return ""
+    }
+    let shadowed = if spec.default_key.starts_with("cmd+") {
+        km.cmd.contains(spec.default_key)
+    } else {
+        km.bare.contains(spec.default_key)
+    }
+    if shadowed { "" } else { spec.default_key }
+}
+
+/// Validates a captured `KeyStroke` against reserved Spaceman WM / modal guardrails.
+pub fn KeymapOverrides.validate_stroke(stroke: KeyStroke) -> Result<str, str> {
+    let key = stroke.key
+    if stroke.modifiers.opt {
+        return .Err("Option chords are reserved for Spaceman WM")
+    }
+    if key.is_empty() || key == "Shift" || key == "Control" || key == "Meta" || key == "Alt" || key == "Super" || key == "CapsLock" {
+        return .Err("Press a key (not a lone modifier)")
+    }
+    if stroke.modifiers.cmd {
+        let canonical = KeymapOverrides.normalize_cmd_key(key, stroke.modifiers.shift)
+        if canonical == "cmd+q" {
+            return .Err("Cmd+Q is reserved to quit Slat")
+        }
+        if canonical == "cmd+escape" {
+            return .Err("Cmd+Esc is reserved")
+        }
+        return .Ok(canonical)
+    }
+    if stroke.modifiers.ctrl {
+        return .Err("Ctrl chords are reserved for half-page scrolling")
+    }
+    if key == "Escape" || key == "Tab" {
+        return .Err("Escape and Tab are reserved navigation keys")
+    }
+    .Ok(key.clone())
+}
+
+priv fn map_remove_values(mut m: Map<str, str>, target_val: str) {
+    let drop_keys: Vec<str> = []
+    m.for_each { k, v =>
+        if v == target_val {
+            drop_keys.push(k.clone())
+        }
+    }
+    for k in drop_keys {
+        let _ = m.remove(k)
+    }
+}
+
+/// Assigns `canonical_key` to `action_id`, returning any previously bound action label.
+pub fn KeymapOverrides.set_binding(
+    mut km: KeymapOverrides,
+    action_id: str,
+    canonical_key: str,
+) -> Result<Option<str>, str> {
+    let .Some(spec) = KeymapOverrides.spec_by_id(action_id) else {
+        return .Err("Unknown action identifier")
+    }
+    if canonical_key.is_empty() {
+        return .Err("Key cannot be empty")
+    }
+
+    map_remove_values(mut km.bare, action_id)
+    map_remove_values(mut km.cmd, action_id)
+
+    let replaced_label: Option<str> = .None
+    let prev_opt = if canonical_key.starts_with("cmd+") {
+        km.cmd.remove(canonical_key)
+    } else {
+        km.bare.remove(canonical_key)
+    }
+    if prev_opt is .Some(prev_id) {
+        if prev_id != action_id {
+            if KeymapOverrides.spec_by_id(prev_id) is .Some(ps) {
+                replaced_label = .Some(ps.label)
+            }
+        }
+    }
+
+    if replaced_label.is_none() {
+        let specs = keybinding_specs()
+        for other in specs {
+            if other.id != action_id && !other.default_key.is_empty() && km.effective_key_for(other.id) == canonical_key {
+                replaced_label = .Some(other.label.clone())
+                break
+            }
+        }
+    }
+
+    if canonical_key != spec.default_key {
+        if canonical_key.starts_with("cmd+") {
+            km.cmd.insert(canonical_key.clone(), action_id.clone())
+        } else {
+            km.bare.insert(canonical_key.clone(), action_id.clone())
+        }
+    }
+
+    .Ok(move replaced_label)
+}
+
+pub fn KeymapOverrides.reset_binding(mut km: KeymapOverrides, action_id: str) {
+    map_remove_values(mut km.bare, action_id)
+    map_remove_values(mut km.cmd, action_id)
+    if KeymapOverrides.spec_by_id(action_id) is .Some(spec) {
+        if !spec.default_key.is_empty() {
+            if spec.default_key.starts_with("cmd+") {
+                let _ = km.cmd.remove(spec.default_key)
+            } else {
+                let _ = km.bare.remove(spec.default_key)
+            }
+        }
+    }
+}
+
+pub fn KeymapOverrides.reset_all(mut km: KeymapOverrides) {
+    km.bare = Map.new<str, str>()
+    km.cmd = Map.new<str, str>()
+}
+
+/// User configuration loaded from `~/.config/slat/config.toml`.
+@derive(Eq, Show)
+pub struct Config {
+    pub theme: ThemeMode = .System
+    pub theme_preset: ThemePreset = .Classic
+    pub rail_position: RailPosition = .Top
+    pub sidebar_collapsed: bool = false
+    pub ui_font: UiFont = .OpenMono
+    pub font_size: UiFontSize = .Regular
+    pub accent_color: AccentColor = .Blue
+    pub window_padding: WindowPadding = .None
+    pub slat_gap: SlatGap = .Default
+    pub corner_radius: CornerRadius = .Rounded
+    pub search_engine_url: str = "https://duckduckgo.com/?q={query}"
+    pub default_new_slat_url: str = "https://duckduckgo.com"
+    pub auto_update_filters: bool = false
+    pub auto_check_updates: bool = true
+    pub widevine_cdm_path: Option<str> = .None
+    pub keybindings: KeymapOverrides = KeymapOverrides.new()
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.default_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, ".config/slat/config.toml"))
+}
+
+/// Parses a `Config` from TOML text, filling any omitted fields with defaults.
+pub fn Config.from_toml(raw: str) -> Option<Config> {
+    let doc = try { toml.parse(raw)? } catch { toml.Error { .. } => return .None }
+    let cfg = Config.default()
+
+    if doc.get_str("theme") is .Some(s) {
+        if ThemeMode.from_str(s) is .Some(v) { cfg.theme = v }
+    }
+    if doc.get_str("theme_preset") is .Some(s) {
+        if ThemePreset.parse_cli(s) is .Some(v) { cfg.theme_preset = v }
+    }
+    if doc.get_str("rail_position") is .Some(s) {
+        if RailPosition.parse_cli(s) is .Some(v) { cfg.rail_position = v }
+    }
+    if doc.get_bool("sidebar_collapsed") is .Some(v) { cfg.sidebar_collapsed = v }
+    if doc.get_str("ui_font") is .Some(s) {
+        if UiFont.from_str(s) is .Some(v) { cfg.ui_font = v }
+    }
+    if doc.get_str("font_size") is .Some(s) {
+        if UiFontSize.from_str(s) is .Some(v) { cfg.font_size = v }
+    }
+    if doc.get_str("accent_color") is .Some(s) {
+        if AccentColor.from_str(s) is .Some(v) { cfg.accent_color = v }
+    }
+    if doc.get_str("window_padding") is .Some(s) {
+        if WindowPadding.from_str(s) is .Some(v) { cfg.window_padding = v }
+    }
+    if doc.get_str("slat_gap") is .Some(s) {
+        if SlatGap.from_str(s) is .Some(v) { cfg.slat_gap = v }
+    }
+    if doc.get_str("corner_radius") is .Some(s) {
+        if CornerRadius.from_str(s) is .Some(v) { cfg.corner_radius = v }
+    }
+    if doc.get_str("search_engine_url") is .Some(v) { cfg.search_engine_url = v }
+    if doc.get_str("default_new_slat_url") is .Some(v) { cfg.default_new_slat_url = v }
+    if doc.get_bool("auto_update_filters") is .Some(v) { cfg.auto_update_filters = v }
+    if doc.get_bool("auto_check_updates") is .Some(v) { cfg.auto_check_updates = v }
+    if doc.get_str("widevine_cdm_path") is .Some(v) {
+        if !v.is_empty() { cfg.widevine_cdm_path = .Some(v) }
+    }
+
+    if doc.get("keybindings") is .Some(kb_val) {
+        if kb_val.get("bare") is .Some(bare_val) {
+            if bare_val is .Table(entries) {
+                for entry in entries {
+                    if entry.value is .Str(action_name) {
+                        cfg.keybindings.bare.insert(entry.key.clone(), action_name.clone())
+                    }
+                }
+            }
+        }
+        if kb_val.get("cmd") is .Some(cmd_val) {
+            if cmd_val is .Table(entries) {
+                for entry in entries {
+                    if entry.value is .Str(action_name) {
+                        cfg.keybindings.cmd.insert(entry.key.clone(), action_name.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(move cfg)
+}
+
+priv fn push_toml_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(" = ")
+    toml.write_toml_basic_str(mut out, val)
+    out.push_byte(10u8)
+}
+
+priv fn push_toml_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_str(key)
+    out.push_str(if val { " = true\n" } else { " = false\n" })
+}
+
+/// Serializes `Config` to pretty TOML compatible with Rust `slat-core`.
+pub fn Config.to_toml(config: Config) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    push_toml_kv_str(mut out, "theme", config.theme.as_str())
+    push_toml_kv_str(mut out, "theme_preset", config.theme_preset.as_str())
+    push_toml_kv_str(mut out, "rail_position", config.rail_position.as_str())
+    push_toml_kv_bool(mut out, "sidebar_collapsed", config.sidebar_collapsed)
+    push_toml_kv_str(mut out, "ui_font", config.ui_font.as_str())
+    push_toml_kv_str(mut out, "font_size", config.font_size.as_str())
+    push_toml_kv_str(mut out, "accent_color", config.accent_color.as_str())
+    push_toml_kv_str(mut out, "window_padding", config.window_padding.as_str())
+    push_toml_kv_str(mut out, "slat_gap", config.slat_gap.as_str())
+    push_toml_kv_str(mut out, "corner_radius", config.corner_radius.as_str())
+    push_toml_kv_str(mut out, "search_engine_url", config.search_engine_url)
+    push_toml_kv_str(mut out, "default_new_slat_url", config.default_new_slat_url)
+    push_toml_kv_bool(mut out, "auto_update_filters", config.auto_update_filters)
+    push_toml_kv_bool(mut out, "auto_check_updates", config.auto_check_updates)
+    if config.widevine_cdm_path is .Some(p) {
+        push_toml_kv_str(mut out, "widevine_cdm_path", p)
+    }
+
+    if config.keybindings.bare.len() > 0u64 {
+        out.push_str("\n[keybindings.bare]\n")
+        config.keybindings.bare.for_each { k, v =>
+            toml.write_toml_key_seg(mut out, k)
+            out.push_str(" = ")
+            toml.write_toml_basic_str(mut out, v)
+            out.push_byte(10u8)
+        }
+    }
+    if config.keybindings.cmd.len() > 0u64 {
+        out.push_str("\n[keybindings.cmd]\n")
+        config.keybindings.cmd.for_each { k, v =>
+            toml.write_toml_key_seg(mut out, k)
+            out.push_str(" = ")
+            toml.write_toml_basic_str(mut out, v)
+            out.push_byte(10u8)
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Loads TOML config from `path`, returning `Config.default()` if missing or invalid.
+pub fn Config.load_or_default(path: str) -> Config needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return Config.default() }
+    Config.from_toml(raw) ?? Config.default()
+}
+
+/// Serializes `Config` to pretty TOML and writes it to `path`.
+pub fn Config.save(config: Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt = try { Option.Some(std.path.parent(path)?) } catch { std.NotFound { .. } => Option<str>.None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let body = config.to_toml()
+    let tmp_path = "${path}.tmp"
+    std.sys.write_text(tmp_path, body)?
+    std.sys.Fs.rename(tmp_path, path)?
+}

@@ -1,0 +1,273 @@
+namespace slat_core
+
+/// Home-row hint alphabet used for prefix-free hint labels.
+pub const HINT_ALPHABET: str = "sadfjklewcmpgh"
+
+/// Target DOM geometry reported by the isolated-world script in `slat-engine`.
+@derive(Eq, Show, std.Json)
+pub struct HintTarget {
+    pub id: u64
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub tag: str
+}
+
+/// Pair of a target element and its assigned prefix-free hint label.
+@derive(Eq, Show)
+pub struct HintEntry {
+    pub target: HintTarget
+    pub label: str
+}
+
+/// Outcome of feeding a character into `HintSession`.
+@derive(Eq, Show)
+pub enum HintStep {
+    Pending,
+    Matched(HintTarget),
+    NoMatch,
+}
+
+priv fn hint_alphabet_contains(b: u8) -> bool {
+    let ab: [u8] = HINT_ALPHABET
+    for c in ab {
+        if c == b {
+            return true
+        }
+    }
+    false
+}
+
+/// Generates `count` unique, strictly prefix-free labels using `HINT_ALPHABET`.
+pub fn generate_hint_labels(count: u64) -> Vec<str> {
+    if count == 0u64 {
+        return []
+    }
+    let alphabet: [u8] = HINT_ALPHABET
+    let alpha_len = alphabet.len()
+    if count <= alpha_len {
+        let out = Vec.with_capacity<str>(count)
+        for i in 0..count {
+            let b = std.bytes.Bytes.with_capacity(1u64)
+            b.push_byte(alphabet[i])
+            out.push(b.to_str() ?? "")
+        }
+        return move out
+    }
+
+    // Ring/cursor queue over Vec<str> to avoid O(n) front removals.
+    let leaves = Vec.with_capacity<str>(count + alpha_len * 2u64)
+    for i in 0..alpha_len {
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(alphabet[i])
+        leaves.push(b.to_str() ?? "")
+    }
+    let head: u64 = 0u64
+    while leaves.len() - head < count {
+        let prefix = leaves[head].clone()
+        head = head + 1u64
+        let next_cap = prefix.len() + 1u64
+        for i in 0..alpha_len {
+            let buf = std.bytes.Bytes.with_capacity(next_cap)
+            buf.push_str(prefix)
+            buf.push_byte(alphabet[i])
+            leaves.push(buf.to_str() ?? "")
+        }
+    }
+
+    let out = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        out.push(leaves[head + i].clone())
+    }
+    move out
+}
+
+priv fn str_pop_ascii(s: str) -> (str, bool) {
+    if s.is_empty() {
+        return (s.clone(), false)
+    }
+    let b: [u8] = s
+    let trimmed = std.text.from_utf8_slice(b[0u64..(b.len() - 1u64)]) ?? ""
+    (move trimmed, true)
+}
+
+/// Incremental Hint mode matching session.
+@derive(Eq, Show)
+pub struct HintSession {
+    pub new_slat: bool
+    pub entries: Vec<HintEntry>
+    pub typed: str = ""
+}
+
+pub fn HintSession.new(move targets: Vec<HintTarget>, new_slat: bool) -> HintSession {
+    let labels = generate_hint_labels(targets.len())
+    let entries = Vec.with_capacity<HintEntry>(targets.len())
+    let i: u64 = 0u64
+    for target in move targets {
+        entries.push(HintEntry {
+            target: move target,
+            label: labels[i].clone(),
+        })
+        i = i + 1u64
+    }
+    HintSession {
+        new_slat,
+        entries: move entries,
+        typed: "",
+    }
+}
+
+/// Appends an ASCII character byte to the typed prefix and checks for an exact match.
+pub fn HintSession.push_byte(mut s: HintSession, ch: u8) -> HintStep {
+    let lower = ascii_lower_byte(ch)
+    if !hint_alphabet_contains(lower) {
+        return .Pending
+    }
+    let buf = std.bytes.Bytes.with_capacity(s.typed.len() + 1u64)
+    buf.push_str(s.typed)
+    buf.push_byte(lower)
+    let next_typed = buf.to_str() ?? s.typed.clone()
+
+    let match_count: u64 = 0u64
+    let first_idx: u64 = 0u64
+    for i in 0..s.entries.len() {
+        if s.entries[i].label.starts_with(next_typed) {
+            match_count = match_count + 1u64
+            if match_count == 1u64 {
+                first_idx = i
+            } else {
+                break
+            }
+        }
+    }
+
+    if match_count == 0u64 {
+        return .NoMatch
+    }
+    s.typed = move next_typed
+    if match_count == 1u64 && s.entries[first_idx].label == s.typed {
+        return .Matched(s.entries[first_idx].target.clone())
+    }
+    .Pending
+}
+
+pub fn HintSession.backspace(mut s: HintSession) -> bool {
+    let (next_typed, removed) = str_pop_ascii(s.typed)
+    s.typed = move next_typed
+    removed
+}
+
+/// Returns indices of currently matching entries alongside the matched prefix length.
+pub fn HintSession.visible_indices(s: HintSession) -> Vec<(u64, u64)> {
+    let plen = s.typed.len()
+    let out: Vec<(u64, u64)> = []
+    for i in 0..s.entries.len() {
+        if s.entries[i].label.starts_with(s.typed) {
+            out.push((i, plen))
+        }
+    }
+    move out
+}
+
+/// Pair of a Slat ID and its assigned prefix-free hint label for Space Overview.
+@derive(Eq, Show)
+pub struct OverviewHintEntry {
+    pub slat_id: SlatId
+    pub label: str
+}
+
+/// Outcome of feeding a character into `OverviewHintSession`.
+@derive(Copy, Eq, Show)
+pub enum OverviewHintStep {
+    Pending,
+    Matched(SlatId),
+    NoMatch,
+}
+
+/// Incremental Slat-keyed Hint matching session used inside Space Overview.
+@derive(Eq, Show)
+pub struct OverviewHintSession {
+    pub entries: Vec<OverviewHintEntry> = []
+    pub typed: str = ""
+}
+
+pub fn OverviewHintSession.new(slat_ids: [SlatId]) -> OverviewHintSession {
+    let labels = generate_hint_labels(slat_ids.len())
+    let entries = Vec.with_capacity<OverviewHintEntry>(slat_ids.len())
+    for i in 0..slat_ids.len() {
+        entries.push(OverviewHintEntry {
+            slat_id: slat_ids[i],
+            label: labels[i].clone(),
+        })
+    }
+    OverviewHintSession {
+        entries: move entries,
+        typed: "",
+    }
+}
+
+pub fn OverviewHintSession.push_byte(mut s: OverviewHintSession, ch: u8) -> OverviewHintStep {
+    let lower = ascii_lower_byte(ch)
+    if !hint_alphabet_contains(lower) {
+        return .Pending
+    }
+    let buf = std.bytes.Bytes.with_capacity(s.typed.len() + 1u64)
+    buf.push_str(s.typed)
+    buf.push_byte(lower)
+    let next_typed = buf.to_str() ?? s.typed.clone()
+
+    let match_count: u64 = 0u64
+    let first_idx: u64 = 0u64
+    for i in 0..s.entries.len() {
+        if s.entries[i].label.starts_with(next_typed) {
+            match_count = match_count + 1u64
+            if match_count == 1u64 {
+                first_idx = i
+            } else {
+                break
+            }
+        }
+    }
+
+    if match_count == 0u64 {
+        return .NoMatch
+    }
+    s.typed = move next_typed
+    if match_count == 1u64 && s.entries[first_idx].label == s.typed {
+        return .Matched(s.entries[first_idx].slat_id)
+    }
+    .Pending
+}
+
+pub fn OverviewHintSession.backspace(mut s: OverviewHintSession) -> bool {
+    let (next_typed, removed) = str_pop_ascii(s.typed)
+    s.typed = move next_typed
+    removed
+}
+
+pub fn OverviewHintSession.clear_typed(mut s: OverviewHintSession) {
+    s.typed = ""
+}
+
+/// Returns `(label, matches_current_prefix, matched_prefix_len)` for `slat_id`.
+pub fn OverviewHintSession.entry_for(s: OverviewHintSession, slat_id: SlatId) -> Option<(str, bool, u64)> {
+    for e in s.entries {
+        if e.slat_id == slat_id {
+            let matches = e.label.starts_with(s.typed)
+            let matched_len = if matches { s.typed.len() } else { 0u64 }
+            return .Some((e.label.clone(), matches, matched_len))
+        }
+    }
+    .None
+}
+
+/// O(1) indexed lookup when `entries` aligns with `space.slats`, falling back to `entry_for`.
+pub fn OverviewHintSession.entry_at(s: OverviewHintSession, index: u64, slat_id: SlatId) -> Option<(str, bool, u64)> {
+    if index < s.entries.len() && s.entries[index].slat_id == slat_id {
+        let matches = s.entries[index].label.starts_with(s.typed)
+        let matched_len = if matches { s.typed.len() } else { 0u64 }
+        return .Some((s.entries[index].label.clone(), matches, matched_len))
+    }
+    s.entry_for(slat_id)
+}

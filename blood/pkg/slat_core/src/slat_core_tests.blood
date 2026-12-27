@@ -1,0 +1,479 @@
+namespace slat_core
+
+// --- Model tests ---
+
+test "closed slat ring buffer caps at 25 and reopens LIFO" {
+    let ws = WorkspaceState.new_with_initial_slat("https://0.example")
+    for i in 1u64..=30u64 {
+        let id = ws.open_slat_adjacent(.None, "https://${i}.example", true)
+        let _ = ws.close_slat(id)
+    }
+    assert ws.closed_slats.len() == CLOSED_SLAT_CAP
+    assert ws.closed_slats[0u64].url == "https://6.example"
+    assert ws.closed_slats[CLOSED_SLAT_CAP - 1u64].url == "https://30.example"
+
+    let .Some((_sp, reopened)) = ws.reopen_closed_slat() else { assert false; return }
+    let .Some((si, li)) = ws.find_slat(reopened) else { assert false; return }
+    assert ws.spaces[si].slats[li].url == "https://30.example"
+    assert ws.closed_slats.len() == CLOSED_SLAT_CAP - 1u64
+}
+
+test "space CRUD and slat move across spaces" {
+    let ws = WorkspaceState.new_with_initial_slat("https://a.example")
+    let s1 = ws.active_space
+    let slat_a = ws.spaces[0u64].slats[0u64].id
+    assert !ws.delete_space(s1)
+
+    let s2 = ws.create_space("Research")
+    assert ws.active_space == s2
+    assert ws.rename_space(s2, "Deep Research")
+    let .Some(s2_idx) = ws.space_index(s2) else { assert false; return }
+    assert ws.spaces[s2_idx].name == "Deep Research"
+
+    assert ws.move_slat_to_space(slat_a, s2)
+    let .Some(s1_idx) = ws.space_index(s1) else { assert false; return }
+    assert ws.spaces[s1_idx].slats.is_empty()
+    assert ws.spaces[s2_idx].slats.len() == 1u64
+    assert ws.spaces[s2_idx].focused_slat == .Some(slat_a)
+
+    assert ws.delete_space(s2)
+    assert ws.active_space == s1
+}
+
+test "space container normalization and state switch" {
+    assert SpaceContainer.normalize_id("Work") == .Some("work")
+    assert SpaceContainer.normalize_id("  Dev / Labs_2 ") == .Some("dev-labs_2")
+    assert SpaceContainer.normalize_id("shared") == .None
+    assert SpaceContainer.normalize_id("...///") == .None
+
+    let ws = WorkspaceState.new_with_initial_slat("https://a.example")
+    let s1 = ws.active_space
+    assert ws.active_space_view().container == .Shared
+    assert ws.set_space_container(s1, .Isolated("work"))
+    assert !ws.set_space_container(s1, .Isolated("work"))
+    assert ws.active_space_view().container.isolated_id() == .Some("work")
+    assert ws.set_space_container(s1, .Shared)
+    assert ws.active_space_view().container.isolated_id() == .None
+}
+
+test "space reorder clamps bounds" {
+    let ws = WorkspaceState.new_with_initial_slat("https://a.example")
+    let s1 = ws.active_space
+    assert ws.move_space_delta(s1, -1i32) == .Some(0u64)
+
+    let s2 = ws.create_space("Dev")
+    let s3 = ws.create_space("Docs")
+    assert ws.spaces[0u64].id == s1 && ws.spaces[1u64].id == s2 && ws.spaces[2u64].id == s3
+
+    assert ws.move_space_delta(s3, -1i32) == .Some(1u64)
+    assert ws.move_space_delta(s3, -1i32) == .Some(0u64)
+    assert ws.move_space_delta(s3, -5i32) == .Some(0u64)
+    assert ws.spaces[0u64].id == s3 && ws.spaces[1u64].id == s1 && ws.spaces[2u64].id == s2
+
+    assert ws.move_space_delta(s3, 2i32) == .Some(2u64)
+    assert ws.move_space_delta(s3, 5i32) == .Some(2u64)
+    assert ws.spaces[0u64].id == s1 && ws.spaces[1u64].id == s2 && ws.spaces[2u64].id == s3
+    assert ws.move_space_delta(SpaceId.new(999u64), 1i32) == .None
+}
+
+// --- Layout tests & PBT ---
+
+priv fn make_test_space(presets: [WidthPreset], focused_idx: u64, scroll_x: f32, tile_start: u64) -> SpaceState {
+    let space = SpaceState.new(SpaceId.new(1u64), "Test")
+    for i in 0..presets.len() {
+        let slat = SlatState.new(SlatId.new(i + 1u64), "https://${i}.example")
+        slat.width_preset = presets[i]
+        space.slats.push(move slat)
+    }
+    if !space.slats.is_empty() {
+        let last = space.slats.len() - 1u64
+        let fi = if focused_idx > last { last } else { focused_idx }
+        space.focused_slat = .Some(space.slats[fi].id)
+    }
+    space.strip_scroll_x = scroll_x
+    space.tile_window_start = tile_start
+    move space
+}
+
+priv fn rects_overlap(a: SlatRect, b: SlatRect) -> bool {
+    let eps = 0.001f32
+    a.x + eps < b.x + b.width
+        && b.x + eps < a.x + a.width
+        && a.y + eps < b.y + b.height
+        && b.y + eps < a.y + a.height
+}
+
+priv fn overview_overlap(a: OverviewCardRect, b: OverviewCardRect) -> bool {
+    let eps = 0.001f32
+    a.x + eps < b.x + b.width
+        && b.x + eps < a.x + a.width
+        && a.y + eps < b.y + b.height
+        && b.y + eps < a.y + a.height
+}
+
+test "strip layout and scroll framing property" (seed: u64, mut random: std.Tape) {
+    let count = 1u64 + random.pick(12u64)
+    let presets: Vec<WidthPreset> = []
+    for _i in 0..count {
+        let k = random.pick(3u64)
+        let p: WidthPreset = if k == 0u64 { .Half } else if k == 1u64 { .ThreeQuarter } else { .Full }
+        presets.push(p)
+    }
+    let focus_idx = random.pick(count)
+    let vw = (400u64 + random.pick(2000u64)).to_f32()
+    let vh = (300u64 + random.pick(1300u64)).to_f32()
+    let gap = random.pick(25u64).to_f32()
+    let initial_scroll = random.pick(4000u64).to_f32()
+
+    let space = make_test_space(presets.view_of(), focus_idx, initial_scroll, 0u64)
+    let target_scroll = ensure_focused_visible(space, vw, gap)
+    space.strip_scroll_x = target_scroll
+
+    let layout = compute_strip_layout(space, vw, vh, gap)
+    assert layout.scroll_x >= 0.0f32 && layout.scroll_x <= layout.max_scroll_x + 0.01f32
+    let found_focused = false
+    for r in layout.rects {
+        if r.focused {
+            found_focused = true
+            assert r.visible
+            assert r.x >= -0.02f32
+            assert r.x + r.width <= vw + 0.02f32
+        }
+    }
+    assert found_focused
+}
+
+test "tile layout invariants property" (seed: u64, mut random: std.Tape) {
+    let count = 1u64 + random.pick(10u64)
+    let presets = Vec.filled<WidthPreset>(count, .ThreeQuarter)
+    let focus_idx = random.pick(count)
+    let tile_start = random.pick(10u64)
+    let vw = (320u64 + random.pick(2080u64)).to_f32()
+    let vh = (240u64 + random.pick(1360u64)).to_f32()
+    let gap = random.pick(21u64).to_f32()
+
+    let space = make_test_space(presets.view_of(), focus_idx, 0.0f32, tile_start)
+    let layout = compute_tile_layout(space, vw, vh, gap)
+
+    let visible: Vec<SlatRect> = []
+    let focused_vis = false
+    for r in layout.rects {
+        if r.visible {
+            if r.focused { focused_vis = true }
+            assert r.x >= -0.01f32 && r.y >= -0.01f32
+            assert r.width > 0.0f32 && r.height > 0.0f32
+            assert r.x + r.width <= vw + 0.01f32
+            assert r.y + r.height <= vh + 0.01f32
+            visible.push(r)
+        }
+    }
+    let expected_vis = if count < 4u64 { count } else { 4u64 }
+    assert visible.len() == expected_vis
+    assert focused_vis
+    for i in 0..visible.len() {
+        for j in (i + 1u64)..visible.len() {
+            assert !rects_overlap(visible[i], visible[j])
+        }
+    }
+}
+
+test "tile pagination pill for more than four slats" {
+    let presets = Vec.filled<WidthPreset>(7u64, .Half)
+    let space = make_test_space(presets.view_of(), 3u64, 0.0f32, 1u64)
+    let layout = compute_tile_layout(space, 1200.0f32, 800.0f32, 8.0f32)
+    assert layout.pagination.pill_text() == .Some("2–5 of 7")
+}
+
+test "overview layout invariants property" (seed: u64, mut random: std.Tape) {
+    let count = 1u64 + random.pick(24u64)
+    let presets = Vec.filled<WidthPreset>(count, .ThreeQuarter)
+    let focus_idx = random.pick(count)
+    let vw = (260u64 + random.pick(2140u64)).to_f32()
+    let vh = (220u64 + random.pick(1380u64)).to_f32()
+    let gap = random.pick(28u64).to_f32()
+
+    let space = make_test_space(presets.view_of(), focus_idx, 0.0f32, 0u64)
+    let layout = compute_overview_layout(space, vw, vh, gap)
+    assert layout.cards.len() == count
+    assert layout.cols >= 1u64 && layout.rows >= 1u64
+    for i in 0..layout.cards.len() {
+        let c = layout.cards[i]
+        assert c.slat_id == space.slats[i].id
+        assert c.x >= -0.01f32 && c.x + c.width <= vw + 0.02f32
+        assert c.y >= -0.01f32 && c.y + c.height <= layout.content_height + 0.02f32
+        for j in (i + 1u64)..layout.cards.len() {
+            assert !overview_overlap(c, layout.cards[j])
+        }
+    }
+}
+
+// --- Hints tests & PBT ---
+
+test "hint labels are unique and prefix-free property" (seed: u64, mut random: std.Tape) {
+    let count = 1u64 + random.pick(120u64)
+    let labels = generate_hint_labels(count)
+    assert labels.len() == count
+    let uniq = Set.new<str>()
+    for lbl in labels {
+        assert uniq.insert(lbl.clone())
+    }
+    for i in 0..labels.len() {
+        for j in 0..labels.len() {
+            if i != j {
+                assert !labels[j].starts_with(labels[i])
+            }
+        }
+    }
+}
+
+test "hint session filters, backspaces, and matches" {
+    let targets: Vec<HintTarget> = []
+    for id in 1u64..=20u64 {
+        targets.push(HintTarget {
+            id,
+            x: id.to_f32() * 10.0f32,
+            y: 20.0f32,
+            width: 40.0f32,
+            height: 16.0f32,
+            tag: "a",
+        })
+    }
+    let session = HintSession.new(move targets, true)
+    assert session.visible_indices().len() == 20u64
+    let target_label = session.entries[15u64].label.clone()
+    let expected_id = session.entries[15u64].target.id
+
+    let lb: [u8] = target_label
+    assert session.push_byte(lb[0u64]) == .Pending
+    assert !session.visible_indices().is_empty()
+    assert session.backspace()
+    assert session.visible_indices().len() == 20u64
+
+    let step = HintStep.Pending
+    for b in lb {
+        step = session.push_byte(b)
+    }
+    if step is .Matched(t) {
+        assert t.id == expected_id
+    } else {
+        assert false
+    }
+}
+
+test "overview hint session single and multi char" {
+    let ids: Vec<SlatId> = []
+    for i in 1u64..=20u64 {
+        ids.push(SlatId.new(i))
+    }
+    let s20 = OverviewHintSession.new(ids.view_of())
+    let .Some((lbl, _, _)) = s20.entry_for(SlatId.new(18u64)) else { assert false; return }
+    assert lbl.len() >= 2u64
+    let lb: [u8] = lbl
+    assert s20.push_byte(lb[0u64]) == .Pending
+    assert s20.backspace()
+    assert s20.typed.is_empty()
+    let res = OverviewHintStep.Pending
+    for b in lb {
+        res = s20.push_byte(b)
+    }
+    assert res == .Matched(SlatId.new(18u64))
+}
+
+// --- Keymap & Config tests ---
+
+test "key router Spaceman WM and precedence invariants" {
+    let router = KeyRouter.default()
+    let opt_stroke = KeyStroke { key: "1", modifiers: Modifiers { opt: true, shift: true } }
+    assert router.route(.Normal, false, opt_stroke) == .ForwardToPage
+    assert router.route(.Overview, false, opt_stroke) == .ForwardToPage
+    assert router.route(.Normal, false, KeyStroke.cmd("l")) == .Action(.OpenOmnibar)
+    assert router.route(.PassThrough, false, KeyStroke.cmd("l")) == .Action(.OpenOmnibar)
+    assert router.route(.PassThrough, false, KeyStroke.bare("j")) == .ForwardToPage
+    assert router.route(.PassThrough, false, KeyStroke.bare("Escape")) == .Action(.ExitToNormal)
+    assert router.route(.WebInput, true, KeyStroke.bare("Escape")) == .Action(.BlurPageInput)
+    assert router.route(.Normal, false, KeyStroke.bare("g")) == .PendingChord
+    assert router.route(.Normal, false, KeyStroke.bare("g")) == .Action(.ScrollTop)
+    assert router.route(.Normal, false, KeyStroke.bare("y")) == .PendingChord
+    assert router.route(.Normal, false, KeyStroke.bare("y")) == .Action(.CopyUrl)
+    assert router.route(.Help, false, KeyStroke.bare("?")) == .Action(.ToggleHelp)
+    assert router.route(.Settings, false, KeyStroke.cmd(",")) == .Action(.ToggleSettings)
+}
+
+test "keymap overrides validate Spaceman guard, conflicts, and rebinding" {
+    let opt_res = KeymapOverrides.validate_stroke(KeyStroke { key: "h", modifiers: Modifiers { opt: true } })
+    assert opt_res.is_err()
+    assert KeymapOverrides.validate_stroke(KeyStroke.cmd("q")).is_err()
+    assert KeymapOverrides.validate_stroke(KeyStroke.bare("Escape")).is_err()
+    assert KeymapOverrides.validate_stroke(KeyStroke.cmd_shift("r")) == .Ok("cmd+shift+r")
+
+    let km = KeymapOverrides.new()
+    assert km.effective_key_for("reload") == "cmd+r"
+    let r1 = km.set_binding("reload", "cmd+shift+r")
+    assert r1 == .Ok(.None)
+    assert km.effective_key_for("reload") == "cmd+shift+r"
+
+    let r2 = km.set_binding("toggle_shield", "o")
+    assert r2 == .Ok(.Some("Open Omnibar (current Slat)"))
+    assert km.effective_key_for("toggle_shield") == "o"
+    assert km.effective_key_for("open_omnibar") == ""
+
+    let router = KeyRouter.new(km.clone())
+    assert router.route(.Normal, false, KeyStroke.cmd("r")) == .ForwardToPage
+    assert router.route(.Normal, false, KeyStroke.cmd_shift("r")) == .Action(.Reload)
+    assert router.route(.Normal, false, KeyStroke.bare("o")) == .Action(.ToggleShield)
+
+    km.reset_all()
+    assert km.effective_key_for("reload") == "cmd+r"
+}
+
+test "config TOML parse partial and full save/load round-trip" {
+    let raw = "theme = \"dark\"\nauto_update_filters = false\n\n[keybindings.bare]\n\"s\" = \"toggle_shield\"\n"
+    let .Some(cfg) = Config.from_toml(raw) else { assert false; return }
+    assert cfg.theme == .Dark
+    assert cfg.theme_preset == .Classic
+    assert cfg.auto_check_updates
+    assert cfg.keybindings.lookup_bare("s") == .Some(.ToggleShield)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-cfg-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = std.path.join(tmp.path(), "slat/config.toml")
+        let full = Config {
+            theme: .Dark,
+            theme_preset: .SpatialAurora,
+            rail_position: .Left,
+            sidebar_collapsed: true,
+            ui_font: .PaperMono,
+            font_size: .Large,
+            accent_color: .Emerald,
+            window_padding: .Cozy,
+            slat_gap: .Wide,
+            corner_radius: .Soft,
+            search_engine_url: "https://kagi.com/search?q={query}",
+            default_new_slat_url: "about:blank",
+            auto_update_filters: true,
+            auto_check_updates: false,
+            widevine_cdm_path: .Some("/opt/widevine/WidevineCdm"),
+        }
+        full.keybindings.bare.insert("S", "toggle_settings")
+        full.keybindings.cmd.insert("cmd+shift+r", "reload")
+        full.save(path)?
+        let loaded = Config.load_or_default(path)
+        assert loaded == full
+    }
+}
+
+// --- Store tests (SQLite WAL + FTS5) ---
+
+test "omnibar url resolver handles commands, local hosts, domains, and queries" {
+    let tmpl = "https://duckduckgo.com/?q={query}"
+    assert resolve_omnibar_input(":space new Dev", tmpl) == .Command { name: "space", args: "new Dev" }
+    assert resolve_omnibar_input("localhost:3000/app", tmpl) == .Navigate("http://localhost:3000/app")
+    assert resolve_omnibar_input("example.com/docs", tmpl) == .Navigate("https://example.com/docs")
+    assert resolve_omnibar_input("rust edition 2024", tmpl) == .Navigate("https://duckduckgo.com/?q=rust+edition+2024")
+}
+
+test "sqlite store workspace round-trip, site prefs, and FTS5 frecency" {
+    provide { std.sys.Host, SlatSqliteSys } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-db-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_path = std.path.join(tmp.path(), "slat.db")
+
+        let ws = WorkspaceState.new_with_initial_slat("https://rust-lang.org")
+        let s2 = ws.create_space("Work")
+        let _ = ws.set_space_container(s2, .Isolated("work"))
+        let _ = ws.toggle_layout_mode()
+        let slat_b = ws.open_slat_adjacent(.Some(s2), "https://github.com/anomalyco/blood", true)
+        if ws.find_slat(slat_b) is .Some((si, li)) {
+            ws.spaces[si].slats[li].width_preset = .Full
+            ws.spaces[si].slats[li].title = "Blood Lang"
+        }
+
+        let store = Store.open(db_path)?
+        store.save_workspace(ws)?
+        store.set_site_pref("github.com", SitePref { zoom_level: 1.5, shield_enabled: false })?
+        let now: i64 = 1766000000i64
+        store.record_visit("https://old.example.com", "Rust Old Docs", now - 86400i64 * 30i64)?
+        for _i in 0..5 {
+            store.record_visit("https://doc.rust-lang.org", "Rust Book", now)?
+        }
+        let hits = store.search_history("rust", now, 10u64)?
+        assert hits.len() == 2u64
+        assert hits[0u64].url == "https://doc.rust-lang.org"
+        store.close()
+
+        let store2 = Store.open(db_path)?
+        let .Some(restored) = store2.load_workspace()? else { store2.close(); assert false; return }
+        assert restored.spaces.len() == 2u64
+        assert restored.active_space == s2
+        let .Some(s2i) = restored.space_index(s2) else { assert false; return }
+        assert restored.spaces[s2i].container == .Isolated("work")
+        assert restored.spaces[s2i].layout_mode == .Tile
+        let .Some((bsi, bli)) = restored.find_slat(slat_b) else { assert false; return }
+        assert restored.spaces[bsi].slats[bli].width_preset == .Full
+        assert restored.spaces[bsi].slats[bli].title == "Blood Lang"
+
+        let pref = store2.get_site_pref("github.com")?
+        assert !pref.shield_enabled
+        assert pref.zoom_level > 1.49 && pref.zoom_level < 1.51
+        store2.close()
+    }
+}
+
+test "sqlite bookmarks CRUD, FTS5 search, HTML round-trip, and downloads" {
+    provide { SlatSqliteSys } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+
+        let b1 = store.upsert_bookmark("Rust Lang", "https://www.rust-lang.org", "Dev", .None, 100i64)?
+        let b2 = store.upsert_bookmark("Blood & Rune Guide", "https://github.com/anomalyco/blood", "", .Some(SpaceId.new(2u64)), 200i64)?
+        assert b1.id != b2.id
+        assert store.is_bookmarked("https://www.rust-lang.org")?
+        assert store.list_bookmarks(50u64)?.len() == 2u64
+
+        let hits = store.search_bookmarks("blood", 20u64)?
+        assert hits.len() == 1u64
+        assert hits[0u64].title == "Blood & Rune Guide"
+
+        let html = store.export_bookmarks_html()?
+        assert html.contains("<H3>Dev</H3>")
+        assert html.contains("Blood &amp; Rune Guide")
+
+        let imp = Store.open_in_memory()?
+        defer imp.close()
+        let count = imp.import_bookmarks_html(html, 500i64)?
+        assert count == 2u64
+        let dev_hits = imp.search_bookmarks("Dev", 20u64)?
+        assert dev_hits.len() == 1u64
+        assert dev_hits[0u64].folder == "Dev"
+        assert imp.remove_bookmark_by_url("https://www.rust-lang.org")?
+        assert !imp.is_bookmarked("https://www.rust-lang.org")?
+
+        store.upsert_download(DownloadRecord {
+            download_id: 1u64,
+            filename: "iso.tar.zst",
+            url: "https://example.org/iso.tar.zst",
+            path: .None,
+            received_bytes: 512u64,
+            total_bytes: .Some(4096u64),
+            status: .InProgress,
+            error: .None,
+            started_at_epoch: 100i64,
+        })?
+        store.upsert_download(DownloadRecord {
+            download_id: 2u64,
+            filename: "notes.pdf",
+            url: "https://example.org/notes.pdf",
+            path: .Some("/tmp/notes.pdf"),
+            received_bytes: 2048u64,
+            total_bytes: .Some(2048u64),
+            status: .Completed,
+            error: .None,
+            started_at_epoch: 200i64,
+        })?
+        assert store.list_downloads(50u64)?.len() == 2u64
+        assert store.clear_completed_downloads()? == 1u64
+        assert store.delete_download(1u64)?
+        assert store.list_downloads(50u64)?.is_empty()
+    }
+}

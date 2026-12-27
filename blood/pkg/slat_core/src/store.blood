@@ -1,0 +1,1139 @@
+namespace slat_core
+
+/// Thin C23 FFI bridge to macOS `/usr/lib/libsqlite3` (WAL + FTS5).
+pub extern service SlatSqliteSys {
+    fn open(path: [u8], @ptr mut out_rc: [i32]) -> u64 = "slat_sqlite_open"
+    fn close(db: u64) -> i32 = "slat_sqlite_close"
+    fn exec(db: u64, sql: [u8]) -> i32 = "slat_sqlite_exec"
+    fn prepare(db: u64, sql: [u8], @ptr mut out_rc: [i32]) -> u64 = "slat_sqlite_prepare"
+    fn finalize(stmt: u64) -> i32 = "slat_sqlite_finalize"
+    fn reset(stmt: u64) -> i32 = "slat_sqlite_reset"
+    fn clear_bindings(stmt: u64) -> i32 = "slat_sqlite_clear_bindings"
+    fn bind_i64(stmt: u64, idx: i32, val: i64) -> i32 = "slat_sqlite_bind_i64"
+    fn bind_f64(stmt: u64, idx: i32, val: f64) -> i32 = "slat_sqlite_bind_f64"
+    fn bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 = "slat_sqlite_bind_text"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "slat_sqlite_bind_null"
+    fn step(stmt: u64) -> i32 = "slat_sqlite_step"
+    fn col_is_null(stmt: u64, col: i32) -> i32 = "slat_sqlite_column_is_null"
+    fn col_i64(stmt: u64, col: i32) -> i64 = "slat_sqlite_column_i64"
+    fn col_f64(stmt: u64, col: i32) -> f64 = "slat_sqlite_column_f64"
+    fn col_text_len(stmt: u64, col: i32) -> u64 = "slat_sqlite_column_text_len"
+    fn col_text_copy(stmt: u64, col: i32, mut out_buf: [u8]) -> u64 = "slat_sqlite_column_text_copy"
+    fn changes(db: u64) -> i32 = "slat_sqlite_changes"
+    fn errmsg(db: u64, mut out_buf: [u8]) -> u64 = "slat_sqlite_errmsg"
+}
+
+priv const SQLITE_OK: i32 = 0i32
+priv const SQLITE_ROW: i32 = 100i32
+priv const SQLITE_DONE: i32 = 101i32
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Sqlite { code: i32, message: str },
+    Io { message: str },
+}
+
+/// Per-origin user preferences persisted in SQLite.
+@derive(Copy, Eq, Show)
+pub struct SitePref {
+    pub zoom_level: f64 = 0.0
+    pub shield_enabled: bool = true
+}
+
+/// Status of a persisted or active file download.
+@derive(Copy, Eq, Hash, Show)
+pub enum DownloadStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+pub fn DownloadStatus.as_str(s: DownloadStatus) -> str {
+    match s {
+        .InProgress => "in_progress",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Canceled => "canceled",
+    }
+}
+
+pub fn DownloadStatus.from_db(s: str) -> DownloadStatus {
+    if s == "completed" { return .Completed }
+    if s == "failed" { return .Failed }
+    if s == "canceled" { return .Canceled }
+    .InProgress
+}
+
+/// Persisted download record stored in SQLite (`downloads` table).
+@derive(Eq, Show)
+pub struct DownloadRecord {
+    pub download_id: u64
+    pub filename: str
+    pub url: str
+    pub path: Option<str>
+    pub received_bytes: u64
+    pub total_bytes: Option<u64>
+    pub status: DownloadStatus
+    pub error: Option<str>
+    pub started_at_epoch: i64
+}
+
+/// History search hit ranked by FTS5 match + frecency.
+@derive(Eq, Show)
+pub struct HistoryHit {
+    pub url: str
+    pub title: str
+    pub visit_count: i64
+    pub last_visit_epoch: i64
+    pub frecency: f64
+}
+
+/// Persisted bookmark stored in SQLite (`bookmarks` + `bookmarks_fts` tables).
+@derive(Eq, Show)
+pub struct BookmarkRecord {
+    pub id: i64
+    pub title: str
+    pub url: str
+    pub folder: str
+    pub space_id: Option<SpaceId>
+    pub created_at: i64
+}
+
+/// Parsed Omnibar input classification.
+@derive(Eq, Show)
+pub enum ResolvedInput {
+    Command { name: str, args: str },
+    Navigate(str),
+}
+
+priv fn form_url_encode(input: str) -> str {
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    let hex: [u8] = "0123456789ABCDEF"
+    for b in bytes {
+        if is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 42u8 {
+            out.push_byte(b)
+        } else if b == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_valid_nav_scheme(s: str) -> bool {
+    let lower = to_ascii_lower(s)
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("about:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+}
+
+priv fn has_any_whitespace(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if is_ascii_ws(b) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves Omnibar text into either a `:command` or a navigable URL / search query.
+pub fn resolve_omnibar_input(input: str, search_engine_template: str) -> ResolvedInput {
+    let trimmed = input.trim()
+    if trimmed.starts_with(":") {
+        let tb: [u8] = trimmed
+        let body = (std.text.from_utf8_slice(tb[1u64..tb.len()]) ?? "").trim()
+        let bb: [u8] = body
+        let split_at = bb.len()
+        for i in 0..bb.len() {
+            if is_ascii_ws(bb[i]) {
+                split_at = i
+                break
+            }
+        }
+        let name = to_ascii_lower(std.text.from_utf8_slice(bb[0u64..split_at]) ?? "")
+        let args = if split_at < bb.len() {
+            (std.text.from_utf8_slice(bb[split_at..bb.len()]) ?? "").trim()
+        } else {
+            ""
+        }
+        return .Command { name, args }
+    }
+
+    if trimmed.is_empty() {
+        return .Navigate("about:blank")
+    }
+
+    if has_valid_nav_scheme(trimmed) {
+        return .Navigate(trimmed)
+    }
+
+    if !has_any_whitespace(trimmed) {
+        let parts_slash = trimmed.split("/")
+        let host_part = if parts_slash.is_empty() { "" } else { parts_slash[0u64].clone() }
+        let parts_colon = host_part.split(":")
+        let host_no_port = if parts_colon.is_empty() { "" } else { parts_colon[0u64].clone() }
+        let host_l = to_ascii_lower(host_no_port)
+        let is_local = host_l == "localhost"
+            || host_l == "127.0.0.1"
+            || host_l.ends_with(".localhost")
+            || host_l.ends_with(".test")
+        let looks_like_domain = is_local
+            || (host_l.contains(".") && !host_l.starts_with(".") && !host_l.ends_with("."))
+        if looks_like_domain {
+            let scheme = if is_local { "http" } else { "https" }
+            return .Navigate("${scheme}://${trimmed}")
+        }
+    }
+
+    let encoded = form_url_encode(trimmed)
+    let url = if search_engine_template.contains("{query}") {
+        search_engine_template.replace("{query}", encoded)
+    } else {
+        "${search_engine_template}${encoded}"
+    }
+    .Navigate(url)
+}
+
+/// SQLite WAL + FTS5 persistence store (`~/Library/Application Support/slat/slat.db`).
+@derive(Copy)
+pub struct Store {
+    priv db: u64
+}
+
+priv fn db_err(db: u64, code: i32) -> StoreError needs { SlatSqliteSys } {
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let n = SlatSqliteSys.errmsg(db, mut buf)
+    let msg = if n > 0u64 {
+        std.text.from_utf8_slice(buf.view_of()[0u64..n]) ?? "sqlite error"
+    } else {
+        "sqlite error ${code}"
+    }
+    StoreError.Sqlite { code, message: msg }
+}
+
+priv fn read_col_str(stmt: u64, col: i32) -> str needs { SlatSqliteSys } {
+    let n = SlatSqliteSys.col_text_len(stmt, col)
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let copied = SlatSqliteSys.col_text_copy(stmt, col, mut buf)
+    std.text.from_utf8_slice(buf.view_of()[0u64..copied]) ?? ""
+}
+
+priv fn read_col_opt_str(stmt: u64, col: i32) -> Option<str> needs { SlatSqliteSys } {
+    if SlatSqliteSys.col_is_null(stmt, col) != 0i32 {
+        return .None
+    }
+    .Some(read_col_str(stmt, col))
+}
+
+priv fn read_col_opt_i64(stmt: u64, col: i32) -> Option<i64> needs { SlatSqliteSys } {
+    if SlatSqliteSys.col_is_null(stmt, col) != 0i32 {
+        return .None
+    }
+    .Some(SlatSqliteSys.col_i64(stmt, col))
+}
+
+priv fn prep(db: u64, sql: str) -> u64 needs { SlatSqliteSys } fails { StoreError } {
+    let rc_buf: [i32; 1] = [0i32]
+    let stmt = SlatSqliteSys.prepare(db, sql, mut rc_buf)
+    if stmt == 0u64 || rc_buf[0u64] != SQLITE_OK {
+        fail db_err(db, rc_buf[0u64])
+    }
+    stmt
+}
+
+priv fn exec_sql(db: u64, sql: str) needs { SlatSqliteSys } fails { StoreError } {
+    let rc = SlatSqliteSys.exec(db, sql)
+    if rc != SQLITE_OK {
+        fail db_err(db, rc)
+    }
+}
+
+priv const SCHEMA_SQL: str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spaces (
+    id INTEGER PRIMARY KEY,
+    ord INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    layout_mode TEXT NOT NULL,
+    container_id TEXT,
+    focused_slat_id INTEGER,
+    strip_scroll_x REAL NOT NULL DEFAULT 0.0,
+    tile_window_start INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS slats (
+    id INTEGER PRIMARY KEY,
+    space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    width_preset TEXT NOT NULL,
+    zoom_level REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    visit_count INTEGER NOT NULL DEFAULT 1,
+    last_visit_epoch INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+    url,
+    title,
+    content='history',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
+    INSERT INTO history_fts(rowid, url, title)
+    VALUES (new.id, new.url, new.title);
+END;
+
+CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
+    INSERT INTO history_fts(history_fts, rowid, url, title)
+    VALUES ('delete', old.id, old.url, old.title);
+    INSERT INTO history_fts(rowid, url, title)
+    VALUES (new.id, new.url, new.title);
+END;
+
+CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+    INSERT INTO history_fts(history_fts, rowid, url, title)
+    VALUES ('delete', old.id, old.url, old.title);
+END;
+
+CREATE TABLE IF NOT EXISTS site_prefs (
+    host TEXT PRIMARY KEY,
+    zoom_level REAL NOT NULL DEFAULT 0.0,
+    shield_enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS downloads (
+    download_id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL,
+    url TEXT NOT NULL,
+    path TEXT,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER,
+    status TEXT NOT NULL,
+    error TEXT,
+    started_at_epoch INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    folder TEXT NOT NULL DEFAULT '',
+    space_id INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
+    title,
+    url,
+    folder,
+    content='bookmarks',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS bookmarks_ai AFTER INSERT ON bookmarks BEGIN
+    INSERT INTO bookmarks_fts(rowid, title, url, folder)
+    VALUES (new.id, new.title, new.url, new.folder);
+END;
+
+CREATE TRIGGER IF NOT EXISTS bookmarks_au AFTER UPDATE ON bookmarks BEGIN
+    INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, url, folder)
+    VALUES ('delete', old.id, old.title, old.url, old.folder);
+    INSERT INTO bookmarks_fts(rowid, title, url, folder)
+    VALUES (new.id, new.title, new.url, new.folder);
+END;
+
+CREATE TRIGGER IF NOT EXISTS bookmarks_ad AFTER DELETE ON bookmarks BEGIN
+    INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, url, folder)
+    VALUES ('delete', old.id, old.title, old.url, old.folder);
+END;
+"
+
+pub fn Store.default_db_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, "Library/Application Support/slat/slat.db"))
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, SlatSqliteSys } fails { StoreError } {
+    let parent_opt = try { Option.Some(std.path.parent(path)?) } catch { std.NotFound { .. } => Option<str>.None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail StoreError.Io { message: "${e}" } }
+        }
+    }
+    let rc_buf: [i32; 1] = [0i32]
+    let db = SlatSqliteSys.open(path, mut rc_buf)
+    if db == 0u64 || rc_buf[0u64] != SQLITE_OK {
+        fail StoreError.Sqlite { code: rc_buf[0u64], message: "failed to open sqlite db at ${path}" }
+    }
+    let store = Store { db }
+    errdefer { let _ = SlatSqliteSys.close(db) }
+    init_schema(store)?
+    move store
+}
+
+pub fn Store.open_in_memory() -> Store needs { SlatSqliteSys } fails { StoreError } {
+    let rc_buf: [i32; 1] = [0i32]
+    let db = SlatSqliteSys.open(":memory:", mut rc_buf)
+    if db == 0u64 || rc_buf[0u64] != SQLITE_OK {
+        fail StoreError.Sqlite { code: rc_buf[0u64], message: "failed to open in-memory sqlite db" }
+    }
+    let store = Store { db }
+    errdefer { let _ = SlatSqliteSys.close(db) }
+    init_schema(store)?
+    move store
+}
+
+pub fn Store.close(mut s: Store) needs { SlatSqliteSys } {
+    if s.db != 0u64 {
+        let _ = SlatSqliteSys.close(s.db)
+        s.db = 0u64
+    }
+}
+
+priv fn init_schema(s: Store) needs { SlatSqliteSys } fails { StoreError } {
+    exec_sql(s.db, SCHEMA_SQL)?
+    ensure_spaces_container_column(s)?
+}
+
+priv fn ensure_spaces_container_column(s: Store) needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "PRAGMA table_info(spaces)")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let has_col = false
+    while SlatSqliteSys.step(stmt) == SQLITE_ROW {
+        if read_col_str(stmt, 1i32) == "container_id" {
+            has_col = true
+        }
+    }
+    if !has_col {
+        exec_sql(s.db, "ALTER TABLE spaces ADD COLUMN container_id TEXT")?
+    }
+}
+
+/// Saves the full workspace Spaces and Slats atomically.
+pub fn Store.save_workspace(mut s: Store, ws: WorkspaceState) needs { SlatSqliteSys } fails { StoreError } {
+    exec_sql(s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = SlatSqliteSys.exec(s.db, "ROLLBACK") }
+
+    exec_sql(s.db, "DELETE FROM slats")?
+    exec_sql(s.db, "DELETE FROM spaces")?
+
+    let meta_stmt = prep(s.db, "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_space_id', ?1)")?
+    defer { let _ = SlatSqliteSys.finalize(meta_stmt) }
+    let active_str = "${ws.active_space.raw}"
+    let _ = SlatSqliteSys.bind_text(meta_stmt, 1i32, active_str)
+    let mrc = SlatSqliteSys.step(meta_stmt)
+    if mrc != SQLITE_DONE {
+        fail db_err(s.db, mrc)
+    }
+
+    let sp_stmt = prep(
+        s.db,
+        "INSERT INTO spaces (id, ord, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(sp_stmt) }
+
+    let sl_stmt = prep(
+        s.db,
+        "INSERT INTO slats (id, space_id, ord, url, title, width_preset, zoom_level) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(sl_stmt) }
+
+    for sp_ord in 0..ws.spaces.len() {
+        let space = ws.spaces[sp_ord]
+        let _ = SlatSqliteSys.reset(sp_stmt)
+        let _ = SlatSqliteSys.clear_bindings(sp_stmt)
+        let _ = SlatSqliteSys.bind_i64(sp_stmt, 1i32, space.id.raw.to_i64())
+        let _ = SlatSqliteSys.bind_i64(sp_stmt, 2i32, sp_ord.to_i64())
+        let _ = SlatSqliteSys.bind_text(sp_stmt, 3i32, space.name)
+        let _ = SlatSqliteSys.bind_text(sp_stmt, 4i32, space.layout_mode.as_str())
+        if space.container.isolated_id() is .Some(cid) {
+            let _ = SlatSqliteSys.bind_text(sp_stmt, 5i32, cid)
+        } else {
+            let _ = SlatSqliteSys.bind_null(sp_stmt, 5i32)
+        }
+        if space.focused_slat is .Some(fid) {
+            let _ = SlatSqliteSys.bind_i64(sp_stmt, 6i32, fid.raw.to_i64())
+        } else {
+            let _ = SlatSqliteSys.bind_null(sp_stmt, 6i32)
+        }
+        let _ = SlatSqliteSys.bind_f64(sp_stmt, 7i32, space.strip_scroll_x.to_f64())
+        let _ = SlatSqliteSys.bind_i64(sp_stmt, 8i32, space.tile_window_start.to_i64())
+        let rc = SlatSqliteSys.step(sp_stmt)
+        if rc != SQLITE_DONE {
+            fail db_err(s.db, rc)
+        }
+
+        for sl_ord in 0..space.slats.len() {
+            let slat = space.slats[sl_ord]
+            let _ = SlatSqliteSys.reset(sl_stmt)
+            let _ = SlatSqliteSys.clear_bindings(sl_stmt)
+            let _ = SlatSqliteSys.bind_i64(sl_stmt, 1i32, slat.id.raw.to_i64())
+            let _ = SlatSqliteSys.bind_i64(sl_stmt, 2i32, space.id.raw.to_i64())
+            let _ = SlatSqliteSys.bind_i64(sl_stmt, 3i32, sl_ord.to_i64())
+            let _ = SlatSqliteSys.bind_text(sl_stmt, 4i32, slat.url)
+            let _ = SlatSqliteSys.bind_text(sl_stmt, 5i32, slat.title)
+            let _ = SlatSqliteSys.bind_text(sl_stmt, 6i32, slat.width_preset.as_str())
+            let _ = SlatSqliteSys.bind_f64(sl_stmt, 7i32, slat.zoom_level)
+            let lrc = SlatSqliteSys.step(sl_stmt)
+            if lrc != SQLITE_DONE {
+                fail db_err(s.db, lrc)
+            }
+        }
+    }
+
+    exec_sql(s.db, "COMMIT")?
+}
+
+/// Loads persisted Spaces and Slats if any exist in the store.
+pub fn Store.load_workspace(s: Store) -> Option<WorkspaceState> needs { SlatSqliteSys } fails { StoreError } {
+    let sp_stmt = prep(
+        s.db,
+        "SELECT id, name, layout_mode, container_id, focused_slat_id, strip_scroll_x, tile_window_start FROM spaces ORDER BY ord ASC",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(sp_stmt) }
+
+    let spaces: Vec<SpaceState> = []
+    let idx_by_id = Map.new<u64, u64>()
+
+    while true {
+        let rc = SlatSqliteSys.step(sp_stmt)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+        let raw_id = std.num.max(SlatSqliteSys.col_i64(sp_stmt, 0i32), 0i64).to_u64()
+        let name = read_col_str(sp_stmt, 1i32)
+        let layout_str = read_col_str(sp_stmt, 2i32)
+        let container_raw = read_col_opt_str(sp_stmt, 3i32)
+        let focused_raw = read_col_opt_i64(sp_stmt, 4i32)
+        let scroll_x = SlatSqliteSys.col_f64(sp_stmt, 5i32).to_f32()
+        let tile_start = std.num.max(SlatSqliteSys.col_i64(sp_stmt, 6i32), 0i64).to_u64()
+
+        let container = match container_raw {
+            .Some(cid) => match SpaceContainer.normalize_id(cid) {
+                .Some(norm) => SpaceContainer.Isolated(norm),
+                .None => SpaceContainer.Shared,
+            },
+            .None => SpaceContainer.Shared,
+        }
+        let focused_slat = match focused_raw {
+            .Some(v) => Option.Some(SlatId.new(std.num.max(v, 0i64).to_u64())),
+            .None => Option<SlatId>.None,
+        }
+        let sp = SpaceState {
+            id: SpaceId.new(raw_id),
+            name,
+            layout_mode: LayoutMode.from_str(layout_str),
+            container: move container,
+            slats: [],
+            focused_slat,
+            strip_scroll_x: scroll_x,
+            tile_window_start: tile_start,
+        }
+        idx_by_id.insert(raw_id, spaces.len())
+        spaces.push(move sp)
+    }
+
+    if spaces.is_empty() {
+        return .None
+    }
+
+    let sl_stmt = prep(
+        s.db,
+        "SELECT space_id, id, url, title, width_preset, zoom_level FROM slats ORDER BY space_id ASC, ord ASC",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(sl_stmt) }
+
+    while true {
+        let rc = SlatSqliteSys.step(sl_stmt)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+        let sp_id = std.num.max(SlatSqliteSys.col_i64(sl_stmt, 0i32), 0i64).to_u64()
+        let sl_id = std.num.max(SlatSqliteSys.col_i64(sl_stmt, 1i32), 0i64).to_u64()
+        let url = read_col_str(sl_stmt, 2i32)
+        let title = read_col_str(sl_stmt, 3i32)
+        let preset_str = read_col_str(sl_stmt, 4i32)
+        let zoom_level = SlatSqliteSys.col_f64(sl_stmt, 5i32)
+
+        if idx_by_id.get_view(sp_id) is .Some(sp_idx) {
+            spaces[sp_idx].slats.push(SlatState {
+                id: SlatId.new(sl_id),
+                url,
+                title,
+                width_preset: WidthPreset.from_str(preset_str),
+                zoom_level,
+            })
+        }
+    }
+
+    let meta_stmt = prep(s.db, "SELECT value FROM meta WHERE key = 'active_space_id'")?
+    defer { let _ = SlatSqliteSys.finalize(meta_stmt) }
+    let active_space: Option<SpaceId> = if SlatSqliteSys.step(meta_stmt) == SQLITE_ROW {
+        let raw_val = read_col_str(meta_stmt, 0i32)
+        let parsed = try { Option.Some(std.num.parse_u64(raw_val)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None }
+        match parsed {
+            .Some(v) => Option.Some(SpaceId.new(v)),
+            .None => Option<SpaceId>.None,
+        }
+    } else {
+        Option<SpaceId>.None
+    }
+
+    .Some(WorkspaceState.from_persisted(move spaces, active_space))
+}
+
+/// Records or increments a URL visit for FTS5 frecency autocomplete.
+pub fn Store.record_visit(s: Store, url: str, title: str, now_epoch: i64) needs { SlatSqliteSys } fails { StoreError } {
+    let trimmed_url = url.trim()
+    if trimmed_url.is_empty()
+        || trimmed_url == "about:blank"
+        || trimmed_url.starts_with("devtools://")
+        || trimmed_url.starts_with("https://chrome-devtools-frontend.appspot.com/")
+        || (trimmed_url.starts_with("http://127.0.0.1:") && trimmed_url.contains("/devtools/"))
+    {
+        return
+    }
+    let trimmed_title = title.trim()
+    let display_title = if trimmed_title.is_empty() { trimmed_url.clone() } else { trimmed_title }
+    let stmt = prep(
+        s.db,
+        "INSERT INTO history (url, title, visit_count, last_visit_epoch) VALUES (?1, ?2, 1, ?3) ON CONFLICT(url) DO UPDATE SET title = excluded.title, visit_count = history.visit_count + 1, last_visit_epoch = MAX(history.last_visit_epoch, excluded.last_visit_epoch)",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, trimmed_url)
+    let _ = SlatSqliteSys.bind_text(stmt, 2i32, display_title)
+    let _ = SlatSqliteSys.bind_i64(stmt, 3i32, now_epoch)
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE {
+        fail db_err(s.db, rc)
+    }
+}
+
+priv fn build_fts_prefix_query(query: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(query.len() + 16u64)
+    let bytes: [u8] = query
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let first = true
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let tok_buf = std.bytes.Bytes.new()
+        while i < n && !is_ascii_ws(bytes[i]) {
+            let b = bytes[i]
+            if is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b >= 128u8 {
+                tok_buf.push_byte(b)
+            }
+            i = i + 1u64
+        }
+        if !tok_buf.is_empty() {
+            if !first {
+                out.push_str(" AND ")
+            }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(tok_buf.view_of())
+            out.push_str("\"*")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Searches history via FTS5 prefix tokens (or recent entries when `query` is blank),
+/// ordered by frecency (`visit_count / (1.0 + age_days)`).
+pub fn Store.search_history(
+    s: Store,
+    query: str,
+    now_epoch: i64,
+    limit: u64,
+) -> Vec<HistoryHit> needs { SlatSqliteSys } fails { StoreError } {
+    let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
+    let fts_query = build_fts_prefix_query(query)
+    let hits: Vec<HistoryHit> = []
+
+    if fts_query.is_empty() {
+        let stmt = prep(
+            s.db,
+            "SELECT url, title, visit_count, last_visit_epoch, (CAST(visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - last_visit_epoch) AS REAL)) / 86400.0)) AS frecency FROM history ORDER BY frecency DESC, last_visit_epoch DESC LIMIT ?2",
+        )?
+        defer { let _ = SlatSqliteSys.finalize(stmt) }
+        let _ = SlatSqliteSys.bind_i64(stmt, 1i32, now_epoch)
+        let _ = SlatSqliteSys.bind_i64(stmt, 2i32, lim)
+        while true {
+            let rc = SlatSqliteSys.step(stmt)
+            if rc == SQLITE_DONE { break }
+            if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+            hits.push(HistoryHit {
+                url: read_col_str(stmt, 0i32),
+                title: read_col_str(stmt, 1i32),
+                visit_count: SlatSqliteSys.col_i64(stmt, 2i32),
+                last_visit_epoch: SlatSqliteSys.col_i64(stmt, 3i32),
+                frecency: SlatSqliteSys.col_f64(stmt, 4i32),
+            })
+        }
+    } else {
+        let stmt = prep(
+            s.db,
+            "SELECT h.url, h.title, h.visit_count, h.last_visit_epoch, (CAST(h.visit_count AS REAL) / (1.0 + MAX(0.0, CAST((?1 - h.last_visit_epoch) AS REAL)) / 86400.0)) AS frecency FROM history_fts JOIN history h ON h.id = history_fts.rowid WHERE history_fts MATCH ?2 ORDER BY frecency DESC, h.last_visit_epoch DESC LIMIT ?3",
+        )?
+        defer { let _ = SlatSqliteSys.finalize(stmt) }
+        let _ = SlatSqliteSys.bind_i64(stmt, 1i32, now_epoch)
+        let _ = SlatSqliteSys.bind_text(stmt, 2i32, fts_query)
+        let _ = SlatSqliteSys.bind_i64(stmt, 3i32, lim)
+        while true {
+            let rc = SlatSqliteSys.step(stmt)
+            if rc == SQLITE_DONE { break }
+            if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+            hits.push(HistoryHit {
+                url: read_col_str(stmt, 0i32),
+                title: read_col_str(stmt, 1i32),
+                visit_count: SlatSqliteSys.col_i64(stmt, 2i32),
+                last_visit_epoch: SlatSqliteSys.col_i64(stmt, 3i32),
+                frecency: SlatSqliteSys.col_f64(stmt, 4i32),
+            })
+        }
+    }
+
+    move hits
+}
+
+pub fn Store.delete_history_url(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "DELETE FROM history WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+    SlatSqliteSys.changes(s.db) > 0i32
+}
+
+pub fn Store.clear_history(s: Store) -> u64 needs { SlatSqliteSys } fails { StoreError } {
+    exec_sql(s.db, "DELETE FROM history")?
+    std.num.max(SlatSqliteSys.changes(s.db), 0i32).to_u64()
+}
+
+priv fn read_bookmark_row(stmt: u64) -> BookmarkRecord needs { SlatSqliteSys } {
+    let raw_sp = read_col_opt_i64(stmt, 4i32)
+    let space_id = match raw_sp {
+        .Some(v) if v >= 0i64 => Option.Some(SpaceId.new(v.to_u64())),
+        _ => Option<SpaceId>.None,
+    }
+    BookmarkRecord {
+        id: SlatSqliteSys.col_i64(stmt, 0i32),
+        title: read_col_str(stmt, 1i32),
+        url: read_col_str(stmt, 2i32),
+        folder: read_col_str(stmt, 3i32),
+        space_id,
+        created_at: SlatSqliteSys.col_i64(stmt, 5i32),
+    }
+}
+
+pub fn Store.upsert_bookmark(
+    s: Store,
+    title: str,
+    url: str,
+    folder: str,
+    space_id: Option<SpaceId>,
+    created_at: i64,
+) -> BookmarkRecord needs { SlatSqliteSys } fails { StoreError } {
+    let trimmed_url = url.trim()
+    let trimmed_title = title.trim()
+    let display_title = if trimmed_title.is_empty() { trimmed_url.clone() } else { trimmed_title }
+    let clean_folder = folder.trim()
+
+    let stmt = prep(
+        s.db,
+        "INSERT INTO bookmarks (title, url, folder, space_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder, space_id = excluded.space_id",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, display_title)
+    let _ = SlatSqliteSys.bind_text(stmt, 2i32, trimmed_url)
+    let _ = SlatSqliteSys.bind_text(stmt, 3i32, clean_folder)
+    if space_id is .Some(sid) {
+        let _ = SlatSqliteSys.bind_i64(stmt, 4i32, sid.raw.to_i64())
+    } else {
+        let _ = SlatSqliteSys.bind_null(stmt, 4i32)
+    }
+    let _ = SlatSqliteSys.bind_i64(stmt, 5i32, created_at)
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+
+    let sel = prep(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(sel) }
+    let _ = SlatSqliteSys.bind_text(sel, 1i32, trimmed_url)
+    let src = SlatSqliteSys.step(sel)
+    if src != SQLITE_ROW { fail db_err(s.db, src) }
+    read_bookmark_row(sel)
+}
+
+pub fn Store.remove_bookmark_by_url(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "DELETE FROM bookmarks WHERE url = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+    SlatSqliteSys.changes(s.db) > 0i32
+}
+
+pub fn Store.remove_bookmark_by_id(s: Store, id: i64) -> bool needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "DELETE FROM bookmarks WHERE id = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_i64(stmt, 1i32, id)
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+    SlatSqliteSys.changes(s.db) > 0i32
+}
+
+pub fn Store.is_bookmarked(s: Store, url: str) -> bool needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, url.trim())
+    SlatSqliteSys.step(stmt) == SQLITE_ROW
+}
+
+pub fn Store.list_bookmarks(s: Store, limit: u64) -> Vec<BookmarkRecord> needs { SlatSqliteSys } fails { StoreError } {
+    let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
+    let stmt = prep(s.db, "SELECT id, title, url, folder, space_id, created_at FROM bookmarks ORDER BY created_at DESC, id DESC LIMIT ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_i64(stmt, 1i32, lim)
+    let out: Vec<BookmarkRecord> = []
+    while true {
+        let rc = SlatSqliteSys.step(stmt)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+        out.push(read_bookmark_row(stmt))
+    }
+    move out
+}
+
+pub fn Store.search_bookmarks(s: Store, query: str, limit: u64) -> Vec<BookmarkRecord> needs { SlatSqliteSys } fails { StoreError } {
+    let fts_query = build_fts_prefix_query(query)
+    if fts_query.is_empty() {
+        return s.list_bookmarks(limit)?
+    }
+    let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
+    let stmt = prep(
+        s.db,
+        "SELECT b.id, b.title, b.url, b.folder, b.space_id, b.created_at FROM bookmarks_fts JOIN bookmarks b ON b.id = bookmarks_fts.rowid WHERE bookmarks_fts MATCH ?1 ORDER BY b.created_at DESC, b.id DESC LIMIT ?2",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, fts_query)
+    let _ = SlatSqliteSys.bind_i64(stmt, 2i32, lim)
+    let out: Vec<BookmarkRecord> = []
+    while true {
+        let rc = SlatSqliteSys.step(stmt)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+        out.push(read_bookmark_row(stmt))
+    }
+    move out
+}
+
+priv fn push_html_escaped(mut out: std.bytes.Bytes, raw: str) {
+    let bytes: [u8] = raw
+    for b in bytes {
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn html_unescape(raw: str) -> str {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    raw
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+priv fn extract_html_attr(tag_raw: str, tag_lower: str, needle_lower: str) -> Option<str> {
+    let pos = try { tag_lower.find(needle_lower)? } catch { std.NotFound { .. } => return .None }
+    let tb: [u8] = tag_raw
+    let idx = pos + needle_lower.len()
+    while idx < tb.len() && is_ascii_ws(tb[idx]) {
+        idx = idx + 1u64
+    }
+    if idx >= tb.len() {
+        return .None
+    }
+    let quote = tb[idx]
+    if quote != 34u8 && quote != 39u8 {
+        return .None
+    }
+    let start = idx + 1u64
+    let end = start
+    while end < tb.len() && tb[end] != quote {
+        end = end + 1u64
+    }
+    if end >= tb.len() {
+        return .None
+    }
+    .Some(std.text.from_utf8_slice(tb[start..end]) ?? "")
+}
+
+/// Exports all bookmarks in standard Netscape Bookmark HTML format.
+pub fn Store.export_bookmarks_html(s: Store) -> str needs { SlatSqliteSys } fails { StoreError } {
+    let items = s.list_bookmarks(10000u64)?
+    let folder_names: Vec<str> = []
+    let folder_set = Set.new<str>()
+    for item in items {
+        if folder_set.insert(item.folder.clone()) {
+            folder_names.push(item.folder.clone())
+        }
+    }
+    folder_names.sort()
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + items.len() * 128u64)
+    out.push_str("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n")
+    for folder in folder_names {
+        if folder.is_empty() {
+            for rec in items {
+                if rec.folder.is_empty() {
+                    out.push_str("    <DT><A HREF=\"")
+                    push_html_escaped(mut out, rec.url)
+                    out.push_str("\" ADD_DATE=\"")
+                    out.push_i64(rec.created_at)
+                    out.push_str("\">")
+                    push_html_escaped(mut out, rec.title)
+                    out.push_str("</A>\n")
+                }
+            }
+        } else {
+            out.push_str("    <DT><H3>")
+            push_html_escaped(mut out, folder)
+            out.push_str("</H3>\n    <DL><p>\n")
+            for rec in items {
+                if rec.folder == folder {
+                    out.push_str("        <DT><A HREF=\"")
+                    push_html_escaped(mut out, rec.url)
+                    out.push_str("\" ADD_DATE=\"")
+                    out.push_i64(rec.created_at)
+                    out.push_str("\">")
+                    push_html_escaped(mut out, rec.title)
+                    out.push_str("</A>\n")
+                }
+            }
+            out.push_str("    </DL><p>\n")
+        }
+    }
+    out.push_str("</DL><p>\n")
+    out.to_str() ?? ""
+}
+
+/// Imports bookmarks from Netscape Bookmark HTML.
+pub fn Store.import_bookmarks_html(s: Store, html: str, now: i64) -> u64 needs { SlatSqliteSys } fails { StoreError } {
+    exec_sql(s.db, "SAVEPOINT import_bookmarks")?
+    errdefer { let _ = SlatSqliteSys.exec(s.db, "ROLLBACK TO SAVEPOINT import_bookmarks; RELEASE SAVEPOINT import_bookmarks;") }
+
+    let stmt = prep(
+        s.db,
+        "INSERT INTO bookmarks (title, url, folder, space_id, created_at) VALUES (?1, ?2, ?3, NULL, ?4) ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder, space_id = excluded.space_id",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+
+    let imported: u64 = 0u64
+    let current_folder = ""
+    let lower = to_ascii_lower(html)
+    let lb: [u8] = lower
+    let hb: [u8] = html
+    let n = lb.len()
+    let cursor: u64 = 0u64
+
+    while cursor < n {
+        let tag_start_opt = try { Option.Some(lower.find_from("<", cursor)?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let .Some(tag_start) = tag_start_opt else { break }
+        let tag_end_opt = try { Option.Some(lower.find_from(">", tag_start)?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let .Some(tag_end) = tag_end_opt else { break }
+
+        let tag_lower = std.text.from_utf8_slice(lb[tag_start..(tag_end + 1u64)]) ?? ""
+        let tag_raw = std.text.from_utf8_slice(hb[tag_start..(tag_end + 1u64)]) ?? ""
+
+        if tag_lower.starts_with("<h3") {
+            let close_opt = try { Option.Some(lower.find_from("</h3>", tag_end + 1u64)?) } catch { std.NotFound { .. } => Option<u64>.None }
+            if close_opt is .Some(close_pos) {
+                let name_raw = std.text.from_utf8_slice(hb[(tag_end + 1u64)..close_pos]) ?? ""
+                current_folder = html_unescape(name_raw.trim())
+                cursor = close_pos + 5u64
+                continue
+            }
+        } else if tag_lower.starts_with("</dl>") {
+            current_folder = ""
+        } else if tag_lower.starts_with("<a ") {
+            if extract_html_attr(tag_raw, tag_lower, "href=") is .Some(href) {
+                let close_opt = try { Option.Some(lower.find_from("</a>", tag_end + 1u64)?) } catch { std.NotFound { .. } => Option<u64>.None }
+                if close_opt is .Some(close_pos) {
+                    let title_raw = std.text.from_utf8_slice(hb[(tag_end + 1u64)..close_pos]) ?? ""
+                    let url = html_unescape(href.trim()).trim()
+                    if !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+                        let title = html_unescape(title_raw.trim()).trim()
+                        let display_title = if title.is_empty() { url.clone() } else { title }
+                        let _ = SlatSqliteSys.reset(stmt)
+                        let _ = SlatSqliteSys.clear_bindings(stmt)
+                        let _ = SlatSqliteSys.bind_text(stmt, 1i32, display_title)
+                        let _ = SlatSqliteSys.bind_text(stmt, 2i32, url)
+                        let _ = SlatSqliteSys.bind_text(stmt, 3i32, current_folder.trim())
+                        let _ = SlatSqliteSys.bind_i64(stmt, 4i32, now)
+                        let rc = SlatSqliteSys.step(stmt)
+                        if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+                        imported = imported + 1u64
+                    }
+                    cursor = close_pos + 4u64
+                    continue
+                }
+            }
+        }
+        cursor = tag_end + 1u64
+    }
+
+    exec_sql(s.db, "RELEASE SAVEPOINT import_bookmarks")?
+    imported
+}
+
+pub fn Store.get_site_pref(s: Store, host: str) -> SitePref needs { SlatSqliteSys } fails { StoreError } {
+    let normalized = to_ascii_lower(host.trim())
+    let stmt = prep(s.db, "SELECT zoom_level, shield_enabled FROM site_prefs WHERE host = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, normalized)
+    if SlatSqliteSys.step(stmt) == SQLITE_ROW {
+        SitePref {
+            zoom_level: SlatSqliteSys.col_f64(stmt, 0i32),
+            shield_enabled: SlatSqliteSys.col_i64(stmt, 1i32) != 0i64,
+        }
+    } else {
+        SitePref {}
+    }
+}
+
+pub fn Store.set_site_pref(s: Store, host: str, pref: SitePref) needs { SlatSqliteSys } fails { StoreError } {
+    let normalized = to_ascii_lower(host.trim())
+    if normalized.is_empty() { return }
+    let stmt = prep(
+        s.db,
+        "INSERT INTO site_prefs (host, zoom_level, shield_enabled) VALUES (?1, ?2, ?3) ON CONFLICT(host) DO UPDATE SET zoom_level = excluded.zoom_level, shield_enabled = excluded.shield_enabled",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_text(stmt, 1i32, normalized)
+    let _ = SlatSqliteSys.bind_f64(stmt, 2i32, pref.zoom_level)
+    let _ = SlatSqliteSys.bind_i64(stmt, 3i32, if pref.shield_enabled { 1i64 } else { 0i64 })
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+}
+
+pub fn Store.upsert_download(s: Store, rec: DownloadRecord) needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(
+        s.db,
+        "INSERT INTO downloads (download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(download_id) DO UPDATE SET filename = excluded.filename, url = excluded.url, path = COALESCE(excluded.path, downloads.path), received_bytes = excluded.received_bytes, total_bytes = COALESCE(excluded.total_bytes, downloads.total_bytes), status = excluded.status, error = excluded.error",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_i64(stmt, 1i32, rec.download_id.to_i64())
+    let _ = SlatSqliteSys.bind_text(stmt, 2i32, rec.filename)
+    let _ = SlatSqliteSys.bind_text(stmt, 3i32, rec.url)
+    if rec.path is .Some(p) {
+        let _ = SlatSqliteSys.bind_text(stmt, 4i32, p)
+    } else {
+        let _ = SlatSqliteSys.bind_null(stmt, 4i32)
+    }
+    let _ = SlatSqliteSys.bind_i64(stmt, 5i32, rec.received_bytes.to_i64())
+    if rec.total_bytes is .Some(t) {
+        let _ = SlatSqliteSys.bind_i64(stmt, 6i32, t.to_i64())
+    } else {
+        let _ = SlatSqliteSys.bind_null(stmt, 6i32)
+    }
+    let _ = SlatSqliteSys.bind_text(stmt, 7i32, rec.status.as_str())
+    if rec.error is .Some(e) {
+        let _ = SlatSqliteSys.bind_text(stmt, 8i32, e)
+    } else {
+        let _ = SlatSqliteSys.bind_null(stmt, 8i32)
+    }
+    let _ = SlatSqliteSys.bind_i64(stmt, 9i32, rec.started_at_epoch)
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+}
+
+pub fn Store.list_downloads(s: Store, limit: u64) -> Vec<DownloadRecord> needs { SlatSqliteSys } fails { StoreError } {
+    let lim = if limit < 1u64 { 1i64 } else { limit.to_i64() }
+    let stmt = prep(
+        s.db,
+        "SELECT download_id, filename, url, path, received_bytes, total_bytes, status, error, started_at_epoch FROM downloads ORDER BY started_at_epoch DESC, download_id DESC LIMIT ?1",
+    )?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_i64(stmt, 1i32, lim)
+    let out: Vec<DownloadRecord> = []
+    while true {
+        let rc = SlatSqliteSys.step(stmt)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { fail db_err(s.db, rc) }
+        let total_opt = match read_col_opt_i64(stmt, 5i32) {
+            .Some(v) => Option.Some(std.num.max(v, 0i64).to_u64()),
+            .None => Option<u64>.None,
+        }
+        out.push(DownloadRecord {
+            download_id: std.num.max(SlatSqliteSys.col_i64(stmt, 0i32), 0i64).to_u64(),
+            filename: read_col_str(stmt, 1i32),
+            url: read_col_str(stmt, 2i32),
+            path: read_col_opt_str(stmt, 3i32),
+            received_bytes: std.num.max(SlatSqliteSys.col_i64(stmt, 4i32), 0i64).to_u64(),
+            total_bytes: total_opt,
+            status: DownloadStatus.from_db(read_col_str(stmt, 6i32)),
+            error: read_col_opt_str(stmt, 7i32),
+            started_at_epoch: SlatSqliteSys.col_i64(stmt, 8i32),
+        })
+    }
+    move out
+}
+
+pub fn Store.delete_download(s: Store, download_id: u64) -> bool needs { SlatSqliteSys } fails { StoreError } {
+    let stmt = prep(s.db, "DELETE FROM downloads WHERE download_id = ?1")?
+    defer { let _ = SlatSqliteSys.finalize(stmt) }
+    let _ = SlatSqliteSys.bind_i64(stmt, 1i32, download_id.to_i64())
+    let rc = SlatSqliteSys.step(stmt)
+    if rc != SQLITE_DONE { fail db_err(s.db, rc) }
+    SlatSqliteSys.changes(s.db) > 0i32
+}
+
+pub fn Store.clear_completed_downloads(s: Store) -> u64 needs { SlatSqliteSys } fails { StoreError } {
+    exec_sql(s.db, "DELETE FROM downloads WHERE status != 'in_progress'")?
+    std.num.max(SlatSqliteSys.changes(s.db), 0i32).to_u64()
+}
