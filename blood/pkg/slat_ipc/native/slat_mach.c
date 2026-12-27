@@ -5,7 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <servers/bootstrap.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -50,7 +52,7 @@ static_assert(offsetof(slat_mach_frame_msg_t, scale_x100) == 64, "scale_x100 off
 
 typedef struct {
     uint64_t slat_id;
-    IOSurfaceRef latest_surface;
+    mach_port_t latest_port;
     uint64_t frame_id;
     uint64_t revision;
     uint32_t width;
@@ -65,7 +67,12 @@ typedef struct {
     atomic_bool shutdown_flag;
     pthread_t thread;
     bool thread_started;
-    pthread_mutex_t mu;
+    os_unfair_lock lock;
+    _Atomic size_t slot_count;
+    _Atomic uint64_t single_seq;
+    _Atomic bool single_active;
+    _Atomic uint64_t single_slat_id;
+    _Atomic uint64_t single_rev;
     slat_slot_t *slots;
     size_t slot_len;
     size_t slot_cap;
@@ -100,74 +107,87 @@ static slat_slot_t *find_slot_locked(slat_mach_pipe_t *pipe, uint64_t slat_id) {
     return NULL;
 }
 
-static void process_incoming_frame(slat_mach_pipe_t *pipe, const slat_mach_frame_msg_t *msg, mach_port_t io_port) {
-    if (msg->width == 0 || msg->height == 0) {
-        (void)mach_port_deallocate(mach_task_self(), io_port);
+static void sync_single_slot_locked(slat_mach_pipe_t *pipe) {
+    uint64_t seq = atomic_load_explicit(&pipe->single_seq, memory_order_relaxed);
+    atomic_store_explicit(&pipe->single_seq, seq + 1, memory_order_release);
+    if (pipe->slot_len == 1) {
+        atomic_store_explicit(&pipe->single_slat_id, pipe->slots[0].slat_id, memory_order_relaxed);
+        atomic_store_explicit(&pipe->single_rev, pipe->slots[0].revision, memory_order_relaxed);
+        atomic_store_explicit(&pipe->single_active, true, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&pipe->single_active, false, memory_order_relaxed);
+    }
+    atomic_store_explicit(&pipe->single_seq, seq + 2, memory_order_release);
+}
+
+static void process_incoming_frame(
+    slat_mach_pipe_t *pipe,
+    mach_port_t task_self,
+    const slat_mach_frame_msg_t *msg,
+    mach_port_t io_port
+) {
+    if (msg->width == 0 || msg->height == 0 ||
+        atomic_load_explicit(&pipe->slot_count, memory_order_relaxed) == 0) {
+        (void)mach_port_deallocate(task_self, io_port);
         return;
     }
 
-    pthread_mutex_lock(&pipe->mu);
-    bool registered = (find_slot_locked(pipe, msg->slat_id) != NULL);
-    pthread_mutex_unlock(&pipe->mu);
-
-    if (!registered) {
-        (void)mach_port_deallocate(mach_task_self(), io_port);
-        return;
-    }
-
-    IOSurfaceRef surface = IOSurfaceLookupFromMachPort(io_port);
-    (void)mach_port_deallocate(mach_task_self(), io_port);
-    if (surface == NULL) {
-        return;
-    }
-
-    IOSurfaceRef old_surface = NULL;
+    mach_port_t old_port = MACH_PORT_NULL;
     bool delivered = false;
+    int32_t wake_fd = pipe->wakeup_write_fd;
 
-    pthread_mutex_lock(&pipe->mu);
+    os_unfair_lock_lock(&pipe->lock);
     slat_slot_t *slot = find_slot_locked(pipe, msg->slat_id);
     if (slot != NULL) {
-        old_surface = slot->latest_surface;
-        slot->latest_surface = surface;
+        old_port = slot->latest_port;
+        slot->latest_port = io_port;
         slot->frame_id = msg->frame_id;
         slot->width = msg->width;
         slot->height = msg->height;
         slot->scale_x100 = msg->scale_x100;
-        slot->revision += 1;
+        uint64_t next_rev = slot->revision + 1;
+        slot->revision = next_rev;
         slot->has_pending = true;
+        if (pipe->slot_len == 1) {
+            atomic_store_explicit(&pipe->single_rev, next_rev, memory_order_release);
+        }
         delivered = true;
     }
-    pthread_mutex_unlock(&pipe->mu);
+    os_unfair_lock_unlock(&pipe->lock);
 
-    if (old_surface != NULL) {
-        CFRelease(old_surface);
-    }
-    if (!delivered) {
-        CFRelease(surface);
-        return;
-    }
-
-    if (pipe->wakeup_write_fd >= 0) {
+    // Wake the consumer immediately after publishing the new Mach port right so
+    // any superseded port deallocation overlaps with consumer wakeup, and
+    // IOSurfaceLookupFromMachPort runs lazily only for frames actually consumed.
+    if (delivered && wake_fd >= 0) {
         uint8_t wake_byte = 1;
-        ssize_t n = write(pipe->wakeup_write_fd, &wake_byte, 1);
+        ssize_t n = write(wake_fd, &wake_byte, 1);
         (void)n;
+    }
+
+    if (!delivered) {
+        (void)mach_port_deallocate(task_self, io_port);
+    } else if (old_port != MACH_PORT_NULL) {
+        (void)mach_port_deallocate(task_self, old_port);
     }
 }
 
 static void *mach_receiver_thread(void *arg) {
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)arg;
+    mach_port_t task_self = mach_task_self();
+    mach_port_t rcv_port = pipe->port;
+    slat_mach_frame_recv_buf_t rx;
     for (;;) {
         if (atomic_load_explicit(&pipe->shutdown_flag, memory_order_acquire)) {
             break;
         }
-        slat_mach_frame_recv_buf_t rx;
-        memset(&rx, 0, sizeof(rx));
+        rx.msg.header.msgh_bits = 0;
+        rx.msg.header.msgh_size = 0;
         kern_return_t kr = mach_msg(
             &rx.msg.header,
             MACH_RCV_MSG,
             0,
             (mach_msg_size_t)sizeof(rx),
-            pipe->port,
+            rcv_port,
             MACH_MSG_TIMEOUT_NONE,
             MACH_PORT_NULL
         );
@@ -191,7 +211,7 @@ static void *mach_receiver_thread(void *arg) {
         if (rx.msg.port_desc.type != MACH_MSG_PORT_DESCRIPTOR || rx.msg.port_desc.name == MACH_PORT_NULL) {
             continue;
         }
-        process_incoming_frame(pipe, &rx.msg, rx.msg.port_desc.name);
+        process_incoming_frame(pipe, task_self, &rx.msg, rx.msg.port_desc.name);
     }
     return NULL;
 }
@@ -273,6 +293,15 @@ uint64_t slat_mach_pipe_open(
         return 0;
     }
 
+    mach_port_limits_t limits = { .mpl_qlimit = 64 };
+    (void)mach_port_set_attributes(
+        task,
+        port,
+        MACH_PORT_LIMITS_INFO,
+        (mach_port_info_t)&limits,
+        MACH_PORT_LIMITS_INFO_COUNT
+    );
+
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)calloc(1, sizeof(slat_mach_pipe_t));
     if (pipe == NULL) {
         destroy_recv_port(task, port, true);
@@ -285,17 +314,23 @@ uint64_t slat_mach_pipe_open(
     pipe->port = port;
     pipe->wakeup_write_fd = wakeup_write_fd;
     atomic_init(&pipe->shutdown_flag, false);
-    if (pthread_mutex_init(&pipe->mu, NULL) != 0) {
-        free(pipe);
-        destroy_recv_port(task, port, true);
-        if (out_kr != NULL) {
-            *out_kr = KERN_FAILURE;
-        }
-        return 0;
-    }
+    pipe->lock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&pipe->slot_count, 0);
+    atomic_init(&pipe->single_seq, 0);
+    atomic_init(&pipe->single_active, false);
+    atomic_init(&pipe->single_slat_id, 0);
+    atomic_init(&pipe->single_rev, 0);
 
-    if (pthread_create(&pipe->thread, NULL, mach_receiver_thread, pipe) != 0) {
-        pthread_mutex_destroy(&pipe->mu);
+    pthread_attr_t attr;
+    bool attr_ok = (pthread_attr_init(&attr) == 0);
+    if (attr_ok) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    int create_rc = pthread_create(&pipe->thread, attr_ok ? &attr : NULL, mach_receiver_thread, pipe);
+    if (attr_ok) {
+        (void)pthread_attr_destroy(&attr);
+    }
+    if (create_rc != 0) {
         free(pipe);
         destroy_recv_port(task, port, true);
         if (out_kr != NULL) {
@@ -334,20 +369,22 @@ void slat_mach_pipe_close(uint64_t handle) {
         destroy_recv_port(mach_task_self(), pipe->port, true);
         pipe->port = MACH_PORT_NULL;
     }
-    pthread_mutex_lock(&pipe->mu);
+    mach_port_t task_self = mach_task_self();
+    os_unfair_lock_lock(&pipe->lock);
     for (size_t i = 0; i < pipe->slot_len; i++) {
-        if (pipe->slots[i].latest_surface != NULL) {
-            CFRelease(pipe->slots[i].latest_surface);
-            pipe->slots[i].latest_surface = NULL;
+        if (pipe->slots[i].latest_port != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(task_self, pipe->slots[i].latest_port);
+            pipe->slots[i].latest_port = MACH_PORT_NULL;
         }
     }
     free(pipe->slots);
     pipe->slots = NULL;
     pipe->slot_len = 0;
     pipe->slot_cap = 0;
-    pthread_mutex_unlock(&pipe->mu);
+    atomic_store_explicit(&pipe->slot_count, 0, memory_order_relaxed);
+    sync_single_slot_locked(pipe);
+    os_unfair_lock_unlock(&pipe->lock);
 
-    pthread_mutex_destroy(&pipe->mu);
     free(pipe);
 }
 
@@ -356,17 +393,17 @@ int32_t slat_mach_pipe_register_slat(uint64_t handle, uint64_t slat_id) {
         return 0;
     }
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)(uintptr_t)handle;
-    pthread_mutex_lock(&pipe->mu);
+    os_unfair_lock_lock(&pipe->lock);
     slat_slot_t *existing = find_slot_locked(pipe, slat_id);
     if (existing != NULL) {
-        pthread_mutex_unlock(&pipe->mu);
+        os_unfair_lock_unlock(&pipe->lock);
         return 1;
     }
     if (pipe->slot_len == pipe->slot_cap) {
         size_t next_cap = pipe->slot_cap == 0 ? 8 : pipe->slot_cap * 2;
         slat_slot_t *next = (slat_slot_t *)realloc(pipe->slots, next_cap * sizeof(slat_slot_t));
         if (next == NULL) {
-            pthread_mutex_unlock(&pipe->mu);
+            os_unfair_lock_unlock(&pipe->lock);
             return 0;
         }
         pipe->slots = next;
@@ -375,7 +412,9 @@ int32_t slat_mach_pipe_register_slat(uint64_t handle, uint64_t slat_id) {
     slat_slot_t *slot = &pipe->slots[pipe->slot_len++];
     memset(slot, 0, sizeof(*slot));
     slot->slat_id = slat_id;
-    pthread_mutex_unlock(&pipe->mu);
+    atomic_store_explicit(&pipe->slot_count, pipe->slot_len, memory_order_relaxed);
+    sync_single_slot_locked(pipe);
+    os_unfair_lock_unlock(&pipe->lock);
     return 1;
 }
 
@@ -384,23 +423,25 @@ int32_t slat_mach_pipe_unregister_slat(uint64_t handle, uint64_t slat_id) {
         return 0;
     }
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)(uintptr_t)handle;
-    IOSurfaceRef to_release = NULL;
+    mach_port_t to_dealloc = MACH_PORT_NULL;
     int32_t removed = 0;
 
-    pthread_mutex_lock(&pipe->mu);
+    os_unfair_lock_lock(&pipe->lock);
     for (size_t i = 0; i < pipe->slot_len; i++) {
         if (pipe->slots[i].slat_id == slat_id) {
-            to_release = pipe->slots[i].latest_surface;
+            to_dealloc = pipe->slots[i].latest_port;
             pipe->slots[i] = pipe->slots[pipe->slot_len - 1];
             pipe->slot_len -= 1;
+            atomic_store_explicit(&pipe->slot_count, pipe->slot_len, memory_order_relaxed);
+            sync_single_slot_locked(pipe);
             removed = 1;
             break;
         }
     }
-    pthread_mutex_unlock(&pipe->mu);
+    os_unfair_lock_unlock(&pipe->lock);
 
-    if (to_release != NULL) {
-        CFRelease(to_release);
+    if (to_dealloc != MACH_PORT_NULL) {
+        (void)mach_port_deallocate(mach_task_self(), to_dealloc);
     }
     return removed;
 }
@@ -410,9 +451,9 @@ int32_t slat_mach_pipe_has_slat(uint64_t handle, uint64_t slat_id) {
         return 0;
     }
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)(uintptr_t)handle;
-    pthread_mutex_lock(&pipe->mu);
+    os_unfair_lock_lock(&pipe->lock);
     int32_t found = (find_slot_locked(pipe, slat_id) != NULL) ? 1 : 0;
-    pthread_mutex_unlock(&pipe->mu);
+    os_unfair_lock_unlock(&pipe->lock);
     return found;
 }
 
@@ -425,25 +466,36 @@ int32_t slat_mach_pipe_take_latest(
         return 0;
     }
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)(uintptr_t)handle;
-    int32_t got = 0;
+    mach_port_t io_port = MACH_PORT_NULL;
+    slat_mach_frame_t tmp = {0};
 
-    pthread_mutex_lock(&pipe->mu);
+    os_unfair_lock_lock(&pipe->lock);
     slat_slot_t *slot = find_slot_locked(pipe, slat_id);
-    if (slot != NULL && slot->has_pending && slot->latest_surface != NULL) {
-        out_frame->surface_ref = (uint64_t)(uintptr_t)slot->latest_surface;
-        out_frame->slat_id = slot->slat_id;
-        out_frame->frame_id = slot->frame_id;
-        out_frame->revision = slot->revision;
-        out_frame->width = slot->width;
-        out_frame->height = slot->height;
-        out_frame->scale_x100 = slot->scale_x100;
-        out_frame->_pad = 0;
-        slot->latest_surface = NULL;
+    if (slot != NULL && slot->has_pending && slot->latest_port != MACH_PORT_NULL) {
+        io_port = slot->latest_port;
+        tmp.slat_id = slot->slat_id;
+        tmp.frame_id = slot->frame_id;
+        tmp.revision = slot->revision;
+        tmp.width = slot->width;
+        tmp.height = slot->height;
+        tmp.scale_x100 = slot->scale_x100;
+        tmp._pad = 0;
+        slot->latest_port = MACH_PORT_NULL;
         slot->has_pending = false;
-        got = 1;
     }
-    pthread_mutex_unlock(&pipe->mu);
-    return got;
+    os_unfair_lock_unlock(&pipe->lock);
+
+    if (io_port == MACH_PORT_NULL) {
+        return 0;
+    }
+    IOSurfaceRef surface = IOSurfaceLookupFromMachPort(io_port);
+    (void)mach_port_deallocate(mach_task_self(), io_port);
+    if (surface == NULL) {
+        return 0;
+    }
+    tmp.surface_ref = (uint64_t)(uintptr_t)surface;
+    *out_frame = tmp;
+    return 1;
 }
 
 uint64_t slat_mach_pipe_revision(uint64_t handle, uint64_t slat_id) {
@@ -451,10 +503,20 @@ uint64_t slat_mach_pipe_revision(uint64_t handle, uint64_t slat_id) {
         return 0;
     }
     slat_mach_pipe_t *pipe = (slat_mach_pipe_t *)(uintptr_t)handle;
-    pthread_mutex_lock(&pipe->mu);
+    uint64_t s1 = atomic_load_explicit(&pipe->single_seq, memory_order_acquire);
+    if ((s1 & 1u) == 0 &&
+        atomic_load_explicit(&pipe->single_active, memory_order_relaxed) &&
+        atomic_load_explicit(&pipe->single_slat_id, memory_order_relaxed) == slat_id) {
+        uint64_t rev = atomic_load_explicit(&pipe->single_rev, memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&pipe->single_seq, memory_order_acquire);
+        if (s1 == s2) {
+            return rev;
+        }
+    }
+    os_unfair_lock_lock(&pipe->lock);
     slat_slot_t *slot = find_slot_locked(pipe, slat_id);
     uint64_t rev = slot != NULL ? slot->revision : 0;
-    pthread_mutex_unlock(&pipe->mu);
+    os_unfair_lock_unlock(&pipe->lock);
     return rev;
 }
 
@@ -477,6 +539,21 @@ uint32_t slat_mach_surface_height(uint64_t surface_ref) {
     }
     return (uint32_t)IOSurfaceGetHeight((IOSurfaceRef)(uintptr_t)surface_ref);
 }
+
+#define SLAT_TX_PORT_CACHE_CAP 4
+
+typedef struct {
+    IOSurfaceID surface_id;
+    mach_port_t io_port;
+} slat_tx_port_cache_entry_t;
+
+typedef struct {
+    mach_port_t remote_port;
+    os_unfair_lock lock;
+    uint32_t cache_len;
+    uint32_t next_evict;
+    slat_tx_port_cache_entry_t cache[SLAT_TX_PORT_CACHE_CAP];
+} slat_mach_tx_t;
 
 uint64_t slat_mach_tx_connect(
     const uint8_t *service_name,
@@ -512,7 +589,26 @@ uint64_t slat_mach_tx_connect(
         }
         return 0;
     }
-    return (uint64_t)remote_port;
+
+    slat_mach_tx_t *tx = (slat_mach_tx_t *)calloc(1, sizeof(slat_mach_tx_t));
+    if (tx == NULL) {
+        (void)mach_port_deallocate(mach_task_self(), remote_port);
+        if (out_kr != NULL) {
+            *out_kr = KERN_RESOURCE_SHORTAGE;
+        }
+        return 0;
+    }
+    tx->remote_port = remote_port;
+    tx->lock = OS_UNFAIR_LOCK_INIT;
+    return (uint64_t)(uintptr_t)tx;
+}
+
+uint64_t slat_mach_tx_raw_port(uint64_t tx_handle) {
+    if (tx_handle == 0) {
+        return 0;
+    }
+    slat_mach_tx_t *tx = (slat_mach_tx_t *)(uintptr_t)tx_handle;
+    return (uint64_t)tx->remote_port;
 }
 
 int32_t slat_mach_tx_send_iosurface(
@@ -531,7 +627,14 @@ int32_t slat_mach_tx_send_iosurface(
     if (surface_ref == 0) {
         return -1;
     }
-    mach_port_t remote_port = (mach_port_t)tx_handle;
+    if (tx_handle == 0) {
+        if (out_kr != NULL) {
+            *out_kr = KERN_INVALID_NAME;
+        }
+        return -3;
+    }
+    slat_mach_tx_t *tx = (slat_mach_tx_t *)(uintptr_t)tx_handle;
+    mach_port_t remote_port = tx->remote_port;
     if (remote_port == MACH_PORT_NULL) {
         if (out_kr != NULL) {
             *out_kr = KERN_INVALID_NAME;
@@ -539,30 +642,120 @@ int32_t slat_mach_tx_send_iosurface(
         return -3;
     }
 
-    mach_port_t io_port = IOSurfaceCreateMachPort((IOSurfaceRef)(uintptr_t)surface_ref);
+    IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)surface_ref;
+    IOSurfaceID surf_id = IOSurfaceGetID(surf);
+
+    if (surf_id != 0) {
+        mach_port_t evicted_port = MACH_PORT_NULL;
+        os_unfair_lock_lock(&tx->lock);
+        mach_port_t cached_port = MACH_PORT_NULL;
+        for (uint32_t i = 0; i < tx->cache_len; i++) {
+            if (tx->cache[i].surface_id == surf_id) {
+                cached_port = tx->cache[i].io_port;
+                break;
+            }
+        }
+        if (cached_port == MACH_PORT_NULL) {
+            cached_port = IOSurfaceCreateMachPort(surf);
+            if (cached_port == MACH_PORT_NULL) {
+                os_unfair_lock_unlock(&tx->lock);
+                return -2;
+            }
+            if (tx->cache_len < SLAT_TX_PORT_CACHE_CAP) {
+                uint32_t idx = tx->cache_len++;
+                tx->cache[idx].surface_id = surf_id;
+                tx->cache[idx].io_port = cached_port;
+            } else {
+                uint32_t idx = tx->next_evict;
+                tx->next_evict = (idx + 1u) % SLAT_TX_PORT_CACHE_CAP;
+                evicted_port = tx->cache[idx].io_port;
+                tx->cache[idx].surface_id = surf_id;
+                tx->cache[idx].io_port = cached_port;
+            }
+        }
+
+        slat_mach_frame_msg_t msg = {
+            .header = {
+                .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                .msgh_size = (mach_msg_size_t)sizeof(msg),
+                .msgh_remote_port = remote_port,
+                .msgh_local_port = MACH_PORT_NULL,
+                .msgh_voucher_port = MACH_PORT_NULL,
+                .msgh_id = SLAT_MACH_FRAME_MSG_ID,
+            },
+            .body = {
+                .msgh_descriptor_count = 1,
+            },
+            .port_desc = {
+                .name = cached_port,
+                .pad1 = 0,
+                .pad2 = 0,
+                .disposition = MACH_MSG_TYPE_COPY_SEND,
+                .type = MACH_MSG_PORT_DESCRIPTOR,
+            },
+            .slat_id = slat_id,
+            .frame_id = frame_id,
+            .width = width,
+            .height = height,
+            .scale_x100 = scale_x100,
+        };
+
+        kern_return_t kr = mach_msg(
+            &msg.header,
+            MACH_SEND_MSG | MACH_SEND_TIMEOUT | MACH_SEND_OVERRIDE,
+            (mach_msg_size_t)sizeof(msg),
+            0,
+            MACH_PORT_NULL,
+            0,
+            MACH_PORT_NULL
+        );
+        os_unfair_lock_unlock(&tx->lock);
+
+        if (evicted_port != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(mach_task_self(), evicted_port);
+        }
+        if (kr == MACH_MSG_SUCCESS) {
+            return 0;
+        }
+        if (kr != MACH_SEND_TIMED_OUT) {
+            if (out_kr != NULL) {
+                *out_kr = kr;
+            }
+            return -3;
+        }
+        // Queue full under burst: fall through to blocking 1000ms MOVE_SEND outside lock.
+    }
+
+    mach_port_t io_port = IOSurfaceCreateMachPort(surf);
     if (io_port == MACH_PORT_NULL) {
         return -2;
     }
 
-    slat_mach_frame_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-    msg.header.msgh_size = (mach_msg_size_t)sizeof(msg);
-    msg.header.msgh_remote_port = remote_port;
-    msg.header.msgh_local_port = MACH_PORT_NULL;
-    msg.header.msgh_voucher_port = MACH_PORT_NULL;
-    msg.header.msgh_id = SLAT_MACH_FRAME_MSG_ID;
-    msg.body.msgh_descriptor_count = 1;
-    msg.port_desc.name = io_port;
-    msg.port_desc.pad1 = 0;
-    msg.port_desc.pad2 = 0;
-    msg.port_desc.disposition = MACH_MSG_TYPE_MOVE_SEND;
-    msg.port_desc.type = MACH_MSG_PORT_DESCRIPTOR;
-    msg.slat_id = slat_id;
-    msg.frame_id = frame_id;
-    msg.width = width;
-    msg.height = height;
-    msg.scale_x100 = scale_x100;
+    slat_mach_frame_msg_t msg = {
+        .header = {
+            .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+            .msgh_size = (mach_msg_size_t)sizeof(msg),
+            .msgh_remote_port = remote_port,
+            .msgh_local_port = MACH_PORT_NULL,
+            .msgh_voucher_port = MACH_PORT_NULL,
+            .msgh_id = SLAT_MACH_FRAME_MSG_ID,
+        },
+        .body = {
+            .msgh_descriptor_count = 1,
+        },
+        .port_desc = {
+            .name = io_port,
+            .pad1 = 0,
+            .pad2 = 0,
+            .disposition = MACH_MSG_TYPE_MOVE_SEND,
+            .type = MACH_MSG_PORT_DESCRIPTOR,
+        },
+        .slat_id = slat_id,
+        .frame_id = frame_id,
+        .width = width,
+        .height = height,
+        .scale_x100 = scale_x100,
+    };
 
     kern_return_t kr = mach_msg(
         &msg.header,
@@ -585,10 +778,27 @@ int32_t slat_mach_tx_send_iosurface(
 }
 
 void slat_mach_tx_close(uint64_t tx_handle) {
-    mach_port_t remote_port = (mach_port_t)tx_handle;
-    if (remote_port != MACH_PORT_NULL) {
-        (void)mach_port_deallocate(mach_task_self(), remote_port);
+    if (tx_handle == 0) {
+        return;
     }
+    slat_mach_tx_t *tx = (slat_mach_tx_t *)(uintptr_t)tx_handle;
+    mach_port_t task_self = mach_task_self();
+    os_unfair_lock_lock(&tx->lock);
+    for (uint32_t i = 0; i < tx->cache_len; i++) {
+        if (tx->cache[i].io_port != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(task_self, tx->cache[i].io_port);
+            tx->cache[i].io_port = MACH_PORT_NULL;
+        }
+    }
+    tx->cache_len = 0;
+    mach_port_t remote_port = tx->remote_port;
+    tx->remote_port = MACH_PORT_NULL;
+    os_unfair_lock_unlock(&tx->lock);
+
+    if (remote_port != MACH_PORT_NULL) {
+        (void)mach_port_deallocate(task_self, remote_port);
+    }
+    free(tx);
 }
 
 uint64_t slat_mach_test_create_iosurface(int32_t width, int32_t height) {

@@ -624,5 +624,217 @@ test "mach pipe live iosurface loopback transfer with wakeup fd" {
 
         // Sending to an unregistered Slat succeeds on the Mach channel without crashing or leaking.
         sender.send_iosurface(surface, slat_core.SlatId.new(999u64), 2u64, 16u32, 12u32, 200u32)?
+
+        // Exercise TX 4-entry IOSurfaceID Mach port cache eviction (6 distinct surfaces) & coalescing.
+        let slat2 = slat_core.SlatId.new(88u64)
+        assert pipe.register_slat(slat2)
+        for idx in 0i32..6i32 {
+            let w = 16i32 + idx * 4i32
+            let h = 12i32 + idx * 2i32
+            let s = SlatMachSys.test_create_iosurface(w, h)
+            assert s != 0u64
+            defer SlatMachSys.surface_release(s)
+            sender.send_iosurface(s, slat2, (idx + 10i32).to_u64(), w.to_u32(), h.to_u32(), 200u32)?
+            let wb = std.bytes.Bytes.with_capacity(8u64)
+            let wn = std.sys.Net.recv_upto(wake_rx, mut wb, 8u64)?
+            assert wn >= 1u64
+            match pipe.take_latest(slat2) {
+                .Some(fr) => {
+                    assert fr.slat_id == slat2
+                    assert fr.frame_id == (idx + 10i32).to_u64()
+                    assert fr.surface_width() == w.to_u32()
+                    assert fr.surface_height() == h.to_u32()
+                    ReceivedSurfaceFrame.release(move fr)
+                },
+                .None => {
+                    assert false
+                },
+            }
+        }
+        assert pipe.revision(slat2) == 6u64
+        assert pipe.revision(slat) == 1u64
+        assert pipe.unregister_slat(slat2)
+    }
+}
+
+test "direct encoder matches std.json.Writer byte-for-byte on all messages" {
+    let s1 = slat_core.SlatId.new(42u64)
+    let mods = sample_modifiers()
+    let host_cases: Vec<HostMsg> = [
+        HostMsg.Hello {
+            mach_service: "dev.slat.frames.1.2",
+            profile_dir: "/tmp/p\"q\\r",
+            filter_dir: "/tmp/f\nline",
+            widevine_cdm_path: .Some("/tmp/wv"),
+        },
+        HostMsg.CreateSlat {
+            slat_id: s1,
+            url: "https://example.com/a?b=1&c=\"quoted\"\\slash",
+            width_pt: 1200.5f32,
+            height_pt: 800.25f32,
+            scale: 2.0f32,
+            container_id: .None,
+        },
+        HostMsg.PointerEvent {
+            slat_id: s1,
+            kind: .Move,
+            x: 412.5f32,
+            y: -318.25f32,
+            button: .Some(.Right),
+            click_count: 2u32,
+            modifiers: mods,
+        },
+        HostMsg.WheelEvent {
+            slat_id: s1,
+            x: 0.0f32,
+            y: 400.0f32,
+            delta_x: -0.5f32,
+            delta_y: -32.0f32,
+            modifiers: slat_core.Modifiers {},
+        },
+        HostMsg.KeyEvent {
+            slat_id: s1,
+            kind: .Char,
+            key: "\"\\\t",
+            text: .Some("a\nb"),
+            key_code: 74u32,
+            native_key_code: 38u32,
+            modifiers: mods,
+            is_repeat: true,
+        },
+        HostMsg.SetVisibility {
+            slat_id: s1,
+            visible: false,
+            width_pt: 960.0f32,
+            height_pt: 780.0f32,
+            scale: 1.5f32,
+        },
+        HostMsg.SetZoom { slat_id: s1, zoom_level: 1.25 },
+        HostMsg.ScrollTo { slat_id: s1, edge: .Bottom },
+        HostMsg.Navigate { slat_id: s1, url: "https://example.com/日本語/🔥" },
+        HostMsg.FocusSlat { slat_id: s1, focused: false },
+        HostMsg.ReloadFilters,
+        HostMsg.Shutdown,
+    ]
+    for msg in host_cases {
+        let fast_line = msg.to_ndjson_line()
+        let w = std.json.Writer.with_capacity(128u64)
+        write_host_msg(mut w, msg)
+        w.newline()
+        let writer_line = w.finish()
+        assert fast_line == writer_line
+        let decoded = HostMsg.from_ndjson_line(fast_line)?
+        assert decoded == msg
+    }
+
+    let engine_cases: Vec<EngineMsg> = [
+        EngineMsg.Ready { version: 2u32 },
+        EngineMsg.SlatMeta {
+            slat_id: s1,
+            url: "https://example.org/\"test\"",
+            title: "Line1\nLine2\t\\🔥",
+            is_loading: true,
+            can_go_back: false,
+            can_go_forward: true,
+        },
+        EngineMsg.SlatCursor { slat_id: s1, cursor: .ResizeNwse },
+        EngineMsg.SlatBlockedCount { slat_id: s1, total_blocked: 18446744073709551615u64 },
+        EngineMsg.FrameAck { slat_id: s1, frame_id: 999999999999u64 },
+        EngineMsg.PasskeyCreateRequested {
+            slat_id: s1,
+            request_id: 7u64,
+            origin: "https://github.com",
+            rp_id: .None,
+            challenge: "abc",
+            user_id: "uid",
+            user_name: "u",
+            user_display_name: "U",
+            algorithms: .Some([.Some(-7i32), .None, .Some(-257i32)]),
+            exclude: ["c1", "c2"],
+            user_verification: .None,
+            attachment: .Some("platform"),
+            attestation: .None,
+            has_unsupported_extensions: true,
+        },
+    ]
+    for msg in engine_cases {
+        let fast_line = msg.to_ndjson_line()
+        let w = std.json.Writer.with_capacity(128u64)
+        write_engine_msg(mut w, msg)
+        w.newline()
+        let writer_line = w.finish()
+        assert fast_line == writer_line
+        let decoded = EngineMsg.from_ndjson_line(fast_line)?
+        assert decoded == msg
+    }
+}
+
+test "decode handles reordered keys, escapes, unknown fields, and rejects malformed inputs" {
+    // Reordered fields, extra whitespace, scientific float, unknown nested field, escaped key & value.
+    let messy_host = "  { \"pointer_event\" : { \"extra\": [1, {\"k\": true}], \"modifiers\": { \"opt\": false, \"ctrl\": true, \"shift\": false, \"cmd\": true }, \"click_count\": 2, \"button\": \"\\u0072ight\", \"y\": 1.5e2, \"x\": -0.25, \"\\u006bind\": \"down\", \"slat_id\": 18446744073709551615 } }  \r\n"
+    let decoded_host = HostMsg.from_ndjson_line(messy_host)?
+    assert decoded_host == HostMsg.PointerEvent {
+        slat_id: slat_core.SlatId.new(18446744073709551615u64),
+        kind: .Down,
+        x: -0.25f32,
+        y: 150.0f32,
+        button: .Some(.Right),
+        click_count: 2u32,
+        modifiers: slat_core.Modifiers { cmd: true, shift: false, ctrl: true, opt: false },
+    }
+
+    // Surrogate pair decoding in string payload.
+    let emoji_nav = "{\"navigate\":{\"slat_id\":5,\"url\":\"https://ex.test/\\uD83D\\uDD25\"}}\n"
+    let nav = HostMsg.from_ndjson_line(emoji_nav)?
+    assert nav == HostMsg.Navigate {
+        slat_id: slat_core.SlatId.new(5u64),
+        url: "https://ex.test/🔥",
+    }
+
+    // Escaped key in EngineMsg + unknown field.
+    let messy_engine = "{\"\\u0072eady\":{\"unknown\":null,\"ver\\u0073ion\":2}}\r\n"
+    assert EngineMsg.from_ndjson_line(messy_engine)? == EngineMsg.Ready { version: 2u32 }
+
+    // Malformed / invalid HostMsg lines must fail.
+    let bad_host_lines: Vec<str> = [
+        "",
+        "   \n",
+        "{",
+        "{}",
+        "[]",
+        "123",
+        "\"unknown_unit\"",
+        "{\"unknown_tag\":{}}",
+        "{\"close_slat\":{\"slat_id\":1},\"stop\":{\"slat_id\":2}}",
+        "{\"close_slat\":{\"slat_id\":1}} trailing",
+        "{\"close_slat\":{}}",
+        "{\"close_slat\":{\"slat_id\":-1}}",
+        "{\"close_slat\":{\"slat_id\":1.5}}",
+        "{\"focus_slat\":{\"slat_id\":1,\"focused\":\"true\"}}",
+        "{\"scroll_to\":{\"slat_id\":1,\"edge\":\"middle\"}}",
+        "{\"pointer_event\":{\"slat_id\":1,\"kind\":\"move\",\"x\":0,\"y\":0,\"click_count\":4294967296,\"modifiers\":{\"cmd\":false,\"shift\":false,\"ctrl\":false,\"opt\":false}}}",
+        "{\"pointer_event\":{\"slat_id\":1,\"kind\":\"move\",\"x\":0,\"y\":0,\"click_count\":1}}",
+    ]
+    for bad in bad_host_lines {
+        let r = try { HostMsg.from_ndjson_line(bad)? }
+        assert r is .Err(_)
+    }
+
+    // Malformed / invalid EngineMsg lines must fail.
+    let bad_engine_lines: Vec<str> = [
+        "",
+        "\"shutdown\"",
+        "{}",
+        "{\"ready\":{}}",
+        "{\"ready\":{\"version\":4294967296}}",
+        "{\"ready\":{\"version\":\"2\"}}",
+        "{\"ready\":{\"version\":2}} extra",
+        "{\"slat_cursor\":{\"slat_id\":1,\"cursor\":\"bogus\"}}",
+        "{\"frame_ack\":{\"slat_id\":1,\"frame_id\":2},\"ready\":{\"version\":2}}",
+        "{\"passkey_create_requested\":{\"slat_id\":1,\"request_id\":1,\"origin\":\"o\",\"challenge\":\"c\",\"user_id\":\"u\",\"user_name\":\"n\",\"user_display_name\":\"d\",\"algorithms\":[2147483648],\"exclude\":[],\"has_unsupported_extensions\":false}}",
+    ]
+    for bad in bad_engine_lines {
+        let r = try { EngineMsg.from_ndjson_line(bad)? }
+        assert r is .Err(_)
     }
 }
