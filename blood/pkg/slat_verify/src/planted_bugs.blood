@@ -1,0 +1,191 @@
+namespace slat_verify
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _: bool = try {
+        std.sys.Stdio.write_out("${s}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn report_caught(
+    suite: str,
+    bug: str,
+    refine_steps: u64,
+    summary: CaughtBugSummary,
+) needs { std.sys.Stdio } {
+    write_line(
+        "[slat_verify] CAUGHT ${suite} (bug=${bug}): refine_witness=${refine_steps} steps, tape_shrink=${summary.draws_before}->${summary.draws_after} draws (${summary.shrink_replays} replays), token=${summary.token}",
+    )
+}
+
+/// Verifies that ALL 4 verification suites deterministically catch AND shrink their planted bugs:
+/// 1. `ui-state-machine`       (`stale-modal-mode`)
+/// 2. `engine-ipc-recovery`    (`drop-restore-slat`)
+/// 3. `deadbolt-passkey-async` (`lost-save-race`)
+/// 4. `osr-frame-pipeline`     (`accept-stale-frame`)
+///
+/// Exits 0 ONLY when every suite catches its planted bug via both formal `Spec.try_refine` /
+/// `Spec.try_linearizable` and shrinking `verify.check` tape campaigns, printing each shrunk
+/// witness length and deterministic `bt1_` replay token.
+priv fn run_all_planted_bugs() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock,
+        std.tasks.Tasks,
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+        slat_app.SlatMacSys,
+    }
+{
+    provide {
+        slat_app.SlatMacPlatformFake(slat_app.FakeMacConfig {}),
+    } {
+        let break_checks: Vec<verify.BreakVerdict> = []
+        let failed = false
+
+        // --- 1. ui-state-machine: stale-modal-mode ---
+        let ui_refine_bug = run_ui_refinement_proof(true)
+        let ui_refine_steps: u64 = match ui_refine_bug {
+            .Violated { witness: .Edge { steps, .. }, .. } => steps.len()
+            _ => 0u64
+        }
+        break_checks.push(verify.breaks("ui-state-machine/refine:${BUG_UI_STALE_MODAL}", ui_refine_bug, verify.BreakOptions {}))
+
+        let ui_tape_bug = run_ui_campaign(42u64, 40u64, true)
+        match extract_caught_summary("ui-state-machine", BUG_UI_STALE_MODAL, ui_tape_bug) {
+            .Ok(summary) => {
+                if summary.draws_after > summary.draws_before || summary.token == "<none>" {
+                    std.sys.Stdio.eprintln("ERROR: ui-state-machine failed to shrink or emit replay token")
+                    failed = true
+                } else {
+                    report_caught("ui-state-machine", BUG_UI_STALE_MODAL, ui_refine_steps, summary)
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("ERROR: ${err}")
+                failed = true
+            }
+        }
+        break_checks.push(verify.breaks("ui-state-machine/campaign:${BUG_UI_STALE_MODAL}", ui_tape_bug, verify.BreakOptions {}))
+
+        // --- 2. engine-ipc-recovery: drop-restore-slat ---
+        let eng_refine_bug = run_engine_refinement_proof(true)
+        let eng_refine_steps: u64 = match eng_refine_bug {
+            .Violated { witness: .Edge { steps, .. }, .. } => steps.len()
+            _ => 0u64
+        }
+        break_checks.push(verify.breaks("engine-ipc-recovery/refine:${BUG_ENGINE_DROP_RESTORE}", eng_refine_bug, verify.BreakOptions {}))
+
+        let eng_tape_bug = run_engine_ipc_campaign(42u64, 40u64, true)
+        match extract_caught_summary("engine-ipc-recovery", BUG_ENGINE_DROP_RESTORE, eng_tape_bug) {
+            .Ok(summary) => {
+                if summary.draws_after > summary.draws_before || summary.token == "<none>" {
+                    std.sys.Stdio.eprintln("ERROR: engine-ipc-recovery failed to shrink or emit replay token")
+                    failed = true
+                } else {
+                    report_caught("engine-ipc-recovery", BUG_ENGINE_DROP_RESTORE, eng_refine_steps, summary)
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("ERROR: ${err}")
+                failed = true
+            }
+        }
+        break_checks.push(verify.breaks("engine-ipc-recovery/campaign:${BUG_ENGINE_DROP_RESTORE}", eng_tape_bug, verify.BreakOptions {}))
+
+        // --- 3. deadbolt-passkey-async: lost-save-race ---
+        let db_refine_bug = run_deadbolt_refinement_proof(true)
+        let db_refine_steps: u64 = match db_refine_bug {
+            .Violated { witness: .Edge { steps, .. }, .. } => steps.len()
+            _ => 0u64
+        }
+        break_checks.push(verify.breaks("deadbolt-passkey-async/refine:${BUG_DEADBOLT_LOST_SAVE}", db_refine_bug, verify.BreakOptions {}))
+
+        let db_lin_bug = run_deadbolt_linearizability_proof(true)
+        break_checks.push(verify.breaks("deadbolt-passkey-async/linear:${BUG_DEADBOLT_LOST_SAVE}", db_lin_bug, verify.BreakOptions {}))
+
+        let db_tape_bug = run_deadbolt_campaign(42u64, 40u64, true)
+        match extract_caught_summary("deadbolt-passkey-async", BUG_DEADBOLT_LOST_SAVE, db_tape_bug) {
+            .Ok(summary) => {
+                if summary.draws_after > summary.draws_before || summary.token == "<none>" {
+                    std.sys.Stdio.eprintln("ERROR: deadbolt-passkey-async failed to shrink or emit replay token")
+                    failed = true
+                } else {
+                    report_caught("deadbolt-passkey-async", BUG_DEADBOLT_LOST_SAVE, db_refine_steps, summary)
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("ERROR: ${err}")
+                failed = true
+            }
+        }
+        break_checks.push(verify.breaks("deadbolt-passkey-async/campaign:${BUG_DEADBOLT_LOST_SAVE}", db_tape_bug, verify.BreakOptions {}))
+
+        // --- 4. osr-frame-pipeline: accept-stale-frame ---
+        let osr_refine_bug = run_osr_refinement_proof(true)
+        let osr_refine_steps: u64 = match osr_refine_bug {
+            .Violated { witness: .Edge { steps, .. }, .. } => steps.len()
+            _ => 0u64
+        }
+        break_checks.push(verify.breaks("osr-frame-pipeline/refine:${BUG_OSR_ACCEPT_STALE}", osr_refine_bug, verify.BreakOptions {}))
+
+        let osr_tape_bug = run_osr_campaign(42u64, 40u64, true)
+        match extract_caught_summary("osr-frame-pipeline", BUG_OSR_ACCEPT_STALE, osr_tape_bug) {
+            .Ok(summary) => {
+                if summary.draws_after > summary.draws_before || summary.token == "<none>" {
+                    std.sys.Stdio.eprintln("ERROR: osr-frame-pipeline failed to shrink or emit replay token")
+                    failed = true
+                } else {
+                    report_caught("osr-frame-pipeline", BUG_OSR_ACCEPT_STALE, osr_refine_steps, summary)
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("ERROR: ${err}")
+                failed = true
+            }
+        }
+        break_checks.push(verify.breaks("osr-frame-pipeline/campaign:${BUG_OSR_ACCEPT_STALE}", osr_tape_bug, verify.BreakOptions {}))
+
+        match verify.all_break(break_checks) {
+            .Ok(n) => {
+                if failed {
+                    return 1u8
+                }
+                write_line(
+                    "[slat_verify] PASS: all 4 planted bugs deterministically caught and shrunk (${n} mutation checks verified)",
+                )
+                0u8
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("ERROR: planted-bug break gate failed: ${msg}")
+                1u8
+            }
+        }
+    }
+}
+
+/// Public planted-bug verification driver verifying all 4 suites catch and shrink their planted bugs.
+pub fn verify_bugs() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock,
+        std.tasks.Tasks,
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, slat_ipc.SlatIpcFdSys,
+        slat_app.SlatMacSys,
+    }
+{
+    run_all_planted_bugs()
+}
+
+/// Package entrypoint (`blood run slat_verify.main`) wiring host & FFI capabilities for `verify_bugs`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        slat_core.SlatSqliteSys,
+        slat_ipc.SlatMachSys,
+        slat_ipc.SlatIpcFdSys,
+        slat_app.SlatMacSys,
+    } {
+        verify_bugs()
+    }
+}

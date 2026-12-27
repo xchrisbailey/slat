@@ -1,0 +1,757 @@
+namespace slat_verify
+
+priv const OSR_WIDTHS: [f32; 4] = [640.0f32, 800.0f32, 1200.0f32, 1440.0f32]
+priv const OSR_HEIGHTS: [f32; 3] = [480.0f32, 600.0f32, 900.0f32]
+priv const OSR_SCALES: [f32; 2] = [1.0f32, 2.0f32]
+
+// ===========================================================================
+// Part 1: Pure `pkg/verify` Formal Model + Snapshot-Backed Refinement
+//         against real `slat_engine.SlatViewport`,
+//         `slat_engine.evaluate_accelerated_frame_with_content`,
+//         and `slat_app.SurfaceSlotTable`
+// ===========================================================================
+
+priv const OSR_PROFILE_W: [f32; 4] = [800.0f32, 640.0f32, 1200.0f32, 1440.0f32]
+priv const OSR_PROFILE_H: [f32; 4] = [600.0f32, 480.0f32, 900.0f32, 900.0f32]
+priv const OSR_PROFILE_S: [f32; 4] = [2.0f32, 1.0f32, 2.0f32, 1.0f32]
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OsrModelState {
+    pub profile_idx: u8
+    pub resize_pending: bool
+    pub hidden: bool
+    pub surf_mask: u8
+    pub stale_accepted: bool
+    pub zero_accepted: bool
+    pub hidden_painted: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OsrModelAction {
+    ResizeTo(u8),
+    DeliverExactFrame,
+    DeliverRoundingFrame,
+    DeliverStalePreResizeFrame,
+    DeliverLetterboxedFrame,
+    DeliverZeroFrame,
+    SetHidden(bool),
+    RegisterSurface(u8),
+    UnregisterSurface(u8),
+}
+
+@derive(Copy, Eq)
+pub struct OsrModel {}
+
+impl verify.Named<OsrModelAction> for OsrModel {
+    fn action_name(_m: OsrModel, a: OsrModelAction) -> str {
+        match a {
+            .ResizeTo(i) => "ResizeTo(${i})"
+            .DeliverExactFrame => "DeliverExactFrame"
+            .DeliverRoundingFrame => "DeliverRoundingFrame"
+            .DeliverStalePreResizeFrame => "DeliverStalePreResizeFrame"
+            .DeliverLetterboxedFrame => "DeliverLetterboxedFrame"
+            .DeliverZeroFrame => "DeliverZeroFrame"
+            .SetHidden(h) => if h { "SetHidden(true)" } else { "SetHidden(false)" }
+            .RegisterSurface(id) => "RegisterSurface(${id})"
+            .UnregisterSurface(id) => "UnregisterSurface(${id})"
+        }
+    }
+}
+
+impl verify.Model<OsrModelState, OsrModelAction> for OsrModel {
+    fn init(_m: OsrModel, mut out: Vec<OsrModelState>) {
+        out.push(OsrModelState {
+            profile_idx: 0u8,
+            resize_pending: false,
+            hidden: false,
+            surf_mask: 0u8,
+            stale_accepted: false,
+            zero_accepted: false,
+            hidden_painted: false,
+        })
+    }
+
+    fn actions(_m: OsrModel, _s: OsrModelState, mut out: Vec<OsrModelAction>) {
+        out.push(.ResizeTo(0u8))
+        out.push(.ResizeTo(1u8))
+        out.push(.ResizeTo(2u8))
+        out.push(.ResizeTo(3u8))
+        out.push(.DeliverExactFrame)
+        out.push(.DeliverRoundingFrame)
+        out.push(.DeliverStalePreResizeFrame)
+        out.push(.DeliverLetterboxedFrame)
+        out.push(.DeliverZeroFrame)
+        out.push(.SetHidden(true))
+        out.push(.SetHidden(false))
+        out.push(.RegisterSurface(1u8))
+        out.push(.RegisterSurface(2u8))
+        out.push(.UnregisterSurface(1u8))
+        out.push(.UnregisterSurface(2u8))
+    }
+
+    fn step(_m: OsrModel, s: OsrModelState, a: OsrModelAction) -> Option<OsrModelState> {
+        match a {
+            .ResizeTo(idx) => {
+                if idx >= 4u8 { return .None }
+                let changed = idx != s.profile_idx
+                .Some(OsrModelState {
+                    profile_idx: idx,
+                    resize_pending: if changed { true } else { s.resize_pending },
+                    ..s
+                })
+            }
+            .DeliverExactFrame | .DeliverRoundingFrame => {
+                if s.hidden {
+                    // Hidden Slat suppresses paint while retaining resize_pending state.
+                    .Some(s)
+                } else {
+                    .Some(OsrModelState { resize_pending: false, ..s })
+                }
+            }
+            .DeliverStalePreResizeFrame | .DeliverLetterboxedFrame | .DeliverZeroFrame => {
+                // Must NEVER clear resize_pending or mark stale/zero accepted.
+                .Some(s)
+            }
+            .SetHidden(h) => .Some(OsrModelState { hidden: h, ..s }),
+            .RegisterSurface(id) => {
+                if id == 0u8 || id > 2u8 { return .None }
+                let bit: u8 = 1u8 << (id - 1u8)
+                .Some(OsrModelState { surf_mask: s.surf_mask | bit, ..s })
+            }
+            .UnregisterSurface(id) => {
+                if id == 0u8 || id > 2u8 { return .None }
+                let bit: u8 = 1u8 << (id - 1u8)
+                .Some(OsrModelState { surf_mask: s.surf_mask & (255u8 ^ bit), ..s })
+            }
+        }
+    }
+
+    fn check(_m: OsrModel, s: OsrModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant("never-accept-stale-during-resize", .Custom("stale frame accepted while resize_pending")))
+        }
+        if s.zero_accepted {
+            broken.push(verify.FailureId.invariant("zero-frame-dropped", .Custom("zero-dimension frame accepted")))
+        }
+        if s.hidden_painted {
+            broken.push(verify.FailureId.invariant("hidden-slat-suppresses-paint", .Custom("hidden Slat accepted accelerated paint")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct OsrCoreSnap {
+    pub profile_idx: u8
+    pub resize_pending: bool
+    pub prev_px: (u32, u32)
+    pub hidden: bool
+    pub surf_mask: u8
+    pub stale_accepted: bool
+    pub zero_accepted: bool
+    pub hidden_painted: bool
+}
+
+/// Concrete SUT wrapping real `slat_engine.SlatViewport` + `slat_app.SurfaceSlotTable`.
+pub struct OsrCoreSut {
+    pub profile_idx: u8
+    pub viewport: slat_engine.SlatViewport
+    pub prev_px: (u32, u32)
+    pub hidden: bool
+    pub slots: slat_app.SurfaceSlotTable
+    pub stale_accepted: bool
+    pub zero_accepted: bool
+    pub hidden_painted: bool
+    pub accept_stale_bug: bool
+}
+
+pub fn OsrCoreSut.new(accept_stale_bug: bool) -> OsrCoreSut {
+    let vp = slat_engine.SlatViewport.new(OSR_PROFILE_W[0u64], OSR_PROFILE_H[0u64], OSR_PROFILE_S[0u64])
+    let init_px = vp.expected_pixel_size()
+    OsrCoreSut {
+        profile_idx: 0u8,
+        viewport: vp,
+        prev_px: init_px,
+        hidden: false,
+        slots: slat_app.SurfaceSlotTable.new(),
+        stale_accepted: false,
+        zero_accepted: false,
+        hidden_painted: false,
+        accept_stale_bug,
+    }
+}
+
+priv fn osr_project(obs: OsrModelState) -> OsrModelState from {} {
+    obs
+}
+
+priv fn sut_surf_mask(slots: slat_app.SurfaceSlotTable) -> u8 {
+    let mask: u8 = 0u8
+    if slots.lookup(slat_core.SlatId.new(1u64)) is .Some(_) {
+        mask = mask | 1u8
+    }
+    if slots.lookup(slat_core.SlatId.new(2u64)) is .Some(_) {
+        mask = mask | 2u8
+    }
+    mask
+}
+
+impl verify.Sut<OsrModelState, OsrModelAction> for OsrCoreSut {
+    fn reset(mut sut: OsrCoreSut) {
+        let vp = slat_engine.SlatViewport.new(OSR_PROFILE_W[0u64], OSR_PROFILE_H[0u64], OSR_PROFILE_S[0u64])
+        sut.profile_idx = 0u8
+        sut.prev_px = vp.expected_pixel_size()
+        sut.viewport = vp
+        sut.hidden = false
+        sut.slots = slat_app.SurfaceSlotTable.new()
+        sut.stale_accepted = false
+        sut.zero_accepted = false
+        sut.hidden_painted = false
+    }
+
+    fn apply(mut sut: OsrCoreSut, a: OsrModelAction) fails { verify.Refused } {
+        match a {
+            .ResizeTo(idx) => {
+                if idx >= 4u8 { fail verify.Refused {} }
+                let before_px = sut.viewport.expected_pixel_size()
+                let before_gen = sut.viewport.resize_generation
+                let changed = sut.viewport.apply_resize(
+                    OSR_PROFILE_W[idx.to_u64()],
+                    OSR_PROFILE_H[idx.to_u64()],
+                    OSR_PROFILE_S[idx.to_u64()],
+                )
+                if changed {
+                    sut.prev_px = before_px
+                }
+                if sut.viewport.resize_generation < before_gen {
+                    fail verify.Refused {}
+                }
+                sut.profile_idx = idx
+            }
+            .DeliverExactFrame => {
+                if sut.hidden {
+                    return
+                }
+                let exp = sut.viewport.expected_pixel_size()
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(sut.viewport, exp, .None)
+                match dec {
+                    .Accept { clear_resize_pending, .. } => {
+                        if clear_resize_pending {
+                            sut.viewport.resize_pending = false
+                            sut.viewport.last_accepted_generation = sut.viewport.resize_generation
+                        }
+                    }
+                    .DropTransientMismatch => fail verify.Refused {},
+                }
+            }
+            .DeliverRoundingFrame => {
+                if sut.hidden {
+                    return
+                }
+                let exp = sut.viewport.expected_pixel_size()
+                let coded = (exp.0 + 2u32, if exp.1 > 1u32 { exp.1 - 1u32 } else { 1u32 })
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(sut.viewport, coded, .None)
+                match dec {
+                    .Accept { width, height, clear_resize_pending } => {
+                        if width > exp.0 || height > exp.1 {
+                            fail verify.Refused {}
+                        }
+                        if clear_resize_pending {
+                            sut.viewport.resize_pending = false
+                            sut.viewport.last_accepted_generation = sut.viewport.resize_generation
+                        }
+                    }
+                    .DropTransientMismatch => fail verify.Refused {},
+                }
+            }
+            .DeliverStalePreResizeFrame => {
+                if sut.hidden {
+                    return
+                }
+                let exp = sut.viewport.expected_pixel_size()
+                let stale = if sut.prev_px != exp { sut.prev_px } else { (exp.0 + 160u32, exp.1 + 120u32) }
+                let was_pending = sut.viewport.resize_pending
+                if sut.accept_stale_bug && was_pending {
+                    // Planted bug: accept stale frame and clear resize_pending anyway.
+                    sut.viewport.resize_pending = false
+                    sut.stale_accepted = true
+                    return
+                }
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(sut.viewport, stale, .None)
+                match dec {
+                    .Accept { .. } => {
+                        if was_pending {
+                            sut.stale_accepted = true
+                        }
+                    }
+                    .DropTransientMismatch => {}
+                }
+            }
+            .DeliverLetterboxedFrame => {
+                if sut.hidden {
+                    return
+                }
+                let exp = sut.viewport.expected_pixel_size()
+                let content_w = if exp.0 > 80u32 { exp.0 - 80u32 } else { 1u32 }
+                let was_pending = sut.viewport.resize_pending
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(sut.viewport, exp, .Some((content_w, exp.1)))
+                match dec {
+                    .Accept { .. } => {
+                        if was_pending {
+                            sut.stale_accepted = true
+                        }
+                    }
+                    .DropTransientMismatch => {}
+                }
+            }
+            .DeliverZeroFrame => {
+                let exp = sut.viewport.expected_pixel_size()
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(sut.viewport, (0u32, exp.1), .None)
+                if dec is .Accept { .. } {
+                    sut.zero_accepted = true
+                }
+            }
+            .SetHidden(h) => {
+                sut.hidden = h
+            }
+            .RegisterSurface(id) => {
+                if id == 0u8 || id > 2u8 { fail verify.Refused {} }
+                let _ = sut.slots.ensure_slot(slat_core.SlatId.new(id.to_u64()))
+            }
+            .UnregisterSurface(id) => {
+                if id == 0u8 || id > 2u8 { fail verify.Refused {} }
+                let _ = sut.slots.remove(slat_core.SlatId.new(id.to_u64()))
+            }
+        }
+    }
+
+    fn observe(sut: OsrCoreSut) -> OsrModelState {
+        OsrModelState {
+            profile_idx: sut.profile_idx,
+            resize_pending: sut.viewport.resize_pending,
+            hidden: sut.hidden,
+            surf_mask: sut_surf_mask(sut.slots),
+            stale_accepted: sut.stale_accepted,
+            zero_accepted: sut.zero_accepted,
+            hidden_painted: sut.hidden_painted,
+        }
+    }
+}
+
+impl verify.Snapshot<OsrCoreSnap> for OsrCoreSut {
+    fn save(sut: OsrCoreSut) -> OsrCoreSnap {
+        OsrCoreSnap {
+            profile_idx: sut.profile_idx,
+            resize_pending: sut.viewport.resize_pending,
+            prev_px: sut.prev_px,
+            hidden: sut.hidden,
+            surf_mask: sut_surf_mask(sut.slots),
+            stale_accepted: sut.stale_accepted,
+            zero_accepted: sut.zero_accepted,
+            hidden_painted: sut.hidden_painted,
+        }
+    }
+
+    fn restore(mut sut: OsrCoreSut, move snap: OsrCoreSnap) {
+        let vp = slat_engine.SlatViewport.new(
+            OSR_PROFILE_W[snap.profile_idx.to_u64()],
+            OSR_PROFILE_H[snap.profile_idx.to_u64()],
+            OSR_PROFILE_S[snap.profile_idx.to_u64()],
+        )
+        vp.resize_pending = snap.resize_pending
+        sut.profile_idx = snap.profile_idx
+        sut.viewport = vp
+        sut.prev_px = snap.prev_px
+        sut.hidden = snap.hidden
+        sut.slots = slat_app.SurfaceSlotTable.new()
+        if (snap.surf_mask & 1u8) != 0u8 {
+            let _ = sut.slots.ensure_slot(slat_core.SlatId.new(1u64))
+        }
+        if (snap.surf_mask & 2u8) != 0u8 {
+            let _ = sut.slots.ensure_slot(slat_core.SlatId.new(2u64))
+        }
+        sut.stale_accepted = snap.stale_accepted
+        sut.zero_accepted = snap.zero_accepted
+        sut.hidden_painted = snap.hidden_painted
+    }
+}
+
+/// Runs exhaustive `pkg/verify` exploration + snapshot-backed refinement for the OSR frame pipeline.
+pub fn run_osr_refinement_proof(accept_stale_bug: bool) -> verify.Proof<OsrModelAction> {
+    let sp = verify.spec<OsrModel, OsrModelState, OsrModelAction>(OsrModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "osr-frame-pipeline-explore",
+        max_states: .Some(4096u64),
+        deadlock: true,
+    })
+    if !proof_is_ok(explored.verdict) {
+        return explored.verdict
+    }
+    let sut = OsrCoreSut.new(accept_stale_bug)
+    sp.try_refine<OsrModel, OsrCoreSut, OsrModelState, OsrModelAction, OsrModelState, OsrCoreSnap>(
+        explored.space,
+        mut sut,
+        verify.RefineOptions { name: "osr-frame-pipeline-refine" },
+        osr_project,
+    )
+}
+
+// ===========================================================================
+// Part 2: Concurrent Real `MachSurfacePipe` + `IOSurfaceRef` + `SlatViewport`
+//         Seeded Campaign (mirroring Rust `osr-frame-pipeline` concurrency: 2)
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OsrLiveAction {
+    Resize { w_idx: u8, h_idx: u8, scale_idx: u8 },
+    DeliverExactFrame,
+    DeliverRoundingFrame { dx: i8, dy: i8 },
+    DeliverStalePreResizeFrame,
+    DeliverLetterboxedFrame,
+    DeliverZeroFrame,
+    SetHidden { hidden: bool },
+    RegisterSurface { slat_id: u64 },
+    UnregisterSurface { slat_id: u64 },
+}
+
+priv linear struct OsrSharedState {
+    pub pipe: slat_ipc.MachSurfacePipe
+    pub sender: slat_ipc.MachSurfaceSender
+    pub viewport: slat_engine.SlatViewport
+    pub prev_px: (u32, u32)
+    pub hidden: bool = false
+    pub last_gen: u64 = 0u64
+    pub registered: [bool; 4] = [false, false, false, false]
+    pub slots: slat_app.SurfaceSlotTable
+    pub accept_stale_bug: bool
+    pub violation: Option<str> = .None
+    pub frames_transmitted: u64 = 0u64
+}
+
+priv fn release_osr_shared(
+    move handle: std.sync.Shared<std.sync.Mutex<OsrSharedState>>,
+) needs { slat_ipc.SlatMachSys } {
+    std.sync.Shared.release_mutex_with(move handle) { move st =>
+        match st {
+            OsrSharedState { pipe, sender, .. } => {
+                sender.close()
+                pipe.close()
+            }
+        }
+    }
+}
+
+priv fn apply_osr_live_action(
+    shared: view std.sync.Shared<std.sync.Mutex<OsrSharedState>>,
+    action: OsrLiveAction,
+) needs { slat_ipc.SlatMachSys } {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.violation is .Some(_) {
+            return
+        }
+        match action {
+            .Resize { w_idx, h_idx, scale_idx } => {
+                let before_px = st.viewport.expected_pixel_size()
+                let before_gen = st.viewport.resize_generation
+                let w = OSR_WIDTHS[w_idx.to_u64() % 4u64]
+                let h = OSR_HEIGHTS[h_idx.to_u64() % 3u64]
+                let s = OSR_SCALES[scale_idx.to_u64() % 2u64]
+                let changed = st.viewport.apply_resize(w, h, s)
+                if changed {
+                    st.prev_px = before_px
+                }
+                if st.viewport.resize_generation < before_gen || st.viewport.resize_generation < st.last_gen {
+                    st.violation = .Some("generation-monotonic: resize_generation regressed")
+                    return
+                }
+                st.last_gen = st.viewport.resize_generation
+            }
+            .DeliverExactFrame => {
+                if st.hidden {
+                    return
+                }
+                let exp = st.viewport.expected_pixel_size()
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(st.viewport, exp, .None)
+                match dec {
+                    .Accept { width, height, clear_resize_pending } => {
+                        if width > exp.0 || height > exp.1 {
+                            st.violation = .Some("clamped-to-expected: (${width}x${height}) > (${exp.0}x${exp.1})")
+                            return
+                        }
+                        if !clear_resize_pending {
+                            st.violation = .Some("matching-clears-pending: exact frame did not clear resize_pending")
+                            return
+                        }
+                        st.viewport.resize_pending = false
+                        st.viewport.last_accepted_generation = st.viewport.resize_generation
+                        // Exercise real Mach IOSurface round-trip whenever Slat 1 is registered.
+                        if st.registered[1u64] {
+                            let surf = slat_ipc.SlatMachSys.test_create_iosurface(width.to_i32(), height.to_i32())
+                            if surf != 0u64 {
+                                let fid = st.frames_transmitted + 1u64
+                                let send_res = try {
+                                    st.sender.send_iosurface(
+                                        surf,
+                                        slat_core.SlatId.new(1u64),
+                                        fid,
+                                        width,
+                                        height,
+                                        st.viewport.scale_x100(),
+                                    )?
+                                }
+                                slat_ipc.SlatMachSys.surface_release(surf)
+                                if send_res is .Ok(()) {
+                                    st.frames_transmitted = fid
+                                    let _ = st.slots.record_frame(slat_core.SlatId.new(1u64), fid, width, height)
+                                }
+                            }
+                        }
+                    }
+                    .DropTransientMismatch => {
+                        st.violation = .Some("matching-frame-accepted: exact frame unexpectedly dropped")
+                    }
+                }
+            }
+            .DeliverRoundingFrame { dx, dy } => {
+                if st.hidden {
+                    return
+                }
+                let exp = st.viewport.expected_pixel_size()
+                let cw_i = exp.0.to_i64() + dx.to_i64()
+                let ch_i = exp.1.to_i64() + dy.to_i64()
+                let cw = if cw_i > 1i64 { cw_i.to_u32() } else { 1u32 }
+                let ch = if ch_i > 1i64 { ch_i.to_u32() } else { 1u32 }
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(st.viewport, (cw, ch), .None)
+                match dec {
+                    .Accept { width, height, clear_resize_pending } => {
+                        if width > exp.0 || height > exp.1 {
+                            st.violation = .Some("clamped-to-expected: rounding frame (${width}x${height}) > (${exp.0}x${exp.1})")
+                            return
+                        }
+                        if !clear_resize_pending {
+                            st.violation = .Some("matching-clears-pending: rounding frame did not clear resize_pending")
+                            return
+                        }
+                        st.viewport.resize_pending = false
+                        st.viewport.last_accepted_generation = st.viewport.resize_generation
+                    }
+                    .DropTransientMismatch => {
+                        st.violation = .Some("matching-frame-accepted: +-2px rounding frame unexpectedly dropped")
+                    }
+                }
+            }
+            .DeliverStalePreResizeFrame => {
+                if st.hidden {
+                    return
+                }
+                let exp = st.viewport.expected_pixel_size()
+                let stale = if st.prev_px != exp { st.prev_px } else { (exp.0 + 160u32, exp.1 + 120u32) }
+                let was_pending = st.viewport.resize_pending
+                if st.accept_stale_bug && was_pending {
+                    // Planted bug: accept stale frame and clear resize_pending anyway.
+                    st.viewport.resize_pending = false
+                    st.violation = .Some("never-accept-stale-during-resize: stale pre-resize frame accepted while resize_pending was true")
+                    return
+                }
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(st.viewport, stale, .None)
+                if dec is .Accept { .. } {
+                    if was_pending {
+                        st.violation = .Some("never-accept-stale-during-resize: stale frame accepted while resize_pending was true")
+                    }
+                }
+            }
+            .DeliverLetterboxedFrame => {
+                if st.hidden {
+                    return
+                }
+                let exp = st.viewport.expected_pixel_size()
+                let cw = if exp.0 > 80u32 { exp.0 - 80u32 } else { 1u32 }
+                let was_pending = st.viewport.resize_pending
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(st.viewport, exp, .Some((cw, exp.1)))
+                if dec is .Accept { .. } {
+                    if was_pending {
+                        st.violation = .Some("never-accept-stale-during-resize: letterboxed frame accepted while resize_pending was true")
+                    }
+                }
+            }
+            .DeliverZeroFrame => {
+                let exp = st.viewport.expected_pixel_size()
+                let dec = slat_engine.evaluate_accelerated_frame_with_content(st.viewport, (0u32, exp.1), .None)
+                if dec is .Accept { .. } {
+                    st.violation = .Some("zero-frame-dropped: zero-dimension frame accepted")
+                }
+            }
+            .SetHidden { hidden } => {
+                st.hidden = hidden
+            }
+            .RegisterSurface { slat_id } => {
+                let sid = slat_core.SlatId.new(slat_id)
+                let _ = st.pipe.register_slat(sid)
+                let _ = st.slots.ensure_slot(sid)
+                if slat_id < 4u64 {
+                    st.registered[slat_id] = true
+                }
+            }
+            .UnregisterSurface { slat_id } => {
+                let sid = slat_core.SlatId.new(slat_id)
+                // Release any pending frame cleanly before unregistering.
+                if st.pipe.take_latest(sid) is .Some(frame) {
+                    frame.release()
+                }
+                let _ = st.pipe.unregister_slat(sid)
+                let _ = st.slots.remove(sid)
+                if slat_id < 4u64 {
+                    st.registered[slat_id] = false
+                }
+            }
+        }
+
+        // Verify MachSurfacePipe registry & SurfaceSlotTable match tracked set after every action.
+        for id in 1u64..=3u64 {
+            let sid = slat_core.SlatId.new(id)
+            let expected = st.registered[id]
+            let actual_pipe = st.pipe.has_slat(sid)
+            let actual_slot = st.slots.lookup(sid) is .Some(_)
+            if actual_pipe != expected || actual_slot != expected {
+                st.violation = .Some("surface-registry-consistent: slat ${id} expected=${expected} pipe=${actual_pipe} slot=${actual_slot}")
+                return
+            }
+        }
+    }
+}
+
+priv fn decode_osr_action(code: u64, step: u64) -> OsrLiveAction {
+    if code == 0u64 || code == 1u64 {
+        .Resize {
+            w_idx: (step % 4u64).to_u8(),
+            h_idx: ((step + 1u64) % 3u64).to_u8(),
+            scale_idx: (step % 2u64).to_u8(),
+        }
+    } else if code == 2u64 {
+        .DeliverExactFrame
+    } else if code == 3u64 {
+        .DeliverRoundingFrame { dx: 2i8, dy: -1i8 }
+    } else if code == 4u64 || code == 5u64 {
+        .DeliverStalePreResizeFrame
+    } else if code == 6u64 {
+        .DeliverLetterboxedFrame
+    } else if code == 7u64 {
+        .DeliverZeroFrame
+    } else if code == 8u64 {
+        .SetHidden { hidden: (step % 2u64) == 0u64 }
+    } else if code == 9u64 {
+        .RegisterSurface { slat_id: (step % 3u64) + 1u64 }
+    } else {
+        .UnregisterSurface { slat_id: (step % 3u64) + 1u64 }
+    }
+}
+
+/// Executes a single concurrent (2-worker) OSR frame-pipeline trial over real macOS `MachSurfacePipe`.
+pub fn run_osr_live_trial(
+    mut t: std.Tape,
+    accept_stale_bug: bool,
+    max_steps: u64,
+) -> Option<str> needs { slat_ipc.SlatMachSys, std.tasks.Tasks } {
+    let pipe = try {
+        slat_ipc.MachSurfacePipe.open()?
+    } catch {
+        e => return .Some("MachSurfacePipe.open failed: ${e}")
+    }
+    let sender = try {
+        slat_ipc.MachSurfaceSender.connect(pipe.service_name())?
+    } catch {
+        e => {
+            pipe.close()
+            return .Some("MachSurfaceSender.connect failed: ${e}")
+        }
+    }
+
+    let vp = slat_engine.SlatViewport.new(800.0f32, 600.0f32, 2.0f32)
+    let init_px = vp.expected_pixel_size()
+    let shared = std.sync.Shared.new_mutex(OsrSharedState {
+        pipe: move pipe,
+        sender: move sender,
+        viewport: vp,
+        prev_px: init_px,
+        slots: slat_app.SurfaceSlotTable.new(),
+        accept_stale_bug,
+    })
+    defer release_osr_shared(move shared)
+
+    let step: u64 = 0u64
+    while step < max_steps {
+        let concurrent = t.pick(2u64) == 1u64
+        let c1 = t.pick(11u64)
+        let a1 = decode_osr_action(c1, step)
+
+        if concurrent {
+            let c2 = t.pick(11u64)
+            let a2 = decode_osr_action(c2, step + 1u64)
+            scope {
+                let t1 = fork {
+                    let s_worker = std.sync.Shared.share(shared)
+                    defer release_osr_shared(move s_worker)
+                    apply_osr_live_action(s_worker, a1)
+                }
+                apply_osr_live_action(shared, a2)
+                let _ = t1.join_ok()
+            }
+        } else {
+            apply_osr_live_action(shared, a1)
+        }
+
+        let err = std.sync.Shared.with_mutex(shared) { mut st => st.violation.clone() }
+        if err is .Some(msg) {
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                for id in 1u64..=3u64 {
+                    if st.pipe.take_latest(slat_core.SlatId.new(id)) is .Some(f) {
+                        f.release()
+                    }
+                }
+            }
+            return .Some(msg)
+        }
+        step = step + 1u64
+    }
+
+    // Drain & verify clean surface cleanup at end of trial.
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        for id in 1u64..=3u64 {
+            let sid = slat_core.SlatId.new(id)
+            if st.pipe.take_latest(sid) is .Some(frame) {
+                if frame.surface_width() == 0u32 || frame.surface_height() == 0u32 {
+                    frame.release()
+                    return .Some("zero-iosurface-dimensions: received 0x0 IOSurface")
+                }
+                frame.release()
+            }
+            let _ = st.pipe.unregister_slat(sid)
+            if st.pipe.has_slat(sid) {
+                return .Some("surface-cleanup-failed: slat ${id} remained registered after unregister")
+            }
+        }
+        .None
+    }
+}
+
+/// Runs a seeded `pkg/verify` campaign against the concurrent OSR frame pipeline.
+pub fn run_osr_campaign(
+    seed: u64,
+    trials: u64,
+    accept_stale_bug: bool,
+) -> verify.Proof<()> needs { slat_ipc.SlatMachSys, std.tasks.Tasks } {
+    verify.check(verify.TrialOptions {
+        seed,
+        trials,
+        shrink_replays: 256u64,
+        name: "osr-frame-pipeline",
+    }) { mut t =>
+        let violation = run_osr_live_trial(mut t, accept_stale_bug, 16u64)
+        match violation {
+            .None => true
+            .Some(msg) => {
+                t.show("violation", msg)
+                false
+            }
+        }
+    }
+}

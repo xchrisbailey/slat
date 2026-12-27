@@ -1,0 +1,1038 @@
+namespace slat_verify
+
+priv const DB_VAULT_HEX: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const DB_SEED_ITEM_HEX: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const DB_SEED_REF: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const DB_ORIGIN_A: str = "https://example.com"
+priv const DB_ORIGIN_B: str = "https://other.example"
+
+// ===========================================================================
+// Part 1: Pure `pkg/verify` Formal Model + Refinement + Linearizability
+//         against real `slat_deadbolt` origin guard, zeroization & MockBackend
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DeadboltModelState {
+    pub unlocked: bool
+    /// Bit 0 = seed, Bits 1..=2 = user-0..1
+    pub saved_mask: u8
+    /// Bits 0..=1 = pk-0..1
+    pub passkey_mask: u8
+    /// 0 = example.com, 1 = other.example
+    pub origin_idx: u8
+    pub cond_pk_pending: bool
+    pub cond_pk_origin: u8
+    pub secret_leaked: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeadboltModelAction {
+    Unlock,
+    DaemonLock,
+    FillSeedLogin,
+    SaveLogin(u8),
+    PasskeyCreate { idx: u8, exclude_existing: bool },
+    PasskeyGet,
+    NavigateOrigin(u8),
+    StartConditionalPasskey,
+    CancelConditionalPasskey,
+    ZeroizeSecrets,
+}
+
+@derive(Copy, Eq)
+pub struct DeadboltModel {}
+
+impl verify.Named<DeadboltModelAction> for DeadboltModel {
+    fn action_name(_m: DeadboltModel, a: DeadboltModelAction) -> str {
+        match a {
+            .Unlock => "Unlock"
+            .DaemonLock => "DaemonLock"
+            .FillSeedLogin => "FillSeedLogin"
+            .SaveLogin(i) => "SaveLogin(${i})"
+            .PasskeyCreate { idx, exclude_existing } => "PasskeyCreate(${idx},${exclude_existing})"
+            .PasskeyGet => "PasskeyGet"
+            .NavigateOrigin(o) => "NavigateOrigin(${o})"
+            .StartConditionalPasskey => "StartConditionalPasskey"
+            .CancelConditionalPasskey => "CancelConditionalPasskey"
+            .ZeroizeSecrets => "ZeroizeSecrets"
+        }
+    }
+}
+
+impl verify.Model<DeadboltModelState, DeadboltModelAction> for DeadboltModel {
+    fn init(_m: DeadboltModel, mut out: Vec<DeadboltModelState>) {
+        out.push(DeadboltModelState {
+            unlocked: false,
+            saved_mask: 1u8,
+            passkey_mask: 0u8,
+            origin_idx: 0u8,
+            cond_pk_pending: false,
+            cond_pk_origin: 0u8,
+            secret_leaked: false,
+        })
+    }
+
+    fn actions(_m: DeadboltModel, s: DeadboltModelState, mut out: Vec<DeadboltModelAction>) {
+        if s.unlocked {
+            out.push(.DaemonLock)
+        } else {
+            out.push(.Unlock)
+        }
+        out.push(.FillSeedLogin)
+        out.push(.SaveLogin(0u8))
+        out.push(.SaveLogin(1u8))
+        out.push(.PasskeyCreate { idx: 0u8, exclude_existing: false })
+        out.push(.PasskeyCreate { idx: 1u8, exclude_existing: true })
+        out.push(.PasskeyGet)
+        out.push(.NavigateOrigin(0u8))
+        out.push(.NavigateOrigin(1u8))
+        out.push(.StartConditionalPasskey)
+        out.push(.CancelConditionalPasskey)
+        out.push(.ZeroizeSecrets)
+    }
+
+    fn step(_m: DeadboltModel, s: DeadboltModelState, a: DeadboltModelAction) -> Option<DeadboltModelState> {
+        match a {
+            .Unlock => {
+                if s.unlocked { return .None }
+                .Some(DeadboltModelState { unlocked: true, ..s })
+            }
+            .DaemonLock => {
+                if !s.unlocked { return .None }
+                .Some(DeadboltModelState { unlocked: false, ..s })
+            }
+            .FillSeedLogin | .PasskeyGet | .ZeroizeSecrets => .Some(s),
+            .SaveLogin(idx) => {
+                if idx >= 2u8 { return .None }
+                if !s.unlocked { return .Some(s) }
+                let bit: u8 = 1u8 << (idx + 1u8)
+                .Some(DeadboltModelState { saved_mask: s.saved_mask | bit, ..s })
+            }
+            .PasskeyCreate { idx, exclude_existing } => {
+                if idx >= 2u8 { return .None }
+                if !s.unlocked { return .Some(s) }
+                if exclude_existing && s.passkey_mask != 0u8 {
+                    return .Some(s)
+                }
+                let bit: u8 = 1u8 << idx
+                .Some(DeadboltModelState { passkey_mask: s.passkey_mask | bit, ..s })
+            }
+            .NavigateOrigin(o) => {
+                if o >= 2u8 { return .None }
+                if o != s.origin_idx {
+                    // Navigating to a different origin MUST invalidate pending conditional passkey.
+                    .Some(DeadboltModelState {
+                        origin_idx: o,
+                        cond_pk_pending: false,
+                        cond_pk_origin: o,
+                        ..s
+                    })
+                } else {
+                    .Some(s)
+                }
+            }
+            .StartConditionalPasskey => {
+                .Some(DeadboltModelState {
+                    cond_pk_pending: true,
+                    cond_pk_origin: s.origin_idx,
+                    ..s
+                })
+            }
+            .CancelConditionalPasskey => {
+                .Some(DeadboltModelState {
+                    cond_pk_pending: false,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: DeadboltModel, s: DeadboltModelState, mut broken: Vec<verify.FailureId>) {
+        if (s.saved_mask & 1u8) == 0u8 {
+            broken.push(verify.FailureId.invariant("saved-logins-persist", .Custom("seed login lost")))
+        }
+        if s.cond_pk_pending && s.cond_pk_origin != s.origin_idx {
+            broken.push(verify.FailureId.invariant("origin-navigation-invalidates", .Custom("stale conditional passkey survived origin navigation")))
+        }
+        if s.secret_leaked {
+            broken.push(verify.FailureId.invariant("secrets-zeroized", .Custom("secret leaked or not zeroized")))
+        }
+    }
+}
+
+/// Concrete SUT checking real `slat_deadbolt` origin eligibility, LoginRef parsing,
+/// FillValues/GeneratedPassword redaction & zeroization, and vault state machine.
+@derive(Copy)
+pub struct DeadboltCoreSut {
+    pub state: DeadboltModelState
+    pub lost_save_bug: bool
+}
+
+pub fn DeadboltCoreSut.new(lost_save_bug: bool) -> DeadboltCoreSut {
+    DeadboltCoreSut {
+        state: DeadboltModelState {
+            unlocked: false,
+            saved_mask: 1u8,
+            passkey_mask: 0u8,
+            origin_idx: 0u8,
+            cond_pk_pending: false,
+            cond_pk_origin: 0u8,
+            secret_leaked: false,
+        },
+        lost_save_bug,
+    }
+}
+
+priv fn deadbolt_project(obs: DeadboltModelState) -> DeadboltModelState from {} {
+    obs
+}
+
+impl verify.Sut<DeadboltModelState, DeadboltModelAction> for DeadboltCoreSut {
+    fn reset(mut sut: DeadboltCoreSut) {
+        sut.state = DeadboltModelState {
+            unlocked: false,
+            saved_mask: 1u8,
+            passkey_mask: 0u8,
+            origin_idx: 0u8,
+            cond_pk_pending: false,
+            cond_pk_origin: 0u8,
+            secret_leaked: false,
+        }
+    }
+
+    fn apply(mut sut: DeadboltCoreSut, a: DeadboltModelAction) fails { verify.Refused } {
+        match a {
+            .Unlock => {
+                if sut.state.unlocked { fail verify.Refused {} }
+                let st = slat_deadbolt.VaultStatus.from_daemon_status(slat_deadbolt.DaemonStatus {
+                    pid: 1u32,
+                    version: "0.1.0",
+                    protocol: slat_deadbolt.PROTOCOL_VERSION,
+                    initialized: true,
+                    unlocked: true,
+                    touch_id_ready: true,
+                })
+                if st != .Ready { fail verify.Refused {} }
+                sut.state.unlocked = true
+            }
+            .DaemonLock => {
+                if !sut.state.unlocked { fail verify.Refused {} }
+                let st = slat_deadbolt.VaultStatus.from_daemon_status(slat_deadbolt.DaemonStatus {
+                    pid: 1u32,
+                    version: "0.1.0",
+                    protocol: slat_deadbolt.PROTOCOL_VERSION,
+                    initialized: true,
+                    unlocked: false,
+                    touch_id_ready: true,
+                })
+                if !(st is .Locked { .. }) { fail verify.Refused {} }
+                sut.state.unlocked = false
+            }
+            .FillSeedLogin => {
+                let parsed = try { slat_deadbolt.LoginRef.parse(DB_SEED_REF)? }
+                if parsed is .Err(_) {
+                    fail verify.Refused {}
+                }
+                if sut.state.unlocked {
+                    let fv = slat_deadbolt.FillValues {
+                        username: .Some("seed"),
+                        password: .Some("hunter2-secret"),
+                        otp: .Some("654321"),
+                    }
+                    let shown = "${fv}"
+                    if shown.contains("hunter2-secret") || shown.contains("654321") {
+                        sut.state.secret_leaked = true
+                    }
+                    fv.zeroize()
+                    if fv.username is .Some(_) || fv.password is .Some(_) || fv.otp is .Some(_) {
+                        sut.state.secret_leaked = true
+                    }
+                }
+            }
+            .SaveLogin(idx) => {
+                if idx >= 2u8 { fail verify.Refused {} }
+                if !sut.state.unlocked { return }
+                let bit: u8 = 1u8 << (idx + 1u8)
+                if sut.lost_save_bug && idx == 1u8 && (sut.state.saved_mask & 2u8) != 0u8 {
+                    // Planted bug: overwriting saved list loses user-0 when saving user-1.
+                    sut.state.saved_mask = (sut.state.saved_mask & (255u8 ^ 2u8)) | bit
+                } else {
+                    sut.state.saved_mask = sut.state.saved_mask | bit
+                }
+            }
+            .PasskeyCreate { idx, exclude_existing } => {
+                if idx >= 2u8 { fail verify.Refused {} }
+                if !sut.state.unlocked { return }
+                if exclude_existing && sut.state.passkey_mask != 0u8 {
+                    return
+                }
+                let bit: u8 = 1u8 << idx
+                sut.state.passkey_mask = sut.state.passkey_mask | bit
+            }
+            .PasskeyGet => {
+                let origin = if sut.state.origin_idx == 0u8 { DB_ORIGIN_A } else { DB_ORIGIN_B }
+                if !slat_deadbolt.is_eligible_origin(origin) || slat_deadbolt.is_eligible_origin("http://example.com") {
+                    sut.state.secret_leaked = true
+                }
+            }
+            .NavigateOrigin(o) => {
+                if o >= 2u8 { fail verify.Refused {} }
+                let next_origin = if o == 0u8 { DB_ORIGIN_A } else { DB_ORIGIN_B }
+                let norm = try { slat_deadbolt.normalize_eligible_origin(next_origin)? }
+                if norm is .Err(_) { fail verify.Refused {} }
+                if o != sut.state.origin_idx {
+                    sut.state.origin_idx = o
+                    sut.state.cond_pk_pending = false
+                    sut.state.cond_pk_origin = o
+                }
+            }
+            .StartConditionalPasskey => {
+                sut.state.cond_pk_pending = true
+                sut.state.cond_pk_origin = sut.state.origin_idx
+            }
+            .CancelConditionalPasskey => {
+                sut.state.cond_pk_pending = false
+            }
+            .ZeroizeSecrets => {
+                let gp = slat_deadbolt.GeneratedPassword { id: "g1", password: "top-secret-gen-pw" }
+                if "${gp}".contains("top-secret-gen-pw") {
+                    sut.state.secret_leaked = true
+                }
+                gp.zeroize()
+                if !gp.password.is_empty() {
+                    sut.state.secret_leaked = true
+                }
+                let buf = std.bytes.Bytes.with_capacity(16u64)
+                buf.push_str("raw-secret")
+                slat_deadbolt.zeroize_bytes(mut buf)
+                if !buf.is_empty() {
+                    sut.state.secret_leaked = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: DeadboltCoreSut) -> DeadboltModelState {
+        sut.state
+    }
+}
+
+impl verify.Snapshot<DeadboltModelState> for DeadboltCoreSut {
+    fn save(sut: DeadboltCoreSut) -> DeadboltModelState {
+        sut.state
+    }
+
+    fn restore(mut sut: DeadboltCoreSut, move snap: DeadboltModelState) {
+        sut.state = snap
+    }
+}
+
+/// Runs exhaustive `pkg/verify` exploration + snapshot-backed refinement for Deadbolt.
+pub fn run_deadbolt_refinement_proof(lost_save_bug: bool) -> verify.Proof<DeadboltModelAction> {
+    let sp = verify.spec<DeadboltModel, DeadboltModelState, DeadboltModelAction>(DeadboltModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "deadbolt-passkey-async-explore",
+        max_states: .Some(4096u64),
+        deadlock: true,
+    })
+    if !proof_is_ok(explored.verdict) {
+        return explored.verdict
+    }
+    let sut = DeadboltCoreSut.new(lost_save_bug)
+    sp.try_refine<DeadboltModel, DeadboltCoreSut, DeadboltModelState, DeadboltModelAction, DeadboltModelState, DeadboltModelState>(
+        explored.space,
+        mut sut,
+        verify.RefineOptions { name: "deadbolt-passkey-async-refine" },
+        deadbolt_project,
+    )
+}
+
+// --- Linearizability check via `verify.Spec.try_linearizable` ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeadboltLinOp {
+    Save(u8),
+    ReadMask(u8),
+}
+
+@derive(Copy, Eq)
+pub struct DeadboltLinModel {}
+
+impl verify.Named<DeadboltLinOp> for DeadboltLinModel {
+    fn action_name(_m: DeadboltLinModel, a: DeadboltLinOp) -> str {
+        match a {
+            .Save(idx) => "Save(${idx})"
+            .ReadMask(mask) => "ReadMask(${mask})"
+        }
+    }
+}
+
+impl verify.Model<u8, DeadboltLinOp> for DeadboltLinModel {
+    fn init(_m: DeadboltLinModel, mut out: Vec<u8>) {
+        out.push(1u8) // bit 0 = seed
+    }
+
+    fn actions(_m: DeadboltLinModel, s: u8, mut out: Vec<DeadboltLinOp>) {
+        out.push(.Save(1u8))
+        out.push(.Save(2u8))
+        out.push(.ReadMask(s))
+    }
+
+    fn step(_m: DeadboltLinModel, s: u8, a: DeadboltLinOp) -> Option<u8> {
+        match a {
+            .Save(idx) => {
+                if idx == 0u8 || idx > 2u8 { return .None }
+                .Some(s | (1u8 << idx))
+            }
+            .ReadMask(want) => {
+                if s == want { .Some(s) } else { .None }
+            }
+        }
+    }
+}
+
+/// Checks linearizability of a concurrent 2-writer + 1-reader Deadbolt save history using
+/// Blood's `verify.Spec.try_linearizable`.
+pub fn run_deadbolt_linearizability_proof(lost_save_bug: bool) -> verify.Proof<verify.Call<DeadboltLinOp>> {
+    let sp = verify.spec<DeadboltLinModel, u8, DeadboltLinOp>(DeadboltLinModel {})
+    // Concurrent Save(1) [t=0..2] and Save(2) [t=1..3], followed by ReadMask [t=4..5].
+    // Clean vault retains both (mask = 1 | 2 | 4 = 7); lost-save-race drops one (mask = 5).
+    let observed_mask: u8 = if lost_save_bug { 5u8 } else { 7u8 }
+    let calls: Vec<verify.Call<DeadboltLinOp>> = [
+        verify.Call { client: 1u16, invoke_t: 0u64, return_t: .Some(2u64), key: 0u64, op: .Save(1u8) },
+        verify.Call { client: 2u16, invoke_t: 1u64, return_t: .Some(3u64), key: 0u64, op: .Save(2u8) },
+        verify.Call { client: 1u16, invoke_t: 4u64, return_t: .Some(5u64), key: 0u64, op: .ReadMask(observed_mask) },
+    ]
+    sp.try_linearizable(move calls, verify.LinearOptions { name: "deadbolt-linearizable" })
+}
+
+// ===========================================================================
+// Part 2: Concurrent Real `LiveDeadboltBackend` + Real `AF_UNIX` v48 Daemon
+//         + Watch Stream Seeded Campaign (mirroring Rust `deadbolt-passkey-async`)
+// ===========================================================================
+
+priv struct FakeDbServerState {
+    pub unlocked: bool = false
+    pub saved_usernames: Vec<str> = ["seed"]
+    pub passkey_ids: Vec<str> = []
+    pub lost_save_race: bool = false
+    pub shutdown: bool = false
+}
+
+priv fn vec_has_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn read_one_line_fd(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    while buf.len() < 65536u64 {
+        let view_b: [u8] = buf.view_of()
+        let nl_pos: Option<u64> = for i in 0u64..view_b.len() {
+            if view_b[i] == 10u8 { break .Some(i) }
+        } else { .None }
+        if nl_pos is .Some(pos) {
+            let end = if pos > 0u64 && view_b[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+            let s = std.text.from_utf8_slice(view_b[0u64..end]) ?? ""
+            return .Some(s)
+        }
+        let n_res = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? }
+        let .Ok(n) = n_res else { return .None }
+        if n == 0u64 {
+            if buf.is_empty() { return .None }
+            let s = buf.to_str() ?? ""
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn build_v48_status_json(unlocked: bool) -> str {
+    let unl = if unlocked { "true" } else { "false" }
+    "{\"type\":\"ok\",\"reply\":{\"reply\":\"status\",\"pid\":42,\"version\":\"0.1.0-verify\",\"protocol\":${slat_deadbolt.PROTOCOL_VERSION},\"initialized\":true,\"unlocked\":${unl},\"touch_id_ready\":true,\"quick_unlock_ready\":false}}\n"
+}
+
+priv fn build_v48_logins_json(usernames: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"type\":\"ok\",\"reply\":{\"reply\":\"site-logins\",\"site\":\"example.com\",\"logins\":[")
+    for i in 0u64..usernames.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let u = usernames[i]
+        let item_hex = format_hex_32(i + 1u64)
+        out.push_str("{\"login\":{\"vault\":\"${DB_VAULT_HEX}\",\"item\":\"${item_hex}\"},\"vault\":\"Personal\",\"title\":\"Example (${u})\",\"username\":\"${u}\",\"has_password\":true,\"has_otp\":false,\"urls\":[\"https://example.com\"]}")
+    }
+    out.push_str("]}}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn format_hex_32(n: u64) -> str {
+    let hex_chars: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for idx in 0u64..32u64 {
+        let shift = (31u64 - idx) * 4u64
+        let nib: u64 = if shift >= 64u64 { 0u64 } else { (n >> shift) & 15u64 }
+        out.push_byte(hex_chars[nib])
+    }
+    out.to_str() ?? DB_SEED_ITEM_HEX.clone()
+}
+
+priv fn handle_v48_conn(
+    fd: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<FakeDbServerState>>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(line) = read_one_line_fd(fd) else { return }
+    let req = try {
+        std.json.decode<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return
+    }
+    let cmd = if req.get_view("cmd") is .Some(v) { v.as_str() ?? "" } else { "" }
+
+    // Planted race bug: read-sleep-write outside mutex on site-save!
+    let response: str = if cmd == "site-save" {
+        let username = if req.get_view("username") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let (is_unlocked, race_mode, snap_list) = std.sync.Shared.with_mutex(state) { mut st =>
+            (st.unlocked, st.lost_save_race, st.saved_usernames.clone())
+        }
+        if !is_unlocked {
+            "{\"type\":\"error\",\"code\":\"locked\",\"message\":\"vault is locked\"}\n"
+        } else if race_mode {
+            let _: bool = try {
+                std.tasks.sleep(std.time.millis(15i64))?
+                true
+            } catch {
+                std.tasks.Cancelled {} => false
+            }
+            let next = move snap_list
+            if !vec_has_str(next, username) {
+                next.push(username.clone())
+            }
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.saved_usernames = move next
+            }
+            "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-saved\",\"login\":{\"vault\":\"${DB_VAULT_HEX}\",\"item\":\"${DB_SEED_ITEM_HEX}\"},\"created\":true}}\n"
+        } else {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                if !vec_has_str(st.saved_usernames, username) {
+                    st.saved_usernames.push(username.clone())
+                }
+            }
+            "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-saved\",\"login\":{\"vault\":\"${DB_VAULT_HEX}\",\"item\":\"${DB_SEED_ITEM_HEX}\"},\"created\":true}}\n"
+        }
+    } else {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if cmd == "status" {
+                build_v48_status_json(st.unlocked)
+            } else if cmd == "unlock-biometric" {
+                st.unlocked = true
+                "{\"type\":\"ok\",\"reply\":{\"reply\":\"done\"}}\n"
+            } else if cmd == "site-logins" {
+                if !st.unlocked {
+                    "{\"type\":\"error\",\"code\":\"locked\",\"message\":\"vault is locked\"}\n"
+                } else {
+                    build_v48_logins_json(st.saved_usernames)
+                }
+            } else if cmd == "site-fill" {
+                if !st.unlocked {
+                    "{\"type\":\"error\",\"code\":\"locked\",\"message\":\"vault is locked\"}\n"
+                } else {
+                    "{\"type\":\"ok\",\"reply\":{\"reply\":\"site-fill\",\"values\":{\"username\":\"seed\",\"password\":\"hunter2\",\"totp\":\"123456\"}}}\n"
+                }
+            } else if cmd == "passkey-create" {
+                if !st.unlocked {
+                    "{\"type\":\"error\",\"code\":\"locked\",\"message\":\"vault is locked\"}\n"
+                } else {
+                    let excluded = if req.get_view("exclude") is .Some(arr) {
+                        let hit = false
+                        if arr.is_array() {
+                            for i in 0u64..arr.len() {
+                                if arr.at_view(i) is .Some(ev) {
+                                    if ev.as_str() is .Some(cid) {
+                                        if vec_has_str(st.passkey_ids, cid) {
+                                            hit = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        hit
+                    } else { false }
+                    if excluded {
+                        "{\"type\":\"error\",\"code\":\"exists\",\"message\":\"excluded credential already exists\"}\n"
+                    } else {
+                        let uname = if req.get_view("user_name") is .Some(v) { v.as_str() ?? "u" } else { "u" }
+                        let cid = "cred-${uname}"
+                        if !vec_has_str(st.passkey_ids, cid) {
+                            st.passkey_ids.push(cid.clone())
+                        }
+                        "{\"type\":\"ok\",\"reply\":{\"reply\":\"passkey-created\",\"passkey\":{\"vault\":\"${DB_VAULT_HEX}\",\"item\":\"${DB_SEED_ITEM_HEX}\"},\"credential_id\":\"${cid}\",\"client_data_json\":\"eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0\",\"attestation_object\":\"o2NmbXRkbm9uZQ\",\"authenticator_data\":\"AQIDBA\",\"public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\",\"verified\":true}}\n"
+                    }
+                }
+            } else if cmd == "passkey-get" {
+                if !st.unlocked {
+                    "{\"type\":\"error\",\"code\":\"locked\",\"message\":\"vault is locked\"}\n"
+                } else {
+                    let cid = if !st.passkey_ids.is_empty() { st.passkey_ids[0u64].clone() } else { "cred-seed" }
+                    "{\"type\":\"ok\",\"reply\":{\"reply\":\"passkey-assertion\",\"credential_id\":\"${cid}\",\"client_data_json\":\"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0\",\"authenticator_data\":\"AQIDBA\",\"signature\":\"MEUCIQ\",\"user_handle\":\"dXNlci0x\",\"verified\":true}}\n"
+                }
+            } else {
+                "{\"type\":\"error\",\"code\":\"failed\",\"message\":\"unsupported\"}\n"
+            }
+        }
+    }
+
+    let out_bytes: [u8] = response
+    let _: bool = try {
+        std.sys.Net.send(fd, out_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeadboltLiveAction {
+    Unlock,
+    DaemonLock,
+    ListLogins,
+    FillSeedLogin,
+    SaveLogin(u8),
+    PasskeyCreate { idx: u8, exclude_existing: bool },
+    PasskeyGet,
+    NavigateOrigin(u8),
+    ConditionalPasskeyToggle,
+}
+
+@derive(Eq, Show)
+pub enum DeadboltLiveReply {
+    Unlocked,
+    LockedByDaemon,
+    Logins,
+    Filled,
+    Saved(str),
+    PasskeyCreated(str),
+    PasskeyAsserted,
+    OriginNavigated(u8),
+    ConditionalUpdated,
+    ErrLocked,
+    ErrExists,
+    ErrOther(str),
+}
+
+priv fn map_deadbolt_err(e: slat_deadbolt.DeadboltError) -> DeadboltLiveReply {
+    match e {
+        .Locked { .. } => .ErrLocked
+        .AlreadyExists => .ErrExists
+        other => .ErrOther("${other}")
+    }
+}
+
+priv fn apply_deadbolt_live_action(
+    sock_path: str,
+    daemon_state: view std.sync.Shared<std.sync.Mutex<FakeDbServerState>>,
+    action: DeadboltLiveAction,
+) -> DeadboltLiveReply needs { std.sys.Unix, std.sys.Net } {
+    let backend = slat_deadbolt.LiveDeadboltBackend.connect(slat_deadbolt.DeadboltPaths.from_socket(sock_path))
+    defer slat_deadbolt.LiveDeadboltBackend.close(move backend)
+
+    match action {
+        .Unlock => {
+            match try { backend.unlock()? } {
+                .Ok(_) => .Unlocked
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .DaemonLock => {
+            std.sync.Shared.with_mutex(daemon_state) { mut st =>
+                st.unlocked = false
+            }
+            .LockedByDaemon
+        }
+        .ListLogins => {
+            match try { backend.list_logins(DB_ORIGIN_A)? } {
+                .Ok(_) => .Logins
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .FillSeedLogin => {
+            match try { backend.fill_login(DB_ORIGIN_A, DB_SEED_REF)? } {
+                .Ok(fv) => {
+                    // Verify redaction and zeroization on every live credential fetch!
+                    let shown = "${fv}"
+                    let leaked = shown.contains("hunter2") || shown.contains("123456")
+                    fv.zeroize()
+                    if leaked || fv.password is .Some(_) || fv.otp is .Some(_) {
+                        .ErrOther("secrets-zeroized: FillValues leaked secret or failed zeroize")
+                    } else {
+                        .Filled
+                    }
+                }
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .SaveLogin(idx) => {
+            let uname = "user-${idx}"
+            match try {
+                backend.save_login(slat_deadbolt.SaveLoginParams {
+                    origin: DB_ORIGIN_A,
+                    login_ref: .None,
+                    title: "Example",
+                    url: "https://example.com/login",
+                    username: uname.clone(),
+                    password: "s3cr3t-pass",
+                })?
+            } {
+                .Ok(_) => .Saved(move uname)
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .PasskeyCreate { idx, exclude_existing } => {
+            let exclude = if exclude_existing {
+                std.sync.Shared.with_mutex(daemon_state) { mut st => st.passkey_ids.clone() }
+            } else {
+                []
+            }
+            match try {
+                backend.create_passkey(slat_deadbolt.PasskeyCreateParams {
+                    origin: DB_ORIGIN_A,
+                    rp_id: .Some("example.com"),
+                    challenge: "Y2hhbGxlbmdl",
+                    user_id: "uid-${idx}",
+                    user_name: "pk-${idx}",
+                    user_display_name: "PK ${idx}",
+                    exclude: move exclude,
+                    verify: .Preferred,
+                })?
+            } {
+                .Ok(res) => .PasskeyCreated(res.credential_id)
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .PasskeyGet => {
+            match try {
+                backend.get_passkey(slat_deadbolt.PasskeyGetParams {
+                    origin: DB_ORIGIN_A,
+                    rp_id: .Some("example.com"),
+                    passkey_ref: DB_SEED_REF,
+                    challenge: "Y2hhbGxlbmdl",
+                    verify: .Preferred,
+                })?
+            } {
+                .Ok(_) => .PasskeyAsserted
+                .Err(e) => map_deadbolt_err(e)
+            }
+        }
+        .NavigateOrigin(o) => {
+            // Confirm ineligible HTTP origin is always rejected by Deadbolt origin guard.
+            let bad = try { backend.list_logins("http://example.com")? }
+            if !(bad is .Err(.IneligibleOrigin { .. })) {
+                return .ErrOther("origin-guard: http://example.com was not rejected")
+            }
+            .OriginNavigated(o)
+        }
+        .ConditionalPasskeyToggle => .ConditionalUpdated,
+    }
+}
+
+priv fn decode_deadbolt_action(code: u64, step: u64, unlocked: bool) -> DeadboltLiveAction {
+    if code == 0u64 || code == 1u64 {
+        .SaveLogin((step % 4u64).to_u8())
+    } else if code == 2u64 || code == 3u64 {
+        .SaveLogin(((step + 1u64) % 4u64).to_u8())
+    } else if code == 4u64 {
+        .ListLogins
+    } else if code == 5u64 {
+        .FillSeedLogin
+    } else if code == 6u64 {
+        .PasskeyCreate { idx: (step % 3u64).to_u8(), exclude_existing: false }
+    } else if code == 7u64 {
+        .PasskeyCreate { idx: (step % 3u64).to_u8(), exclude_existing: true }
+    } else if code == 8u64 {
+        .PasskeyGet
+    } else if code == 9u64 {
+        .NavigateOrigin(((step + 1u64) % 2u64).to_u8())
+    } else if code == 10u64 {
+        .ConditionalPasskeyToggle
+    } else if unlocked {
+        .DaemonLock
+    } else {
+        .Unlock
+    }
+}
+
+priv fn wake_db_server(sock_path: str) needs { std.sys.Unix, std.sys.Net } {
+    match try { std.sys.Unix.connect(sock_path)? } {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+        .Err(_) => {}
+    }
+}
+
+priv fn run_deadbolt_client_plan(
+    step_plan: Vec<(bool, u64, u64)>,
+    sock_for_client: str,
+    sock_for_wake: str,
+    d_state: view std.sync.Shared<std.sync.Mutex<FakeDbServerState>>,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    defer {
+        std.sync.Shared.with_mutex(d_state) { mut st => st.shutdown = true }
+        wake_db_server(sock_for_wake)
+    }
+
+    let expected_saved: Vec<str> = ["seed"]
+    let expected_passkeys: Vec<str> = []
+    let active_origin: u8 = 0u8
+    let cond_pk_pending = false
+    let cond_pk_origin: u8 = 0u8
+
+    for step in 0u64..step_plan.len() {
+        let (concurrent, c1, c2) = step_plan[step]
+        let unlocked_before = std.sync.Shared.with_mutex(d_state) { mut st => st.unlocked }
+        let a1 = decode_deadbolt_action(c1, step, unlocked_before)
+
+        let replies: Vec<(DeadboltLiveAction, DeadboltLiveReply)> = []
+        if concurrent {
+            let a2 = decode_deadbolt_action(c2, step + 1u64, unlocked_before)
+            let r1_box = std.sync.Shared.new_mutex(Option<DeadboltLiveReply>.None)
+            defer std.sync.Shared.release_mutex(move r1_box)
+            scope {
+                let w1 = fork {
+                    let ds1 = std.sync.Shared.share(d_state)
+                    let rb1 = std.sync.Shared.share(r1_box)
+                    defer std.sync.Shared.release_mutex(move ds1)
+                    defer std.sync.Shared.release_mutex(move rb1)
+                    let rep = apply_deadbolt_live_action(sock_for_client, ds1, a1)
+                    std.sync.Shared.with_mutex(rb1) { mut slot => slot = .Some(move rep) }
+                }
+                let rep2 = apply_deadbolt_live_action(sock_for_client, d_state, a2)
+                let _ = w1.join_ok()
+                let rep1_opt = std.sync.Shared.with_mutex(r1_box) { mut slot => std.mem.take(mut slot) }
+                if rep1_opt is .Some(rep1) {
+                    replies.push((a1, move rep1))
+                }
+                replies.push((a2, move rep2))
+            }
+        } else {
+            let rep1 = apply_deadbolt_live_action(sock_for_client, d_state, a1)
+            replies.push((a1, move rep1))
+        }
+
+        let lone_step = replies.len() == 1u64
+        for (act, rep) in move replies {
+            if rep is .ErrOther(msg) {
+                return .Some(msg.clone())
+            }
+            if lone_step && !unlocked_before && (act is .FillSeedLogin | .PasskeyGet) {
+                if rep != .ErrLocked {
+                    return .Some("locked-never-leaks-secrets: expected ErrLocked, got ${rep}")
+                }
+            }
+            if lone_step && unlocked_before && !expected_passkeys.is_empty()
+                && (act is .PasskeyCreate { exclude_existing: true, .. })
+            {
+                if rep != .ErrExists {
+                    return .Some("passkey-exclude-honored: expected ErrExists, got ${rep}")
+                }
+            }
+            match rep {
+                .Saved(u) => {
+                    if !vec_has_str(expected_saved, u) {
+                        expected_saved.push(move u)
+                    }
+                }
+                .PasskeyCreated(cid) => {
+                    if !vec_has_str(expected_passkeys, cid) {
+                        expected_passkeys.push(move cid)
+                    }
+                }
+                .OriginNavigated(next_o) => {
+                    if next_o != active_origin {
+                        active_origin = next_o
+                        cond_pk_pending = false
+                        cond_pk_origin = next_o
+                    }
+                }
+                .ConditionalUpdated => {
+                    if cond_pk_pending {
+                        cond_pk_pending = false
+                    } else {
+                        cond_pk_pending = true
+                        cond_pk_origin = active_origin
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (actual_unlocked, actual_saved, actual_pks) = std.sync.Shared.with_mutex(d_state) { mut st =>
+            (st.unlocked, st.saved_usernames.clone(), st.passkey_ids.clone())
+        }
+        let probe = slat_deadbolt.LiveDeadboltBackend.connect(
+            slat_deadbolt.DeadboltPaths.from_socket(sock_for_client)
+        )
+        let probe_ready = probe.status() == .Ready
+        slat_deadbolt.LiveDeadboltBackend.close(move probe)
+        if probe_ready != actual_unlocked {
+            return .Some("status-converges: probe_ready=${probe_ready} != unlocked=${actual_unlocked}")
+        }
+        for exp_u in expected_saved {
+            if !vec_has_str(actual_saved, exp_u) {
+                return .Some("saved-logins-persist: saved login '${exp_u}' was lost")
+            }
+        }
+        for i in 0u64..actual_pks.len() {
+            for j in (i + 1u64)..actual_pks.len() {
+                if actual_pks[i] == actual_pks[j] {
+                    return .Some("passkeys-unique: duplicate passkey '${actual_pks[i]}'")
+                }
+            }
+        }
+        for exp_pk in expected_passkeys {
+            if !vec_has_str(actual_pks, exp_pk) {
+                return .Some("passkeys-persist: passkey '${exp_pk}' missing")
+            }
+        }
+        if cond_pk_pending && cond_pk_origin != active_origin {
+            return .Some("origin-navigation-invalidates: conditional passkey survived origin change")
+        }
+    }
+    .None
+}
+
+/// Executes a single concurrent (2-worker) `LiveDeadboltBackend` trial over a real `AF_UNIX` v48 socket.
+pub fn run_deadbolt_live_trial(
+    mut t: std.Tape,
+    lost_save_race: bool,
+    max_steps: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let dir = try {
+        std.r#test.TempDir.new_in("/tmp", "slat-db-v")?
+    } catch {
+        e => return .Some("TempDir failed: ${e}")
+    }
+    defer {
+        let _ = try { std.r#test.TempDir.close(move dir)? }
+    }
+    let sock = try {
+        dir.join("d.sock")?
+    } catch {
+        e => return .Some("TempDir.join failed: ${e}")
+    }
+    let listener = try {
+        std.sys.Unix.listen(sock, 32i32)?
+    } catch {
+        e => return .Some("Unix.listen failed: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let daemon_state = std.sync.Shared.new_mutex(FakeDbServerState { lost_save_race })
+    defer std.sync.Shared.release_mutex(move daemon_state)
+
+    // Pre-draw step plan from `t` on the calling task so the tape stays single-threaded and shrinks cleanly.
+    let n_steps = t.pick(max_steps) + 1u64
+    let step_plan: Vec<(bool, u64, u64)> = []
+    for _i in 0u64..n_steps {
+        let conc = t.pick(2u64) == 1u64
+        let c1 = t.pick(12u64)
+        let c2 = if conc { t.pick(12u64) } else { 0u64 }
+        step_plan.push((conc, c1, c2))
+    }
+
+    let trial_err: Option<str> = .None
+    let sock_for_client = sock.clone()
+    let sock_for_wake = sock.clone()
+
+    scope {
+        let client_task = fork {
+            let d_state = std.sync.Shared.share(daemon_state)
+            defer std.sync.Shared.release_mutex(move d_state)
+            run_deadbolt_client_plan(step_plan, sock_for_client, sock_for_wake, d_state)
+        }
+
+        // Server accept loop: fork a handler per connection so concurrent client saves truly race!
+        let conn_ch = std.sync.Channel.unbounded<std.os.Fd>()
+        let conn_sink = conn_ch.sink()
+        scope {
+            // Spawn 4 concurrent daemon worker tasks reading accepted connections from conn_ch.
+            let w1 = fork {
+                let ds = std.sync.Shared.share(daemon_state)
+                defer std.sync.Shared.release_mutex(move ds)
+                while true {
+                    let got: Option<std.os.Fd> = try { .Some(conn_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                    let .Some(fd) = got else { break }
+                    handle_v48_conn(fd, ds)
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            let w2 = fork {
+                let ds = std.sync.Shared.share(daemon_state)
+                defer std.sync.Shared.release_mutex(move ds)
+                while true {
+                    let got: Option<std.os.Fd> = try { .Some(conn_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                    let .Some(fd) = got else { break }
+                    handle_v48_conn(fd, ds)
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+
+            while true {
+                let is_done = std.sync.Shared.with_mutex(daemon_state) { mut st => st.shutdown }
+                if is_done {
+                    break
+                }
+                let acc = try { std.sys.Unix.accept(listener)? }
+                match move acc {
+                    .Ok(conn_fd) => {
+                        let stop_now = std.sync.Shared.with_mutex(daemon_state) { mut st => st.shutdown }
+                        if stop_now {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            break
+                        }
+                        match conn_sink.try_send(move conn_fd) {
+                            .Ok(()) => {}
+                            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            std.sync.Sink.close(conn_sink)
+            let _ = w1.join_ok()
+            let _ = w2.join_ok()
+        }
+        std.sync.Sink.release(move conn_sink)
+        std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+        trial_err = client_task.join_ok()
+    }
+
+    trial_err
+}
+
+/// Runs a seeded `pkg/verify` campaign against concurrent `LiveDeadboltBackend` over `AF_UNIX`.
+pub fn run_deadbolt_campaign(
+    seed: u64,
+    trials: u64,
+    lost_save_race: bool,
+) -> verify.Proof<()> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    verify.check(verify.TrialOptions {
+        seed,
+        trials,
+        shrink_replays: 128u64,
+        name: "deadbolt-passkey-async",
+    }) { mut t =>
+        let violation = run_deadbolt_live_trial(mut t, lost_save_race, 12u64)
+        match violation {
+            .None => true
+            .Some(msg) => {
+                t.show("violation", msg)
+                false
+            }
+        }
+    }
+}

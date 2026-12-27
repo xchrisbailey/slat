@@ -1,0 +1,940 @@
+namespace slat_verify
+
+priv const UI_VIEWPORT_W: f32 = 1280.0f32
+priv const UI_VIEWPORT_H: f32 = 800.0f32
+priv const UI_WORKSPACE_H: f32 = UI_VIEWPORT_H - slat_app.SPACE_RAIL_HEIGHT
+
+// ===========================================================================
+// Part 1: Pure `pkg/verify` Formal Model + Snapshot-Backed Refinement
+//         against real `slat_core.WorkspaceState` & `slat_core.KeyRouter`
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UiCoreOverlay {
+    None,
+    Omnibar,
+    Find,
+    Overview,
+    Hint,
+    Settings,
+    Help,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UiCoreState {
+    pub space_count: u8
+    pub active_space_idx: u8
+    pub active_slats: u8
+    pub closed_count: u8
+    pub tile_mode: bool
+    pub overlay: UiCoreOverlay
+    pub input_mode: slat_core.InputMode
+    pub spaceman_violated: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UiCoreAction {
+    OpenSlat,
+    CloseFocusedSlat,
+    ReopenClosedSlat,
+    CreateSpace,
+    SwitchNextSpace,
+    DeleteActiveSpace,
+    ToggleLayoutMode,
+    OpenOmnibar,
+    OpenFind,
+    OpenOverview,
+    EnterHintMode,
+    OpenSettings,
+    OpenHelp,
+    PressEscape,
+    SpacemanOptionChord,
+}
+
+priv fn overlay_expected_mode(ov: UiCoreOverlay) -> slat_core.InputMode {
+    match ov {
+        .None => .Normal
+        .Omnibar => .Omnibar
+        .Find => .Find
+        .Overview => .Overview
+        .Hint => .Hint
+        .Settings => .Settings
+        .Help => .Help
+    }
+}
+
+@derive(Copy, Eq)
+pub struct UiCoreModel {
+    pub max_spaces: u8 = 2u8
+    pub max_slats: u8 = 2u8
+}
+
+impl verify.Named<UiCoreAction> for UiCoreModel {
+    fn action_name(_m: UiCoreModel, a: UiCoreAction) -> str {
+        match a {
+            .OpenSlat => "OpenSlat"
+            .CloseFocusedSlat => "CloseFocusedSlat"
+            .ReopenClosedSlat => "ReopenClosedSlat"
+            .CreateSpace => "CreateSpace"
+            .SwitchNextSpace => "SwitchNextSpace"
+            .DeleteActiveSpace => "DeleteActiveSpace"
+            .ToggleLayoutMode => "ToggleLayoutMode"
+            .OpenOmnibar => "OpenOmnibar"
+            .OpenFind => "OpenFind"
+            .OpenOverview => "OpenOverview"
+            .EnterHintMode => "EnterHintMode"
+            .OpenSettings => "OpenSettings"
+            .OpenHelp => "OpenHelp"
+            .PressEscape => "PressEscape"
+            .SpacemanOptionChord => "SpacemanOptionChord"
+        }
+    }
+}
+
+impl verify.Model<UiCoreState, UiCoreAction> for UiCoreModel {
+    fn init(_m: UiCoreModel, mut out: Vec<UiCoreState>) {
+        out.push(UiCoreState {
+            space_count: 1u8,
+            active_space_idx: 0u8,
+            active_slats: 1u8,
+            closed_count: 0u8,
+            tile_mode: false,
+            overlay: .None,
+            input_mode: .Normal,
+            spaceman_violated: false,
+        })
+    }
+
+    fn actions(m: UiCoreModel, s: UiCoreState, mut out: Vec<UiCoreAction>) {
+        if s.active_slats < m.max_slats {
+            out.push(.OpenSlat)
+        }
+        if s.active_slats > 0u8 {
+            out.push(.CloseFocusedSlat)
+        }
+        if s.closed_count > 0u8 && s.active_slats < m.max_slats {
+            out.push(.ReopenClosedSlat)
+        }
+        if s.space_count < m.max_spaces {
+            out.push(.CreateSpace)
+        }
+        if s.space_count > 1u8 {
+            out.push(.SwitchNextSpace)
+            out.push(.DeleteActiveSpace)
+        }
+        out.push(.ToggleLayoutMode)
+        out.push(.OpenOmnibar)
+        out.push(.OpenFind)
+        out.push(.OpenOverview)
+        out.push(.EnterHintMode)
+        out.push(.OpenSettings)
+        out.push(.OpenHelp)
+        out.push(.PressEscape)
+        out.push(.SpacemanOptionChord)
+    }
+
+    fn step(m: UiCoreModel, s: UiCoreState, a: UiCoreAction) -> Option<UiCoreState> {
+        match a {
+            .OpenSlat => {
+                if s.active_slats >= m.max_slats { return .None }
+                .Some(UiCoreState {
+                    active_slats: s.active_slats + 1u8,
+                    ..s
+                })
+            }
+            .CloseFocusedSlat => {
+                if s.active_slats == 0u8 { return .None }
+                let next_closed = if s.closed_count < 2u8 { s.closed_count + 1u8 } else { 2u8 }
+                .Some(UiCoreState {
+                    active_slats: s.active_slats - 1u8,
+                    closed_count: next_closed,
+                    ..s
+                })
+            }
+            .ReopenClosedSlat => {
+                if s.closed_count == 0u8 || s.active_slats >= m.max_slats { return .None }
+                .Some(UiCoreState {
+                    active_slats: s.active_slats + 1u8,
+                    closed_count: s.closed_count - 1u8,
+                    ..s
+                })
+            }
+            .CreateSpace => {
+                if s.space_count >= m.max_spaces { return .None }
+                .Some(UiCoreState {
+                    space_count: s.space_count + 1u8,
+                    active_space_idx: s.space_count,
+                    active_slats: 0u8,
+                    tile_mode: false,
+                    ..s
+                })
+            }
+            .SwitchNextSpace => {
+                if s.space_count <= 1u8 { return .None }
+                let next_idx = (s.active_space_idx + 1u8) % s.space_count
+                .Some(UiCoreState {
+                    active_space_idx: next_idx,
+                    // Note: active_slats and tile_mode depend on concrete space; projected in refinement.
+                    ..s
+                })
+            }
+            .DeleteActiveSpace => {
+                if s.space_count <= 1u8 { return .None }
+                let next_count = s.space_count - 1u8
+                let next_idx = if s.active_space_idx >= next_count { next_count - 1u8 } else { s.active_space_idx }
+                .Some(UiCoreState {
+                    space_count: next_count,
+                    active_space_idx: next_idx,
+                    ..s
+                })
+            }
+            .ToggleLayoutMode => {
+                .Some(UiCoreState {
+                    tile_mode: !s.tile_mode,
+                    ..s
+                })
+            }
+            .OpenOmnibar => .Some(UiCoreState { overlay: .Omnibar, input_mode: .Omnibar, ..s }),
+            .OpenFind => .Some(UiCoreState { overlay: .Find, input_mode: .Find, ..s }),
+            .OpenOverview => .Some(UiCoreState { overlay: .Overview, input_mode: .Overview, ..s }),
+            .EnterHintMode => .Some(UiCoreState { overlay: .Hint, input_mode: .Hint, ..s }),
+            .OpenSettings => .Some(UiCoreState { overlay: .Settings, input_mode: .Settings, ..s }),
+            .OpenHelp => .Some(UiCoreState { overlay: .Help, input_mode: .Help, ..s }),
+            .PressEscape => .Some(UiCoreState { overlay: .None, input_mode: .Normal, ..s }),
+            .SpacemanOptionChord => .Some(s),
+        }
+    }
+
+    fn check(_m: UiCoreModel, s: UiCoreState, mut broken: Vec<verify.FailureId>) {
+        if s.space_count == 0u8 {
+            broken.push(verify.FailureId.invariant("non-empty-spaces", .Custom("space_count == 0")))
+        }
+        if s.active_space_idx >= s.space_count {
+            broken.push(verify.FailureId.invariant("active-space-exists", .Custom("active_space_idx out of bounds")))
+        }
+        let want_mode = overlay_expected_mode(s.overlay)
+        if s.input_mode != want_mode {
+            broken.push(verify.FailureId.invariant("no-orphan-modal-mode", .Custom("input_mode diverged from overlay")))
+        }
+        if s.spaceman_violated {
+            broken.push(verify.FailureId.invariant("spaceman-option-safe", .Custom("Option chord intercepted by KeyRouter")))
+        }
+    }
+}
+
+/// Abstract state for exact single-space + overlay + key-router refinement (finite, exact projection).
+@derive(Copy, Eq, Hash, Show)
+pub struct UiOverlayState {
+    pub slats: u8
+    pub closed: u8
+    pub tile_mode: bool
+    pub overlay: UiCoreOverlay
+    pub input_mode: slat_core.InputMode
+    pub spaceman_violated: bool
+}
+
+@derive(Copy, Eq)
+pub struct UiOverlayModel {
+    pub max_slats: u8 = 3u8
+}
+
+impl verify.Named<UiCoreAction> for UiOverlayModel {
+    fn action_name(_m: UiOverlayModel, a: UiCoreAction) -> str {
+        UiCoreModel {}.action_name(a)
+    }
+}
+
+impl verify.Model<UiOverlayState, UiCoreAction> for UiOverlayModel {
+    fn init(_m: UiOverlayModel, mut out: Vec<UiOverlayState>) {
+        out.push(UiOverlayState {
+            slats: 1u8,
+            closed: 0u8,
+            tile_mode: false,
+            overlay: .None,
+            input_mode: .Normal,
+            spaceman_violated: false,
+        })
+    }
+
+    fn actions(m: UiOverlayModel, s: UiOverlayState, mut out: Vec<UiCoreAction>) {
+        if s.slats < m.max_slats {
+            out.push(.OpenSlat)
+        }
+        if s.slats > 0u8 {
+            out.push(.CloseFocusedSlat)
+        }
+        if s.closed > 0u8 && s.slats < m.max_slats {
+            out.push(.ReopenClosedSlat)
+        }
+        out.push(.ToggleLayoutMode)
+        out.push(.OpenOmnibar)
+        out.push(.OpenFind)
+        out.push(.OpenOverview)
+        out.push(.EnterHintMode)
+        out.push(.OpenSettings)
+        out.push(.OpenHelp)
+        out.push(.PressEscape)
+        out.push(.SpacemanOptionChord)
+    }
+
+    fn step(m: UiOverlayModel, s: UiOverlayState, a: UiCoreAction) -> Option<UiOverlayState> {
+        match a {
+            .OpenSlat => {
+                if s.slats >= m.max_slats { return .None }
+                .Some(UiOverlayState { slats: s.slats + 1u8, ..s })
+            }
+            .CloseFocusedSlat => {
+                if s.slats == 0u8 { return .None }
+                let next_closed = if s.closed < 2u8 { s.closed + 1u8 } else { 2u8 }
+                .Some(UiOverlayState { slats: s.slats - 1u8, closed: next_closed, ..s })
+            }
+            .ReopenClosedSlat => {
+                if s.closed == 0u8 || s.slats >= m.max_slats { return .None }
+                .Some(UiOverlayState { slats: s.slats + 1u8, closed: s.closed - 1u8, ..s })
+            }
+            .ToggleLayoutMode => .Some(UiOverlayState { tile_mode: !s.tile_mode, ..s }),
+            .OpenOmnibar => .Some(UiOverlayState { overlay: .Omnibar, input_mode: .Omnibar, ..s }),
+            .OpenFind => .Some(UiOverlayState { overlay: .Find, input_mode: .Find, ..s }),
+            .OpenOverview => .Some(UiOverlayState { overlay: .Overview, input_mode: .Overview, ..s }),
+            .EnterHintMode => .Some(UiOverlayState { overlay: .Hint, input_mode: .Hint, ..s }),
+            .OpenSettings => .Some(UiOverlayState { overlay: .Settings, input_mode: .Settings, ..s }),
+            .OpenHelp => .Some(UiOverlayState { overlay: .Help, input_mode: .Help, ..s }),
+            .PressEscape => .Some(UiOverlayState { overlay: .None, input_mode: .Normal, ..s }),
+            .SpacemanOptionChord => .Some(s),
+            .CreateSpace | .SwitchNextSpace | .DeleteActiveSpace => .None,
+        }
+    }
+
+    fn check(_m: UiOverlayModel, s: UiOverlayState, mut broken: Vec<verify.FailureId>) {
+        let want_mode = overlay_expected_mode(s.overlay)
+        if s.input_mode != want_mode {
+            broken.push(verify.FailureId.invariant("no-orphan-modal-mode", .Custom("input_mode diverged from overlay")))
+        }
+        if s.spaceman_violated {
+            broken.push(verify.FailureId.invariant("spaceman-option-safe", .Custom("Option chord intercepted")))
+        }
+    }
+}
+
+/// Snapshot for `UiCoreSut` backing `verify.Spec.try_refine`.
+@derive(Copy, Eq)
+pub struct UiCoreSnap {
+    pub slats: u8
+    pub closed: u8
+    pub tile_mode: bool
+    pub overlay: UiCoreOverlay
+    pub input_mode: slat_core.InputMode
+    pub spaceman_violated: bool
+}
+
+/// Concrete SUT wrapping real `slat_core.WorkspaceState` and `slat_core.KeyRouter`.
+pub struct UiCoreSut {
+    pub ws: slat_core.WorkspaceState
+    pub router: slat_core.KeyRouter
+    pub overlay: UiCoreOverlay
+    pub input_mode: slat_core.InputMode
+    pub spaceman_violated: bool
+    pub max_slats: u8
+    pub stale_modal_bug: bool
+}
+
+pub fn UiCoreSut.new(stale_modal_bug: bool) -> UiCoreSut {
+    UiCoreSut {
+        ws: slat_core.WorkspaceState.new_with_initial_slat("https://example.com/0"),
+        router: slat_core.KeyRouter.default(),
+        overlay: .None,
+        input_mode: .Normal,
+        spaceman_violated: false,
+        max_slats: 3u8,
+        stale_modal_bug,
+    }
+}
+
+priv fn ui_core_sut_project(obs: UiOverlayState) -> UiOverlayState from {} {
+    obs
+}
+
+impl verify.Sut<UiOverlayState, UiCoreAction> for UiCoreSut {
+    fn reset(mut sut: UiCoreSut) {
+        sut.ws = slat_core.WorkspaceState.new_with_initial_slat("https://example.com/0")
+        sut.router = slat_core.KeyRouter.default()
+        sut.overlay = .None
+        sut.input_mode = .Normal
+        sut.spaceman_violated = false
+    }
+
+    fn apply(mut sut: UiCoreSut, a: UiCoreAction) fails { verify.Refused } {
+        let cur_slats = sut.ws.active_space_view().slats.len().to_u8()
+        match a {
+            .OpenSlat => {
+                if cur_slats >= sut.max_slats { fail verify.Refused {} }
+                let _ = sut.ws.open_slat_adjacent(.None, "https://example.com/new", true)
+            }
+            .CloseFocusedSlat => {
+                let .Some(fid) = sut.ws.active_space_view().focused_slat else {
+                    fail verify.Refused {}
+                }
+                let _ = sut.ws.close_slat(fid)
+                // Mirror model closed-stack cap of 2 for exact finite refinement.
+                while sut.ws.closed_slats.len() > 2u64 {
+                    let next_closed: Vec<slat_core.ClosedSlat> = []
+                    for i in 1u64..sut.ws.closed_slats.len() {
+                        next_closed.push(sut.ws.closed_slats[i].clone())
+                    }
+                    sut.ws.closed_slats = move next_closed
+                }
+            }
+            .ReopenClosedSlat => {
+                if sut.ws.closed_slats.is_empty() || cur_slats >= sut.max_slats {
+                    fail verify.Refused {}
+                }
+                let _ = sut.ws.reopen_closed_slat()
+            }
+            .ToggleLayoutMode => {
+                let _ = sut.ws.toggle_layout_mode()
+            }
+            .OpenOmnibar => {
+                sut.overlay = .Omnibar
+                sut.input_mode = .Omnibar
+            }
+            .OpenFind => {
+                sut.overlay = .Find
+                sut.input_mode = .Find
+            }
+            .OpenOverview => {
+                sut.overlay = .Overview
+                sut.input_mode = .Overview
+            }
+            .EnterHintMode => {
+                sut.overlay = .Hint
+                sut.input_mode = .Hint
+            }
+            .OpenSettings => {
+                sut.overlay = .Settings
+                sut.input_mode = .Settings
+            }
+            .OpenHelp => {
+                sut.overlay = .Help
+                sut.input_mode = .Help
+            }
+            .PressEscape => {
+                let was_settings = sut.overlay == .Settings
+                let outcome = sut.router.route(
+                    sut.input_mode,
+                    false,
+                    slat_core.KeyStroke.bare("Escape"),
+                )
+                if outcome is .Action(.ExitToNormal) || sut.overlay == .None {
+                    sut.overlay = .None
+                    if sut.stale_modal_bug && was_settings {
+                        // Planted bug: leave InputMode stuck in Settings after Escape closes panel.
+                        sut.input_mode = .Settings
+                    } else {
+                        sut.input_mode = .Normal
+                    }
+                }
+            }
+            .SpacemanOptionChord => {
+                let out1 = sut.router.route(
+                    sut.input_mode,
+                    false,
+                    slat_core.KeyStroke { key: "h", modifiers: slat_core.Modifiers { opt: true } },
+                )
+                let out2 = sut.router.route(
+                    sut.input_mode,
+                    false,
+                    slat_core.KeyStroke { key: "1", modifiers: slat_core.Modifiers { opt: true, shift: true } },
+                )
+                if out1 != .ForwardToPage || out2 != .ForwardToPage {
+                    sut.spaceman_violated = true
+                }
+            }
+            .CreateSpace | .SwitchNextSpace | .DeleteActiveSpace => fail verify.Refused {},
+        }
+    }
+
+    fn observe(sut: UiCoreSut) -> UiOverlayState {
+        let sp = sut.ws.active_space_view()
+        let closed_u8 = if sut.ws.closed_slats.len() > 2u64 { 2u8 } else { sut.ws.closed_slats.len().to_u8() }
+        UiOverlayState {
+            slats: sp.slats.len().to_u8(),
+            closed: closed_u8,
+            tile_mode: sp.layout_mode == .Tile,
+            overlay: sut.overlay,
+            input_mode: sut.input_mode,
+            spaceman_violated: sut.spaceman_violated,
+        }
+    }
+}
+
+impl verify.Snapshot<UiCoreSnap> for UiCoreSut {
+    fn save(sut: UiCoreSut) -> UiCoreSnap {
+        let obs = sut.observe()
+        UiCoreSnap {
+            slats: obs.slats,
+            closed: obs.closed,
+            tile_mode: obs.tile_mode,
+            overlay: obs.overlay,
+            input_mode: obs.input_mode,
+            spaceman_violated: obs.spaceman_violated,
+        }
+    }
+
+    fn restore(mut sut: UiCoreSut, move snap: UiCoreSnap) {
+        let ws = slat_core.WorkspaceState.new_with_initial_slat("https://example.com/0")
+        if snap.slats == 0u8 {
+            let sid = ws.spaces[0u64].slats[0u64].id
+            let _ = ws.close_slat(sid)
+            ws.closed_slats.clear()
+        } else {
+            let cur: u8 = 1u8
+            while cur < snap.slats {
+                let _ = ws.open_slat_adjacent(.None, "https://example.com/${cur}", true)
+                cur = cur + 1u8
+            }
+        }
+        if snap.tile_mode {
+            let _ = ws.toggle_layout_mode()
+        }
+        let c: u8 = 0u8
+        while c < snap.closed {
+            let tmp_id = ws.open_slat_adjacent(.None, "https://example.com/closed-${c}", false)
+            let _ = ws.close_slat(tmp_id)
+            c = c + 1u8
+        }
+        sut.ws = move ws
+        sut.router = slat_core.KeyRouter.default()
+        sut.overlay = snap.overlay
+        sut.input_mode = snap.input_mode
+        sut.spaceman_violated = snap.spaceman_violated
+    }
+}
+
+/// Runs exhaustive `pkg/verify` BFS exploration + snapshot-backed refinement of `slat_core`
+/// `WorkspaceState` + `KeyRouter` + overlay state machine.
+pub fn run_ui_refinement_proof(stale_modal_bug: bool) -> verify.Proof<UiCoreAction> {
+    let sp = verify.spec<UiOverlayModel, UiOverlayState, UiCoreAction>(UiOverlayModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "ui-state-machine-explore",
+        max_states: .Some(4096u64),
+        deadlock: true,
+    })
+    if !proof_is_ok(explored.verdict) {
+        return explored.verdict
+    }
+    let sut = UiCoreSut.new(stale_modal_bug)
+    sp.try_refine<UiOverlayModel, UiCoreSut, UiOverlayState, UiCoreAction, UiOverlayState, UiCoreSnap>(
+        explored.space,
+        mut sut,
+        verify.RefineOptions { name: "ui-state-machine-refine" },
+        ui_core_sut_project,
+    )
+}
+
+// ===========================================================================
+// Part 2: Full Headless `slat_app.SlatApp` + `ui.Scene` + `ui.lint_layout`
+//         Seeded Randomized Campaign (mirroring Rust `ui-state-machine`)
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct UiOracleState {
+    pub steps: u64 = 0u64
+    pub reopen_attempts: u64 = 0u64
+    pub spaceman_checks: u64 = 0u64
+}
+
+priv fn collect_open_overlays(app: slat_app.SlatApp) -> Vec<str> {
+    let out: Vec<str> = []
+    if app.omnibar.open { out.push("omnibar") }
+    if app.find_bar.open { out.push("find") }
+    if app.overview.open { out.push("overview") }
+    if app.hint_session is .Some(_) { out.push("hint") }
+    if app.deadbolt_picker.open { out.push("deadbolt_picker") }
+    if app.passkey_prompt.open { out.push("passkey_prompt") }
+    if app.help_open { out.push("help") }
+    if app.settings.open { out.push("settings") }
+    if app.space_manager.open { out.push("space_manager") }
+    if app.context_menu.open { out.push("context_menu") }
+    if app.downloads_open { out.push("downloads") }
+    if app.library.open { out.push("library") }
+    move out
+}
+
+priv fn check_slat_app_invariants(
+    app: slat_app.SlatApp,
+    w: ui.Scene<slat_app.SlatMsg>,
+) -> Option<str> {
+    // 1. Active space must always exist and workspace must never become empty.
+    if app.workspace.spaces.is_empty() {
+        return .Some("non-empty-spaces: workspace.spaces became empty")
+    }
+    if app.workspace.space_index(app.workspace.active_space) is .None {
+        return .Some("active-space-exists: active_space missing from spaces")
+    }
+
+    // 2. Every space's focused_slat must point to an existing slat (or None iff empty).
+    for sp in app.workspace.spaces {
+        if sp.slats.is_empty() {
+            if sp.focused_slat is .Some(fid) {
+                return .Some("empty-space-no-focus: space ${sp.id.raw} empty but focused_slat=${fid.raw}")
+            }
+        } else {
+            let .Some(fid) = sp.focused_slat else {
+                return .Some("non-empty-space-has-focus: space ${sp.id.raw} has ${sp.slats.len()} slats but focused_slat is None")
+            }
+            let found = for sl in sp.slats {
+                if sl.id == fid { break true }
+            } else { false }
+            if !found {
+                return .Some("focused-slat-exists: focused_slat ${fid.raw} missing from space ${sp.id.raw}")
+            }
+        }
+    }
+
+    // 3. Overlay mutual exclusion: at most one exclusive modal/overlay open at once.
+    let overlays = collect_open_overlays(app)
+    if overlays.len() > 1u64 {
+        return .Some("overlay-mutual-exclusion: multiple overlays open (${overlays.len()}): ${overlays[0u64]}, ${overlays[1u64]}")
+    }
+
+    // 4. InputMode must match whichever overlay is open (or Normal/WebInput/PassThrough when none).
+    let expected_mode: Option<slat_core.InputMode> = if overlays.len() == 1u64 {
+        let ov = overlays[0u64]
+        if ov == "omnibar" { .Some(.Omnibar) }
+        else if ov == "find" { .Some(.Find) }
+        else if ov == "overview" { .Some(.Overview) }
+        else if ov == "hint" { .Some(.Hint) }
+        else if ov == "deadbolt_picker" { .Some(.DeadboltPicker) }
+        else if ov == "passkey_prompt" { .Some(.PasskeyPrompt) }
+        else if ov == "help" { .Some(.Help) }
+        else if ov == "settings" { .Some(.Settings) }
+        else if ov == "space_manager" { .Some(.SpaceManager) }
+        else if ov == "context_menu" { .Some(.ContextMenu) }
+        else if ov == "downloads" { .Some(.Downloads) }
+        else if ov == "library" { .Some(.Library) }
+        else { .None }
+    } else {
+        .None
+    }
+
+    match expected_mode {
+        .Some(expected) => {
+            if app.input_mode != expected {
+                return .Some("input-mode-matches-overlay: expected ${expected}, got ${app.input_mode}")
+            }
+        }
+        .None => {
+            if !(app.input_mode is .Normal | .WebInput | .PassThrough) {
+                return .Some("no-orphan-modal-mode: no overlay open but input_mode stuck in ${app.input_mode}")
+            }
+        }
+    }
+
+    // 5. Navigation rail insets must match config rail position and collapsed state.
+    let (left_inset, top_inset) = app.active_rail_insets(UI_VIEWPORT_W)
+    let (exp_left, exp_top): (f32, f32) = match app.config.rail_position {
+        .Top => (0.0f32, slat_app.SPACE_RAIL_HEIGHT)
+        .Left => (
+            if app.config.sidebar_collapsed {
+                slat_app.SIDEBAR_WIDTH_COLLAPSED
+            } else {
+                slat_app.SIDEBAR_WIDTH_EXPANDED
+            },
+            0.0f32,
+        )
+    }
+    let dl = if left_inset >= exp_left { left_inset - exp_left } else { exp_left - left_inset }
+    let dt = if top_inset >= exp_top { top_inset - exp_top } else { exp_top - top_inset }
+    if dl > 0.001f32 || dt > 0.001f32 {
+        return .Some("rail-insets-match-config: expected (${exp_left}, ${exp_top}), got (${left_inset}, ${top_inset})")
+    }
+
+    // 6. Headless pkg/ui layout must have zero overflow or lint warnings.
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if !findings.is_empty() {
+        let f0 = findings[0u64]
+        let slug = f0.rule.slug()
+        return .Some("zero-overflow: layout lint failure ${slug}: ${f0.detail}")
+    }
+
+    .None
+}
+
+/// Executes a single randomized headless `SlatApp` trial driven by `t: std.Tape`.
+/// Returns `.None` on pass, or `.Some(violation)` on invariant breach.
+pub fn run_ui_app_trial(
+    mut t: std.Tape,
+    stale_modal_bug: bool,
+    max_steps: u64,
+) -> Option<str>
+    needs {
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys,
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net,
+        slat_app.SlatMacPlatform, slat_app.SlatMacSys,
+    }
+{
+    let store = try {
+        slat_core.Store.open_in_memory()?
+    } catch {
+        e => return .Some("Store.open_in_memory failed: ${e}")
+    }
+    let mock_db = slat_deadbolt.MockDeadboltBackend.ready()
+    mock_db.seed_login(slat_deadbolt.MockLogin {
+        login_ref: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:00000000000000000000000000000001",
+        vault: "Personal",
+        title: "Example",
+        urls: ["https://example.com/login"],
+        username: .Some("alice"),
+        password: .Some("hunter2"),
+    })
+    let app = slat_app.SlatApp.with_backends(
+        slat_core.Config.default(),
+        move store,
+        slat_app.EngineBackend.from_mock(slat_app.MockEngineHost.new()),
+        slat_deadbolt.DeadboltBackend.from_mock(move mock_db),
+        true,
+    )
+    defer app.close()
+
+    app.sync_viewport(UI_VIEWPORT_W, UI_WORKSPACE_H, 2.0f32)
+    let w = ui.Scene.open<slat_app.SlatMsg>(4096u64, UI_VIEWPORT_W, UI_VIEWPORT_H)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+
+    let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+    if check_slat_app_invariants(app, w) is .Some(v) {
+        return .Some(v)
+    }
+
+    let urls: [str; 4] = [
+        "https://example.com/a",
+        "https://docs.rs/slat",
+        "https://github.com/xchrisbailey/slat",
+        "https://news.ycombinator.com/item?id=1",
+    ]
+    let names: [str; 3] = ["Research", "Work", "Reading"]
+    let presets: [slat_core.ThemePreset; 5] = [
+        .Classic, .NeoTokyo, .MacOsGlass, .PaperStudio, .SpatialAurora,
+    ]
+    let modes: [slat_core.ThemeMode; 3] = [.System, .Light, .Dark]
+
+    let oracle = UiOracleState {}
+    let next_req_id: u64 = 1u64
+    let next_dl_id: u64 = 1u64
+
+    let step: u64 = 0u64
+    while step < max_steps {
+        let action = t.pick(27u64)
+        let was_settings = app.settings.open
+        let is_escape = action == 22u64
+
+        if action == 0u64 {
+            // OpenSlat
+            let _ = app.open_slat(urls[step % 4u64])
+        } else if action == 1u64 {
+            // CloseFocusedSlat
+            if app.workspace.active_space_view().focused_slat is .Some(fid) {
+                app.close_slat_by_id(fid)
+            }
+        } else if action == 2u64 {
+            // ReopenClosedSlat (Undo)
+            oracle.reopen_attempts = oracle.reopen_attempts + 1u64
+            let _ = app.dispatch_action(.ReopenClosedSlat)
+        } else if action == 3u64 {
+            // CreateSpace (bounded to 4 spaces)
+            if app.workspace.spaces.len() < 4u64 {
+                let _ = app.create_space_with_container(names[step % 3u64], .Shared)
+            }
+        } else if action == 4u64 {
+            // SwitchSpace
+            let n = app.workspace.spaces.len()
+            if n > 0u64 {
+                let target_id = app.workspace.spaces[step % n].id
+                app.switch_space_id(target_id)
+            }
+        } else if action == 5u64 {
+            // DeleteActiveSpace
+            if app.workspace.spaces.len() > 1u64 {
+                let active_id = app.workspace.active_space
+                let _ = app.delete_space_by_id(active_id)
+            }
+        } else if action == 6u64 {
+            // ToggleLayoutMode
+            let _ = app.dispatch_action(.ToggleLayoutMode)
+        } else if action == 7u64 {
+            // ToggleOverview
+            app.toggle_overview()
+        } else if action == 8u64 {
+            // SwitchThemePreset
+            app.set_theme_preset(presets[step % 5u64])
+        } else if action == 9u64 {
+            // SwitchThemeMode
+            app.set_theme_mode(modes[step % 3u64])
+        } else if action == 10u64 {
+            // SwitchRailPosition
+            let next_rail: slat_core.RailPosition = if app.config.rail_position == .Left { .Top } else { .Left }
+            app.set_rail_position(next_rail)
+        } else if action == 11u64 {
+            // ToggleSidebarCollapsed
+            let _ = app.dispatch_action(.ToggleSidebar)
+        } else if action == 12u64 {
+            // OpenOmnibar
+            app.open_omnibar(.NavigateCurrent, "")
+        } else if action == 13u64 {
+            // OpenFind
+            let _ = app.dispatch_action(.OpenFind)
+        } else if action == 14u64 {
+            // OpenSettings
+            app.open_settings()
+        } else if action == 15u64 {
+            // OpenSpaceManager
+            app.open_space_manager(.None)
+        } else if action == 16u64 {
+            // OpenDownloads
+            app.open_downloads_panel()
+        } else if action == 17u64 {
+            // OpenLibrary
+            app.open_library(.Bookmarks)
+        } else if action == 18u64 {
+            // OpenHelp
+            app.open_help()
+        } else if action == 19u64 {
+            // OpenContextMenu
+            let sid = app.workspace.active_space_view().focused_slat ?? slat_core.SlatId.new(1u64)
+            app.open_context_menu(slat_ipc.ContextMenuContext {
+                slat_id: sid,
+                x: 240.0f32,
+                y: 180.0f32,
+                link_url: .Some("https://example.com/link"),
+                src_url: .None,
+                has_image: false,
+                selection_text: .Some("slat"),
+                is_editable: false,
+                page_url: .Some("https://example.com"),
+                frame_url: .Some("https://example.com"),
+                can_go_back: true,
+                can_go_forward: false,
+            })
+        } else if action == 20u64 {
+            // OpenDeadboltPicker
+            app.open_deadbolt_picker()
+        } else if action == 21u64 {
+            // EnterHintMode
+            let sid = app.workspace.active_space_view().focused_slat ?? slat_core.SlatId.new(1u64)
+            let _ = app.dispatch_action(.EnterHintMode { new_slat: false })
+            app.engine.mock.push_event(.HintsScanned {
+                slat_id: sid,
+                hints: [
+                    slat_core.HintTarget { id: 1u64, x: 40.0f32, y: 40.0f32, width: 80.0f32, height: 24.0f32, tag: "a" },
+                    slat_core.HintTarget { id: 2u64, x: 160.0f32, y: 40.0f32, width: 80.0f32, height: 24.0f32, tag: "button" },
+                ],
+            })
+            let _ = app.drain_engine_events()
+        } else if action == 22u64 {
+            // PressEscape
+            let _ = app.handle_global_key(.Escape, ui.Mods {}, false)
+        } else if action == 23u64 {
+            // SpacemanOptionChord: Option+h / Option+Shift+1 must NEVER change focus, space, or input_mode!
+            oracle.spaceman_checks = oracle.spaceman_checks + 1u64
+            let space_before = app.workspace.active_space
+            let focus_before = app.workspace.active_space_view().focused_slat
+            let mode_before = app.input_mode
+            let _ = app.handle_global_key(.Char { ch: 104u32 }, ui.Mods { opt: true }, false)
+            let _ = app.handle_global_key(.Char { ch: 49u32 }, ui.Mods { opt: true, shift: true }, false)
+            if app.workspace.active_space != space_before
+                || app.workspace.active_space_view().focused_slat != focus_before
+                || app.input_mode != mode_before
+            {
+                return .Some("spaceman-option-safe: Option/Option+Shift chord mutated Slat workspace or InputMode")
+            }
+        } else if action == 24u64 {
+            // EngineSlatCrashed
+            if app.workspace.active_space_view().focused_slat is .Some(sid) {
+                app.engine.mock.push_event(.SlatCrashed { slat_id: sid })
+                let _ = app.drain_engine_events()
+            }
+        } else if action == 25u64 {
+            // EnginePasskeyPrompt
+            if app.workspace.active_space_view().focused_slat is .Some(sid) {
+                let req_id = next_req_id
+                next_req_id = next_req_id + 1u64
+                app.engine.mock.push_event(.PasskeyGetRequested {
+                    slat_id: sid,
+                    request_id: req_id,
+                    origin: "https://example.com",
+                    rp_id: .Some("example.com"),
+                    challenge: "Y2hhbGxlbmdl",
+                    allow: .None,
+                    user_verification: .Some("preferred"),
+                    mediation: .None,
+                    has_unsupported_extensions: false,
+                })
+                let _ = app.drain_engine_events()
+            }
+        } else {
+            // EngineDownloadStarted + DownloadDone
+            let dl_id = next_dl_id
+            next_dl_id = next_dl_id + 1u64
+            app.engine.mock.push_event(.DownloadStarted {
+                download_id: dl_id,
+                url: "https://example.com/file.zip",
+                filename: "file-${dl_id}.zip",
+                total_bytes: .Some(1024u64),
+            })
+            app.engine.mock.push_event(.DownloadDone {
+                download_id: dl_id,
+                path: "/tmp/file-${dl_id}.zip",
+                success: true,
+                error: .None,
+            })
+            let _ = app.drain_engine_events()
+        }
+
+        let _ = app.drain_engine_events()
+        let _ = app.drain_deadbolt_events()
+        w.invalidate()
+        let _ = slat_app.step_slat_outline(app, mut shell, outline, mut w)
+
+        if stale_modal_bug && is_escape && was_settings && !app.settings.open {
+            // Planted bug: leave InputMode stuck in Settings after Escape closes panel.
+            app.input_mode = .Settings
+        }
+
+        if check_slat_app_invariants(app, w) is .Some(v) {
+            return .Some(v)
+        }
+        oracle.steps = oracle.steps + 1u64
+        step = step + 1u64
+    }
+
+    .None
+}
+
+/// Runs a seeded `pkg/verify` campaign against headless `slat_app.SlatApp` + `ui.Scene`.
+pub fn run_ui_campaign(
+    seed: u64,
+    trials: u64,
+    stale_modal_bug: bool,
+) -> verify.Proof<()>
+    needs {
+        slat_core.SlatSqliteSys, slat_ipc.SlatMachSys,
+        std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net,
+        slat_app.SlatMacPlatform, slat_app.SlatMacSys,
+    }
+{
+    verify.check(verify.TrialOptions {
+        seed,
+        trials,
+        shrink_replays: 256u64,
+        name: "ui-state-machine",
+    }) { mut t =>
+        let violation = run_ui_app_trial(mut t, stale_modal_bug, 14u64)
+        match violation {
+            .None => true
+            .Some(msg) => {
+                t.show("violation", msg)
+                false
+            }
+        }
+    }
+}

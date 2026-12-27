@@ -1,0 +1,161 @@
+namespace slat_verify
+
+// ===========================================================================
+// 1. Formal `pkg/verify` Model Checking & Snapshot-Backed Refinement Tests
+// ===========================================================================
+
+test "ui-state-machine: formal BFS explore + snapshot refinement proves slat_core invariants" {
+    run_ui_refinement_proof(false).assert_proved()
+}
+
+test "engine-ipc-recovery: formal BFS explore + snapshot refinement proves NDJSON codec & crash recovery" {
+    run_engine_refinement_proof(false).assert_proved()
+}
+
+test "deadbolt-passkey-async: formal BFS explore + snapshot refinement + linearizability" {
+    run_deadbolt_refinement_proof(false).assert_proved()
+    run_deadbolt_linearizability_proof(false).assert_proved()
+}
+
+test "osr-frame-pipeline: formal BFS explore + snapshot refinement proves viewport & surface invariants" {
+    run_osr_refinement_proof(false).assert_proved()
+}
+
+test "planted-bugs: verify.breaks catches all 4 formal model mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("ui-state-machine:${BUG_UI_STALE_MODAL}", run_ui_refinement_proof(true), verify.BreakOptions {}),
+        verify.breaks("engine-ipc-recovery:${BUG_ENGINE_DROP_RESTORE}", run_engine_refinement_proof(true), verify.BreakOptions {}),
+        verify.breaks("deadbolt-passkey-async:${BUG_DEADBOLT_LOST_SAVE}", run_deadbolt_refinement_proof(true), verify.BreakOptions {}),
+        verify.breaks("deadbolt-linearizable:${BUG_DEADBOLT_LOST_SAVE}", run_deadbolt_linearizability_proof(true), verify.BreakOptions {}),
+        verify.breaks("osr-frame-pipeline:${BUG_OSR_ACCEPT_STALE}", run_osr_refinement_proof(true), verify.BreakOptions {}),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// ===========================================================================
+// 2. Seeded End-to-End Verification Suites (`blood test slat_verify --seeds 100`)
+// ===========================================================================
+
+test "ui-state-machine: headless SlatApp + pkg/ui layout invariants" (seed: u64) {
+    provide {
+        std.sys.Host,
+        slat_core.SlatSqliteSys,
+        slat_ipc.SlatMachSys,
+        slat_app.SlatMacSys,
+        slat_app.SlatMacPlatformFake(slat_app.FakeMacConfig {}),
+    } {
+        let proof = run_ui_campaign(seed + 1u64, 1u64, false)
+        proof.assert_ok()
+    }
+}
+
+test "engine-ipc-recovery: real AF_UNIX NDJSON multi-generation crash recovery" (seed: u64) {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        slat_ipc.SlatIpcFdSys,
+    } {
+        let proof = run_engine_ipc_campaign(seed + 1u64, 1u64, false)
+        proof.assert_ok()
+    }
+}
+
+test "deadbolt-passkey-async: concurrent LiveDeadboltBackend v48 IPC & passkeys" (seed: u64) {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+    } {
+        let proof = run_deadbolt_campaign(seed + 1u64, 1u64, false)
+        proof.assert_ok()
+    }
+}
+
+test "osr-frame-pipeline: concurrent MachSurfacePipe + SlatViewport frame pipeline" (seed: u64) {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        slat_ipc.SlatMachSys,
+    } {
+        let proof = run_osr_campaign(seed + 1u64, 1u64, false)
+        proof.assert_ok()
+    }
+}
+
+// ===========================================================================
+// 3. Additional Focused Parity Checks (RenderRegistry hidden Slat & planted-bug shrink)
+// ===========================================================================
+
+test "osr-frame-pipeline: RenderRegistry hidden-Slat residency suppresses paint without dropping surface" {
+    provide { std.sys.Host, slat_ipc.SlatMachSys } {
+        let (wake_rx, wake_tx) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move wake_rx)
+        defer std.sys.Net.close_quiet(move wake_tx)
+
+        let pipe = slat_ipc.MachSurfacePipe.open_with_wakeup(wake_tx.borrow().raw_fd())?
+        defer pipe.close()
+        let tx = slat_engine.MachTransmitter.connect(pipe.service_name())?
+        let reg = slat_engine.RenderRegistry.new()
+        defer reg.close()
+        reg.set_mach_tx(move tx)
+
+        let sid = slat_core.SlatId.new(1u64)
+        assert pipe.register_slat(sid)
+        reg.insert_slat(sid, 800.0f32, 600.0f32, 2.0f32, true)
+
+        let surf = slat_ipc.SlatMachSys.test_create_iosurface(1600i32, 1200i32)
+        assert surf != 0u64
+        defer slat_ipc.SlatMachSys.surface_release(surf)
+
+        // Visible Slat accepts matching frame and transmits over MachSurfacePipe.
+        let sent1 = reg.handle_accelerated_paint(sid, surf, 1600i32, 1200i32, 0i32, 0i32)
+        assert sent1 is .Some(_)
+
+        // Wait on wakeup fd until the Mach receiver thread delivers frame 1.
+        let wake_buf = std.bytes.Bytes.with_capacity(8u64)
+        let wake1 = std.sys.Net.recv_upto(wake_rx, mut wake_buf, 8u64)?
+        assert wake1 >= 1u64
+        assert pipe.revision(sid) >= 1u64
+        if pipe.take_latest(sid) is .Some(f1) {
+            assert f1.width == 1600u32 && f1.height == 1200u32
+            f1.release()
+        }
+
+        // Hide Slat while keeping residency: incoming paint is suppressed, registration preserved.
+        let changed = reg.apply_visibility(sid, false, 800.0f32, 600.0f32, 2.0f32)
+        assert !changed
+        assert pipe.has_slat(sid)
+        let sent_hidden = reg.handle_accelerated_paint(sid, surf, 1600i32, 1200i32, 0i32, 0i32)
+        assert sent_hidden is .None
+
+        // Un-hide with a resize: stale pre-resize frame is dropped, new matching frame is accepted.
+        let resized = reg.apply_visibility(sid, true, 640.0f32, 480.0f32, 2.0f32)
+        assert resized
+        let sent_stale = reg.handle_accelerated_paint(sid, surf, 1600i32, 1200i32, 0i32, 0i32)
+        assert sent_stale is .None
+
+        let surf2 = slat_ipc.SlatMachSys.test_create_iosurface(1280i32, 960i32)
+        assert surf2 != 0u64
+        defer slat_ipc.SlatMachSys.surface_release(surf2)
+        let sent_match = reg.handle_accelerated_paint(sid, surf2, 1280i32, 960i32, 0i32, 0i32)
+        assert sent_match is .Some(_)
+
+        // Wait on wakeup fd until frame 2 arrives, verify dimensions, and release cleanly.
+        wake_buf.clear()
+        let wake2 = std.sys.Net.recv_upto(wake_rx, mut wake_buf, 8u64)?
+        assert wake2 >= 1u64
+        assert pipe.revision(sid) >= 2u64
+        let got2 = pipe.take_latest(sid)
+        match move got2 {
+            .Some(frame) => {
+                assert frame.width == 1280u32 && frame.height == 960u32
+                frame.release()
+            }
+            .None => {
+                assert false
+            }
+        }
+        reg.remove_slat(sid)
+        assert pipe.unregister_slat(sid)
+        assert !pipe.has_slat(sid)
+    }
+}
