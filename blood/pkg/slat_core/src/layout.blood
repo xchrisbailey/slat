@@ -1,0 +1,440 @@
+namespace slat_core
+
+/// Computed viewport-relative rectangle for a Slat.
+@derive(Copy, Eq, Show)
+pub struct SlatRect {
+    pub slat_id: SlatId
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub visible: bool
+    pub preload: bool
+    pub focused: bool
+}
+
+/// Output of `compute_strip_layout`.
+@derive(Eq, Show)
+pub struct StripLayout {
+    pub rects: Vec<SlatRect>
+    pub content_width: f32
+    pub max_scroll_x: f32
+    pub scroll_x: f32
+}
+
+/// Pagination metadata for adaptive Tile mode.
+@derive(Copy, Eq, Show)
+pub struct TilePagination {
+    pub start_index: u64
+    pub end_index: u64
+    pub total: u64
+}
+
+pub fn TilePagination.pill_text(p: TilePagination) -> Option<str> {
+    if p.total <= 4u64 || p.start_index >= p.end_index {
+        return .None
+    }
+    let start_1 = p.start_index + 1u64
+    .Some("${start_1}–${p.end_index} of ${p.total}")
+}
+
+/// Output of `compute_tile_layout`.
+@derive(Eq, Show)
+pub struct TileLayout {
+    pub rects: Vec<SlatRect>
+    pub pagination: TilePagination
+}
+
+priv fn sanitize_dim(v: f32) -> f32 {
+    if f32_is_finite(v) && v > 0.0f32 { v } else { 1.0f32 }
+}
+
+priv fn sanitize_gap(gap: f32) -> f32 {
+    if f32_is_finite(gap) && gap >= 0.0f32 { gap } else { 0.0f32 }
+}
+
+/// Computes horizontal Strip rects for every Slat in `space`, plus `visible` and `+/- 1 slat`
+/// `preload` flags relative to `space.strip_scroll_x`.
+pub fn compute_strip_layout(space: SpaceState, viewport_w: f32, viewport_h: f32, gap_in: f32) -> StripLayout {
+    let vw = sanitize_dim(viewport_w)
+    let vh = sanitize_dim(viewport_h)
+    let gap = sanitize_gap(gap_in)
+
+    if space.slats.is_empty() {
+        return StripLayout {
+            rects: [],
+            content_width: 0.0f32,
+            max_scroll_x: 0.0f32,
+            scroll_x: 0.0f32,
+        }
+    }
+
+    let n = space.slats.len()
+    let rects = Vec.with_capacity<SlatRect>(n)
+    let cursor_x = 0.0f32
+    for idx in 0..n {
+        if idx > 0u64 {
+            cursor_x = cursor_x + gap
+        }
+        let w = f32_max(vw * space.slats[idx].width_preset.fraction(), 1.0f32)
+        let is_focused = match space.focused_slat {
+            .Some(fid) => fid == space.slats[idx].id,
+            .None => false,
+        }
+        rects.push(SlatRect {
+            slat_id: space.slats[idx].id,
+            x: cursor_x,
+            y: 0.0f32,
+            width: w,
+            height: vh,
+            visible: false,
+            preload: false,
+            focused: is_focused,
+        })
+        cursor_x = cursor_x + w
+    }
+
+    let content_width = cursor_x
+    let max_scroll_x = f32_max(content_width - vw, 0.0f32)
+    let scroll_x = if f32_is_finite(space.strip_scroll_x) {
+        f32_clamp(space.strip_scroll_x, 0.0f32, max_scroll_x)
+    } else {
+        0.0f32
+    }
+
+    let first_vis: Option<u64> = .None
+    let last_vis: Option<u64> = .None
+    for idx in 0..n {
+        let rx = rects[idx].x - scroll_x
+        let rw = rects[idx].width
+        let is_vis = rx + rw > 0.0f32 && rx < vw
+        rects[idx].x = rx
+        rects[idx].visible = is_vis
+        if is_vis {
+            if first_vis.is_none() {
+                first_vis = .Some(idx)
+            }
+            last_vis = .Some(idx)
+        }
+    }
+
+    if first_vis is .Some(first) {
+        if first > 0u64 {
+            rects[first - 1u64].preload = true
+        }
+    }
+    if last_vis is .Some(last) {
+        if last + 1u64 < n {
+            rects[last + 1u64].preload = true
+        }
+    }
+
+    StripLayout {
+        rects: move rects,
+        content_width,
+        max_scroll_x,
+        scroll_x,
+    }
+}
+
+/// Computes the target `strip_scroll_x` so the focused Slat is completely visible inside
+/// `[scroll_x, scroll_x + viewport_w]`.
+pub fn ensure_focused_visible(space: SpaceState, viewport_w: f32, gap_in: f32) -> f32 {
+    let vw = sanitize_dim(viewport_w)
+    let gap = sanitize_gap(gap_in)
+    if space.slats.is_empty() {
+        return 0.0f32
+    }
+
+    let cursor_x = 0.0f32
+    let found = false
+    let focused_left = 0.0f32
+    let focused_right = 0.0f32
+    for idx in 0..space.slats.len() {
+        if idx > 0u64 {
+            cursor_x = cursor_x + gap
+        }
+        let w = f32_max(vw * space.slats[idx].width_preset.fraction(), 1.0f32)
+        if space.focused_slat is .Some(fid) {
+            if fid == space.slats[idx].id {
+                found = true
+                focused_left = cursor_x
+                focused_right = cursor_x + w
+            }
+        }
+        cursor_x = cursor_x + w
+    }
+
+    let max_scroll_x = f32_max(cursor_x - vw, 0.0f32)
+    let current = if f32_is_finite(space.strip_scroll_x) {
+        f32_clamp(space.strip_scroll_x, 0.0f32, max_scroll_x)
+    } else {
+        0.0f32
+    }
+
+    if !found {
+        return current
+    }
+
+    let width = focused_right - focused_left
+    let target = if width >= vw || focused_left < current {
+        focused_left
+    } else if focused_right > current + vw {
+        focused_right - vw
+    } else {
+        current
+    }
+    f32_clamp(target, 0.0f32, max_scroll_x)
+}
+
+/// Computes adaptive Tile layout (`1`: full, `2`: `1x2`, `3`: `1+2`, `4`: `2x2`,
+/// `5+`: sliding 4-Slat window anchored around the focused Slat).
+pub fn compute_tile_layout(space: SpaceState, viewport_w: f32, viewport_h: f32, gap_in: f32) -> TileLayout {
+    let vw = sanitize_dim(viewport_w)
+    let vh = sanitize_dim(viewport_h)
+    let gap = f32_min(f32_min(sanitize_gap(gap_in), f32_max(vw - 2.0f32, 0.0f32)), f32_max(vh - 2.0f32, 0.0f32))
+    let total = space.slats.len()
+
+    if total == 0u64 {
+        return TileLayout {
+            rects: [],
+            pagination: TilePagination { start_index: 0u64, end_index: 0u64, total: 0u64 },
+        }
+    }
+
+    let window_len = if total < 4u64 { total } else { 4u64 }
+    let max_start = total - window_len
+    let start = if space.tile_window_start > max_start { max_start } else { space.tile_window_start }
+    if space.focused_index() is .Some(focused_idx) {
+        if focused_idx < start {
+            start = focused_idx
+        } else if focused_idx >= start + window_len {
+            start = focused_idx + 1u64 - window_len
+        }
+    }
+    let end = start + window_len
+
+    let slot_x: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let slot_y: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let slot_w: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let slot_h: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    if window_len == 1u64 {
+        slot_w[0u64] = vw
+        slot_h[0u64] = vh
+    } else if window_len == 2u64 {
+        let w = f32_max((vw - gap) * 0.5f32, 1.0f32)
+        slot_w[0u64] = w
+        slot_h[0u64] = vh
+        slot_x[1u64] = w + gap
+        slot_w[1u64] = vw - (w + gap)
+        slot_h[1u64] = vh
+    } else if window_len == 3u64 {
+        let left_w = f32_max((vw - gap) * 0.5f32, 1.0f32)
+        let right_x = left_w + gap
+        let right_w = f32_max(vw - right_x, 1.0f32)
+        let top_h = f32_max((vh - gap) * 0.5f32, 1.0f32)
+        let bottom_y = top_h + gap
+        let bottom_h = f32_max(vh - bottom_y, 1.0f32)
+
+        slot_w[0u64] = left_w
+        slot_h[0u64] = vh
+
+        slot_x[1u64] = right_x
+        slot_w[1u64] = right_w
+        slot_h[1u64] = top_h
+
+        slot_x[2u64] = right_x
+        slot_y[2u64] = bottom_y
+        slot_w[2u64] = right_w
+        slot_h[2u64] = bottom_h
+    } else {
+        let left_w = f32_max((vw - gap) * 0.5f32, 1.0f32)
+        let right_x = left_w + gap
+        let right_w = f32_max(vw - right_x, 1.0f32)
+        let top_h = f32_max((vh - gap) * 0.5f32, 1.0f32)
+        let bottom_y = top_h + gap
+        let bottom_h = f32_max(vh - bottom_y, 1.0f32)
+
+        slot_w[0u64] = left_w
+        slot_h[0u64] = top_h
+
+        slot_x[1u64] = right_x
+        slot_w[1u64] = right_w
+        slot_h[1u64] = top_h
+
+        slot_y[2u64] = bottom_y
+        slot_w[2u64] = left_w
+        slot_h[2u64] = bottom_h
+
+        slot_x[3u64] = right_x
+        slot_y[3u64] = bottom_y
+        slot_w[3u64] = right_w
+        slot_h[3u64] = bottom_h
+    }
+
+    let rects = Vec.with_capacity<SlatRect>(total)
+    for idx in 0..total {
+        let focused = match space.focused_slat {
+            .Some(fid) => fid == space.slats[idx].id,
+            .None => false,
+        }
+        if idx >= start && idx < end {
+            let slot = idx - start
+            rects.push(SlatRect {
+                slat_id: space.slats[idx].id,
+                x: slot_x[slot],
+                y: slot_y[slot],
+                width: slot_w[slot],
+                height: slot_h[slot],
+                visible: true,
+                preload: false,
+                focused,
+            })
+        } else {
+            let preload = (start > 0u64 && idx + 1u64 == start) || idx == end
+            rects.push(SlatRect {
+                slat_id: space.slats[idx].id,
+                x: 0.0f32,
+                y: 0.0f32,
+                width: 0.0f32,
+                height: 0.0f32,
+                visible: false,
+                preload,
+                focused,
+            })
+        }
+    }
+
+    TileLayout {
+        rects: move rects,
+        pagination: TilePagination {
+            start_index: start,
+            end_index: end,
+            total,
+        },
+    }
+}
+
+/// Minimum readable card height in points for Space Overview before vertical scrolling kicks in.
+pub const OVERVIEW_MIN_CARD_HEIGHT: f32 = 148.0f32
+
+priv const OVERVIEW_MIN_CARD_WIDTH: f32 = 180.0f32
+
+/// Computed grid-relative rectangle for a Slat card in Space Overview.
+@derive(Copy, Eq, Show)
+pub struct OverviewCardRect {
+    pub slat_id: SlatId
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub col: u64
+    pub row: u64
+    pub focused: bool
+}
+
+/// Output of `compute_overview_layout`.
+@derive(Eq, Show)
+pub struct OverviewLayout {
+    pub cards: Vec<OverviewCardRect>
+    pub cols: u64
+    pub rows: u64
+    pub content_height: f32
+}
+
+/// Computes a pure, deterministic floating grid layout for all Slats in `space`.
+pub fn compute_overview_layout(space: SpaceState, viewport_w: f32, viewport_h: f32, gap_in: f32) -> OverviewLayout {
+    let total = space.slats.len()
+    if total == 0u64 {
+        return OverviewLayout {
+            cards: [],
+            cols: 0u64,
+            rows: 0u64,
+            content_height: 0.0f32,
+        }
+    }
+
+    let vw = sanitize_dim(viewport_w)
+    let vh = sanitize_dim(viewport_h)
+    let gap = f32_min(sanitize_gap(gap_in), f32_max(vw - 2.0f32, 0.0f32))
+
+    let cols: u64 = if total == 1u64 {
+        1u64
+    } else if total <= 4u64 {
+        2u64
+    } else if total <= 9u64 {
+        3u64
+    } else {
+        4u64
+    }
+    while cols > 1u64 {
+        let candidate_w = (vw - gap * (cols - 1u64).to_f32()) / cols.to_f32()
+        if candidate_w >= OVERVIEW_MIN_CARD_WIDTH {
+            break
+        }
+        cols = cols - 1u64
+    }
+
+    let rows = (total + cols - 1u64) / cols
+    let card_w = 0.0f32
+    let card_h = 0.0f32
+    if total == 1u64 {
+        let w = f32_clamp(vw * 0.72f32, f32_min(240.0f32, vw), vw)
+        let h = f32_clamp(vh * 0.78f32, f32_min(OVERVIEW_MIN_CARD_HEIGHT, vh), vh)
+        card_w = f32_max(w, 1.0f32)
+        card_h = f32_max(h, 1.0f32)
+    } else {
+        let col_gaps = if cols > 0u64 { (cols - 1u64).to_f32() } else { 0.0f32 }
+        let row_gaps = if rows > 0u64 { (rows - 1u64).to_f32() } else { 0.0f32 }
+        let w = f32_max((vw - gap * col_gaps) / cols.to_f32(), 1.0f32)
+        let avail_h = (vh - gap * row_gaps) / rows.to_f32()
+        let max_card_h = f32_max(w * 0.72f32, OVERVIEW_MIN_CARD_HEIGHT)
+        let h = f32_max(f32_min(avail_h, max_card_h), OVERVIEW_MIN_CARD_HEIGHT)
+        card_w = w
+        card_h = h
+    }
+
+    let row_gaps_total = if rows > 0u64 { (rows - 1u64).to_f32() } else { 0.0f32 }
+    let grid_h = rows.to_f32() * card_h + row_gaps_total * gap
+    let offset_y = if grid_h < vh {
+        f32_max((vh - grid_h) * 0.5f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+
+    let cards = Vec.with_capacity<OverviewCardRect>(total)
+    for idx in 0..total {
+        let row = idx / cols
+        let col = idx % cols
+        let row_start = row * cols
+        let rem = total - row_start
+        let row_count = if rem < cols { rem } else { cols }
+        let rc_gaps = if row_count > 0u64 { (row_count - 1u64).to_f32() } else { 0.0f32 }
+        let row_w = row_count.to_f32() * card_w + rc_gaps * gap
+        let row_x0 = f32_max((vw - row_w) * 0.5f32, 0.0f32)
+        let x = row_x0 + col.to_f32() * (card_w + gap)
+        let y = offset_y + row.to_f32() * (card_h + gap)
+        let focused = match space.focused_slat {
+            .Some(fid) => fid == space.slats[idx].id,
+            .None => false,
+        }
+        cards.push(OverviewCardRect {
+            slat_id: space.slats[idx].id,
+            x,
+            y,
+            width: card_w,
+            height: card_h,
+            col,
+            row,
+            focused,
+        })
+    }
+
+    OverviewLayout {
+        cards: move cards,
+        cols,
+        rows,
+        content_height: offset_y + grid_h,
+    }
+}

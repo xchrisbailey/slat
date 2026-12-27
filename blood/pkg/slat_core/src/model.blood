@@ -1,0 +1,652 @@
+namespace slat_core
+
+/// Maximum number of recently closed Slats kept in the reopen ring buffer.
+pub const CLOSED_SLAT_CAP: u64 = 25u64
+
+/// Unique identifier for a Space.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpaceId {
+    pub raw: u64
+}
+
+pub fn SpaceId.new(raw: u64) -> SpaceId {
+    SpaceId { raw }
+}
+
+pub fn SpaceId.display(id: SpaceId) -> str {
+    "space:${id.raw}"
+}
+
+/// Unique identifier for a Slat.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SlatId {
+    pub raw: u64
+}
+
+pub fn SlatId.new(raw: u64) -> SlatId {
+    SlatId { raw }
+}
+
+pub fn SlatId.display(id: SlatId) -> str {
+    "slat:${id.raw}"
+}
+
+/// Spatial arrangement mode for a Space.
+@derive(Copy, Eq, Hash, Show)
+pub enum LayoutMode {
+    Strip,
+    Tile,
+}
+
+pub fn LayoutMode.toggled(m: LayoutMode) -> LayoutMode {
+    match m {
+        .Strip => .Tile,
+        .Tile => .Strip,
+    }
+}
+
+pub fn LayoutMode.as_str(m: LayoutMode) -> str {
+    match m {
+        .Strip => "strip",
+        .Tile => "tile",
+    }
+}
+
+pub fn LayoutMode.from_str(raw: str) -> LayoutMode {
+    if raw == "tile" { .Tile } else { .Strip }
+}
+
+/// Strip width preset for a Slat as a fraction of the viewport width.
+@derive(Copy, Eq, Hash, Show)
+pub enum WidthPreset {
+    Half,
+    ThreeQuarter,
+    Full,
+}
+
+pub fn WidthPreset.fraction(p: WidthPreset) -> f32 {
+    match p {
+        .Half => 0.50f32,
+        .ThreeQuarter => 0.75f32,
+        .Full => 1.00f32,
+    }
+}
+
+pub fn WidthPreset.next(p: WidthPreset) -> WidthPreset {
+    match p {
+        .Half => .ThreeQuarter,
+        .ThreeQuarter => .Full,
+        .Full => .Half,
+    }
+}
+
+pub fn WidthPreset.label(p: WidthPreset) -> str {
+    match p {
+        .Half => "50%",
+        .ThreeQuarter => "75%",
+        .Full => "100%",
+    }
+}
+
+pub fn WidthPreset.as_str(p: WidthPreset) -> str {
+    match p {
+        .Half => "half",
+        .ThreeQuarter => "three_quarter",
+        .Full => "full",
+    }
+}
+
+pub fn WidthPreset.from_str(raw: str) -> WidthPreset {
+    if raw == "half" {
+        .Half
+    } else if raw == "full" {
+        .Full
+    } else {
+        .ThreeQuarter
+    }
+}
+
+/// Snapshot of a closed Slat kept for `reopen_closed_slat` (`X` / `Cmd+Shift+T`).
+@derive(Eq, Show)
+pub struct ClosedSlat {
+    pub space_id: SpaceId
+    pub url: str
+    pub title: str
+    pub width_preset: WidthPreset
+    pub zoom_level: f64
+}
+
+/// Runtime and persisted state for a single Slat.
+@derive(Eq, Show)
+pub struct SlatState {
+    pub id: SlatId
+    pub url: str
+    pub title: str
+    pub is_loading: bool = false
+    pub can_go_back: bool = false
+    pub can_go_forward: bool = false
+    pub width_preset: WidthPreset = .ThreeQuarter
+    pub zoom_level: f64 = 0.0
+    pub blocked_count: u32 = 0u32
+    pub input_focused: bool = false
+    pub crashed: bool = false
+}
+
+pub fn SlatState.new(id: SlatId, url: str) -> SlatState {
+    SlatState {
+        id,
+        url: url.clone(),
+        title: url.clone(),
+    }
+}
+
+/// Storage isolation mode for a Space (`Shared` global profile vs named `Isolated` container).
+@derive(Eq, Hash, Show)
+pub enum SpaceContainer {
+    Shared,
+    Isolated(str),
+}
+
+/// Normalizes a user-supplied container name into a safe lowercase `[a-z0-9_-]` identifier.
+pub fn SpaceContainer.normalize_id(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_sep = false
+    for b in bytes {
+        let lower = ascii_lower_byte(b)
+        if is_ascii_alnum(lower) {
+            out.push_byte(lower)
+            prev_sep = false
+        } else if (lower == 45u8 || lower == 95u8) && !out.is_empty() && !prev_sep {
+            out.push_byte(lower)
+            prev_sep = true
+        } else if (is_ascii_ws(lower) || lower == 47u8) && !out.is_empty() && !prev_sep {
+            out.push_byte(45u8)
+            prev_sep = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    let sb: [u8] = s
+    let end = sb.len()
+    while end > 0u64 && (sb[end - 1u64] == 45u8 || sb[end - 1u64] == 95u8) {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let clipped_end = if end > 48u64 { 48u64 } else { end }
+    let res = std.text.from_utf8_slice(sb[0u64..clipped_end]) ?? ""
+    if res.is_empty() || res == "shared" {
+        return .None
+    }
+    .Some(res)
+}
+
+pub fn SpaceContainer.isolated_id(c: SpaceContainer) -> Option<str> {
+    match c {
+        .Shared => .None,
+        .Isolated(id) => .Some(id.clone()),
+    }
+}
+
+pub fn SpaceContainer.badge_label(c: SpaceContainer) -> Option<str> {
+    c.isolated_id()
+}
+
+/// State for a single Space containing an ordered list of Slats.
+@derive(Eq, Show)
+pub struct SpaceState {
+    pub id: SpaceId
+    pub name: str
+    pub layout_mode: LayoutMode = .Strip
+    pub container: SpaceContainer = .Shared
+    pub slats: Vec<SlatState> = []
+    pub focused_slat: Option<SlatId> = .None
+    pub strip_scroll_x: f32 = 0.0f32
+    pub tile_window_start: u64 = 0u64
+}
+
+pub fn SpaceState.new(id: SpaceId, name: str) -> SpaceState {
+    SpaceState {
+        id,
+        name: name.clone(),
+    }
+}
+
+pub fn SpaceState.focused_index(s: SpaceState) -> Option<u64> {
+    let .Some(focused) = s.focused_slat else { return .None }
+    for i in 0..s.slats.len() {
+        if s.slats[i].id == focused {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SpaceState.focused(s: SpaceState) -> Option<view SlatState> from { s } {
+    let .Some(idx) = s.focused_index() else { return .None }
+    s.slats.get_view(idx)
+}
+
+/// Top-level browser workspace state across all Spaces.
+@derive(Eq, Show)
+pub struct WorkspaceState {
+    pub spaces: Vec<SpaceState>
+    pub active_space: SpaceId
+    pub closed_slats: Vec<ClosedSlat>
+    pub next_space_id: u64
+    pub next_slat_id: u64
+}
+
+pub fn WorkspaceState.new_with_initial_slat(initial_url: str) -> WorkspaceState {
+    let space_id = SpaceId.new(1u64)
+    let slat_id = SlatId.new(1u64)
+    let space = SpaceState.new(space_id, "Main")
+    space.slats.push(SlatState.new(slat_id, initial_url))
+    space.focused_slat = .Some(slat_id)
+    let spaces: Vec<SpaceState> = []
+    spaces.push(move space)
+    WorkspaceState {
+        spaces: move spaces,
+        active_space: space_id,
+        closed_slats: Vec.with_capacity<ClosedSlat>(CLOSED_SLAT_CAP),
+        next_space_id: 2u64,
+        next_slat_id: 2u64,
+    }
+}
+
+pub fn WorkspaceState.from_persisted(move spaces_in: Vec<SpaceState>, active_space_in: Option<SpaceId>) -> WorkspaceState {
+    if spaces_in.is_empty() {
+        return WorkspaceState.new_with_initial_slat("about:blank")
+    }
+    let spaces = move spaces_in
+    let max_space: u64 = 0u64
+    let max_slat: u64 = 0u64
+    for si in 0..spaces.len() {
+        if spaces[si].id.raw > max_space {
+            max_space = spaces[si].id.raw
+        }
+        let focused_valid = false
+        for li in 0..spaces[si].slats.len() {
+            let sid = spaces[si].slats[li].id
+            if sid.raw > max_slat {
+                max_slat = sid.raw
+            }
+            if spaces[si].focused_slat is .Some(fid) {
+                if fid == sid {
+                    focused_valid = true
+                }
+            }
+        }
+        if !focused_valid {
+            if spaces[si].slats.is_empty() {
+                spaces[si].focused_slat = .None
+            } else {
+                spaces[si].focused_slat = .Some(spaces[si].slats[0u64].id)
+            }
+        }
+    }
+    let active_space = spaces[0u64].id
+    if active_space_in is .Some(cand) {
+        for sp in spaces {
+            if sp.id == cand {
+                active_space = cand
+                break
+            }
+        }
+    }
+    let next_sp = if max_space == std.u64.MAX { std.u64.MAX } else { max_space + 1u64 }
+    let next_sl = if max_slat == std.u64.MAX { std.u64.MAX } else { max_slat + 1u64 }
+    WorkspaceState {
+        spaces: move spaces,
+        active_space,
+        closed_slats: Vec.with_capacity<ClosedSlat>(CLOSED_SLAT_CAP),
+        next_space_id: if next_sp < 1u64 { 1u64 } else { next_sp },
+        next_slat_id: if next_sl < 1u64 { 1u64 } else { next_sl },
+    }
+}
+
+pub fn WorkspaceState.active_space_index(ws: WorkspaceState) -> u64 {
+    for i in 0..ws.spaces.len() {
+        if ws.spaces[i].id == ws.active_space {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn WorkspaceState.active_space_view(ws: WorkspaceState) -> view SpaceState from { ws } {
+    let idx = ws.active_space_index()
+    ws.spaces[idx]
+}
+
+pub fn WorkspaceState.space_index(ws: WorkspaceState, id: SpaceId) -> Option<u64> {
+    for i in 0..ws.spaces.len() {
+        if ws.spaces[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn WorkspaceState.space_view(ws: WorkspaceState, id: SpaceId) -> Option<view SpaceState> from { ws } {
+    let .Some(idx) = ws.space_index(id) else { return .None }
+    ws.spaces.get_view(idx)
+}
+
+pub fn WorkspaceState.find_slat(ws: WorkspaceState, id: SlatId) -> Option<(u64, u64)> {
+    for si in 0..ws.spaces.len() {
+        for li in 0..ws.spaces[si].slats.len() {
+            if ws.spaces[si].slats[li].id == id {
+                return .Some((si, li))
+            }
+        }
+    }
+    .None
+}
+
+priv fn alloc_slat_id(mut ws: WorkspaceState) -> SlatId {
+    let id = SlatId.new(ws.next_slat_id)
+    if ws.next_slat_id < std.u64.MAX {
+        ws.next_slat_id = ws.next_slat_id + 1u64
+    }
+    id
+}
+
+priv fn alloc_space_id(mut ws: WorkspaceState) -> SpaceId {
+    let id = SpaceId.new(ws.next_space_id)
+    if ws.next_space_id < std.u64.MAX {
+        ws.next_space_id = ws.next_space_id + 1u64
+    }
+    id
+}
+
+priv fn push_closed_slat(mut ws: WorkspaceState, move closed: ClosedSlat) {
+    if ws.closed_slats.len() >= CLOSED_SLAT_CAP {
+        let _ = try { Option.Some(ws.closed_slats.remove(0u64)?) } catch { std.NotFound { .. } => Option<ClosedSlat>.None }
+    }
+    ws.closed_slats.push(move closed)
+}
+
+/// Inserts `item` into `v` at `idx` (clamped to `v.len()`), preserving order.
+priv fn vec_insert_slat(mut v: Vec<SlatState>, idx: u64, move item: SlatState) {
+    let n = v.len()
+    let pos = if idx > n { n } else { idx }
+    v.push(move item)
+    let i = n
+    while i > pos {
+        v.swap(i - 1u64, i)
+        i = i - 1u64
+    }
+}
+
+priv fn vec_insert_space(mut v: Vec<SpaceState>, idx: u64, move item: SpaceState) {
+    let n = v.len()
+    let pos = if idx > n { n } else { idx }
+    v.push(move item)
+    let i = n
+    while i > pos {
+        v.swap(i - 1u64, i)
+        i = i - 1u64
+    }
+}
+
+/// Opens a new Slat adjacent (immediately to the right) of the focused Slat in `space_id`
+/// (or the active space if `space_id` is `.None`), optionally focusing it.
+pub fn WorkspaceState.open_slat_adjacent(
+    mut ws: WorkspaceState,
+    space_id: Option<SpaceId>,
+    url: str,
+    focus: bool,
+) -> SlatId {
+    let slat_id = alloc_slat_id(mut ws)
+    let slat = SlatState.new(slat_id, url)
+    let target_space = space_id ?? ws.active_space
+    if ws.space_index(target_space) is .Some(si) {
+        let insert_idx = match ws.spaces[si].focused_index() {
+            .Some(idx) => {
+                let next = idx + 1u64
+                if next > ws.spaces[si].slats.len() { ws.spaces[si].slats.len() } else { next }
+            }
+            .None => ws.spaces[si].slats.len(),
+        }
+        vec_insert_slat(mut ws.spaces[si].slats, insert_idx, move slat)
+        if focus || ws.spaces[si].focused_slat.is_none() {
+            ws.spaces[si].focused_slat = .Some(slat_id)
+        }
+    }
+    slat_id
+}
+
+/// Closes `slat_id`, pushing it to the closed-slat ring buffer (cap 25) and updating focus.
+pub fn WorkspaceState.close_slat(mut ws: WorkspaceState, slat_id: SlatId) -> Option<ClosedSlat> {
+    let .Some((si, pos)) = ws.find_slat(slat_id) else { return .None }
+    let removed = try { ws.spaces[si].slats.remove(pos)? } catch { std.NotFound { .. } => return .None }
+    let was_focused = match ws.spaces[si].focused_slat {
+        .Some(fid) => fid == slat_id,
+        .None => false,
+    }
+    if ws.spaces[si].slats.is_empty() {
+        ws.spaces[si].focused_slat = .None
+        ws.spaces[si].tile_window_start = 0u64
+        ws.spaces[si].strip_scroll_x = 0.0f32
+    } else if was_focused {
+        let last = ws.spaces[si].slats.len() - 1u64
+        let next_idx = if pos > last { last } else { pos }
+        ws.spaces[si].focused_slat = .Some(ws.spaces[si].slats[next_idx].id)
+    }
+    if !ws.spaces[si].slats.is_empty() && ws.spaces[si].tile_window_start >= ws.spaces[si].slats.len() {
+        ws.spaces[si].tile_window_start = ws.spaces[si].slats.len() - 1u64
+    }
+    let closed = ClosedSlat {
+        space_id: ws.spaces[si].id,
+        url: removed.url.clone(),
+        title: removed.title.clone(),
+        width_preset: removed.width_preset,
+        zoom_level: removed.zoom_level,
+    }
+    push_closed_slat(mut ws, closed.clone())
+    .Some(move closed)
+}
+
+/// Reopens the most recently closed Slat into its original Space (or the active Space if
+/// that Space was deleted), returning `(SpaceId, SlatId)`.
+pub fn WorkspaceState.reopen_closed_slat(mut ws: WorkspaceState) -> Option<(SpaceId, SlatId)> {
+    if ws.closed_slats.is_empty() {
+        return .None
+    }
+    let last_idx = ws.closed_slats.len() - 1u64
+    let closed = try { ws.closed_slats.remove(last_idx)? } catch { std.NotFound { .. } => return .None }
+    let target_space = if ws.space_index(closed.space_id).is_some() {
+        closed.space_id
+    } else {
+        ws.active_space
+    }
+    let slat_id = alloc_slat_id(mut ws)
+    let slat = SlatState {
+        id: slat_id,
+        url: closed.url.clone(),
+        title: closed.title.clone(),
+        width_preset: closed.width_preset,
+        zoom_level: closed.zoom_level,
+    }
+    if ws.space_index(target_space) is .Some(si) {
+        let insert_idx = match ws.spaces[si].focused_index() {
+            .Some(idx) => {
+                let next = idx + 1u64
+                if next > ws.spaces[si].slats.len() { ws.spaces[si].slats.len() } else { next }
+            }
+            .None => ws.spaces[si].slats.len(),
+        }
+        vec_insert_slat(mut ws.spaces[si].slats, insert_idx, move slat)
+        ws.spaces[si].focused_slat = .Some(slat_id)
+    }
+    ws.active_space = target_space
+    .Some((target_space, slat_id))
+}
+
+/// Moves focus by `delta` (e.g., `-1` left, `+1` right) clamped within the active Space.
+pub fn WorkspaceState.focus_slat_delta(mut ws: WorkspaceState, delta: i32) -> Option<SlatId> {
+    let si = ws.active_space_index()
+    if ws.spaces[si].slats.is_empty() {
+        return .None
+    }
+    let current = (ws.spaces[si].focused_index() ?? 0u64).to_i64()
+    let max_idx = (ws.spaces[si].slats.len() - 1u64).to_i64()
+    let next_i64 = std.num.clamp(current + delta.to_i64(), 0i64, max_idx)
+    let next_id = ws.spaces[si].slats[next_i64.to_u64()].id
+    ws.spaces[si].focused_slat = .Some(next_id)
+    .Some(next_id)
+}
+
+/// Reorders the focused Slat by `delta` positions within the active Space.
+pub fn WorkspaceState.move_slat_delta(mut ws: WorkspaceState, delta: i32) -> Option<u64> {
+    let si = ws.active_space_index()
+    if ws.spaces[si].slats.len() < 2u64 {
+        return ws.spaces[si].focused_index()
+    }
+    let .Some(current) = ws.spaces[si].focused_index() else { return .None }
+    let max_idx = (ws.spaces[si].slats.len() - 1u64).to_i64()
+    let target = std.num.clamp(current.to_i64() + delta.to_i64(), 0i64, max_idx).to_u64()
+    if target != current {
+        if (try { Option.Some(ws.spaces[si].slats.remove(current)?) } catch { std.NotFound { .. } => Option<SlatState>.None }) is .Some(slat) {
+            vec_insert_slat(mut ws.spaces[si].slats, target, move slat)
+        }
+    }
+    .Some(target)
+}
+
+/// Cycles the width preset (`50% -> 75% -> 100% -> 50%`) of the focused Slat.
+pub fn WorkspaceState.cycle_width_preset(mut ws: WorkspaceState) -> Option<WidthPreset> {
+    let si = ws.active_space_index()
+    let .Some(fi) = ws.spaces[si].focused_index() else { return .None }
+    let next_p = ws.spaces[si].slats[fi].width_preset.next()
+    ws.spaces[si].slats[fi].width_preset = next_p
+    .Some(next_p)
+}
+
+/// Toggles `Strip <-> Tile` layout mode for the active Space.
+pub fn WorkspaceState.toggle_layout_mode(mut ws: WorkspaceState) -> LayoutMode {
+    let si = ws.active_space_index()
+    let next_m = ws.spaces[si].layout_mode.toggled()
+    ws.spaces[si].layout_mode = next_m
+    next_m
+}
+
+/// Switches active Space by `SpaceId`. Returns `true` if the Space exists.
+pub fn WorkspaceState.switch_space(mut ws: WorkspaceState, id: SpaceId) -> bool {
+    if ws.space_index(id).is_some() {
+        ws.active_space = id
+        true
+    } else {
+        false
+    }
+}
+
+/// Switches active Space by 1-based ordinal (`1..=9`).
+pub fn WorkspaceState.switch_space_index(mut ws: WorkspaceState, one_based: u64) -> Option<SpaceId> {
+    if one_based == 0u64 {
+        return .None
+    }
+    let idx = one_based - 1u64
+    if idx >= ws.spaces.len() {
+        return .None
+    }
+    let id = ws.spaces[idx].id
+    ws.active_space = id
+    .Some(id)
+}
+
+/// Creates a new Space (and focuses it), returning its `SpaceId`.
+pub fn WorkspaceState.create_space(mut ws: WorkspaceState, name: str) -> SpaceId {
+    let id = alloc_space_id(mut ws)
+    ws.spaces.push(SpaceState.new(id, name))
+    ws.active_space = id
+    id
+}
+
+/// Renames `id` if non-empty.
+pub fn WorkspaceState.rename_space(mut ws: WorkspaceState, id: SpaceId, name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let .Some(si) = ws.space_index(id) else { return false }
+    ws.spaces[si].name = trimmed
+    true
+}
+
+/// Deletes a Space unless it is the last remaining Space in the workspace.
+pub fn WorkspaceState.delete_space(mut ws: WorkspaceState, id: SpaceId) -> bool {
+    if ws.spaces.len() <= 1u64 {
+        return false
+    }
+    let .Some(pos) = ws.space_index(id) else { return false }
+    let removed = try { ws.spaces.remove(pos)? } catch { std.NotFound { .. } => return false }
+    for slat in removed.slats {
+        push_closed_slat(mut ws, ClosedSlat {
+            space_id: removed.id,
+            url: slat.url.clone(),
+            title: slat.title.clone(),
+            width_preset: slat.width_preset,
+            zoom_level: slat.zoom_level,
+        })
+    }
+    if ws.active_space == id {
+        let last = ws.spaces.len() - 1u64
+        let next_idx = if pos > last { last } else { pos }
+        ws.active_space = ws.spaces[next_idx].id
+    }
+    true
+}
+
+/// Moves `slat_id` from its current Space into `target_space_id`.
+pub fn WorkspaceState.move_slat_to_space(mut ws: WorkspaceState, slat_id: SlatId, target_space_id: SpaceId) -> bool {
+    let .Some(target_si) = ws.space_index(target_space_id) else { return false }
+    let .Some((src_si, pos)) = ws.find_slat(slat_id) else { return false }
+    if src_si == target_si {
+        return true
+    }
+    let slat = try { ws.spaces[src_si].slats.remove(pos)? } catch { std.NotFound { .. } => return false }
+    if ws.spaces[src_si].focused_slat is .Some(fid) {
+        if fid == slat_id {
+            if ws.spaces[src_si].slats.is_empty() {
+                ws.spaces[src_si].focused_slat = .None
+            } else {
+                let last = ws.spaces[src_si].slats.len() - 1u64
+                let next_idx = if pos > last { last } else { pos }
+                ws.spaces[src_si].focused_slat = .Some(ws.spaces[src_si].slats[next_idx].id)
+            }
+        }
+    }
+    ws.spaces[target_si].slats.push(move slat)
+    ws.spaces[target_si].focused_slat = .Some(slat_id)
+    true
+}
+
+/// Sets a Space's storage container. Returns `true` if the Space existed and changed.
+pub fn WorkspaceState.set_space_container(mut ws: WorkspaceState, space_id: SpaceId, move container: SpaceContainer) -> bool {
+    let .Some(si) = ws.space_index(space_id) else { return false }
+    if ws.spaces[si].container == container {
+        return false
+    }
+    ws.spaces[si].container = move container
+    true
+}
+
+/// Reorders `id` by `delta` positions within `ws.spaces`, clamped cleanly at bounds.
+pub fn WorkspaceState.move_space_delta(mut ws: WorkspaceState, id: SpaceId, delta: i32) -> Option<u64> {
+    let .Some(pos) = ws.space_index(id) else { return .None }
+    if ws.spaces.len() < 2u64 {
+        return .Some(pos)
+    }
+    let max_idx = (ws.spaces.len() - 1u64).to_i64()
+    let target = std.num.clamp(pos.to_i64() + delta.to_i64(), 0i64, max_idx).to_u64()
+    if target != pos {
+        if (try { Option.Some(ws.spaces.remove(pos)?) } catch { std.NotFound { .. } => Option<SpaceState>.None }) is .Some(space) {
+            vec_insert_space(mut ws.spaces, target, move space)
+        }
+    }
+    .Some(target)
+}

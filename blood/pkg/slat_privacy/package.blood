@@ -2,7 +2,7 @@ Package {
     name: "slat_privacy"
     version: "0.1.1"
     deps: [
-        Dep { name: "slat_core" }
+        Dep { name: "slat_core", allow_ffi: true }
         Dep { name: "regex", source: .Blood }
     ]
     test_deps: [

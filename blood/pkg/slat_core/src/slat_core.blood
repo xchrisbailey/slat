@@ -3,6 +3,94 @@ namespace slat_core
 /// Workspace version matching the Rust `slat-core` crate.
 pub const VERSION: str = "0.1.1"
 
-test "slat_core bootstrap" {
-    assert VERSION == "0.1.1"
+/// ASCII byte lowercasing helper.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// ASCII byte uppercasing helper.
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+/// Returns `true` for ASCII alphanumeric bytes `[0-9A-Za-z]`.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Returns `true` for ASCII whitespace bytes.
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+/// Converts ASCII uppercase bytes in `s` to lowercase (UTF-8 preserving).
+pub fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let has_upper = for b in bytes {
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        out.push_byte(ascii_lower_byte(b))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Converts ASCII lowercase bytes in `s` to uppercase (UTF-8 preserving).
+pub fn to_ascii_upper(s: str) -> str {
+    let bytes: [u8] = s
+    let has_lower = for b in bytes {
+        if b >= 97u8 && b <= 122u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_lower {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        out.push_byte(ascii_upper_byte(b))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// ASCII case-insensitive equality check without allocating.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `x` is finite (not NaN and not +/-Inf).
+pub fn f32_is_finite(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
 }

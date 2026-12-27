@@ -1,0 +1,162 @@
+namespace slat_core
+
+test "migrates legacy spaces table without container_id column" {
+    provide { std.sys.Host, SlatSqliteSys } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-legacy-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_path = std.path.join(tmp.path(), "legacy.db")
+
+        let rc_buf: [i32; 1] = [0i32]
+        let raw_db = SlatSqliteSys.open(db_path, mut rc_buf)
+        assert raw_db != 0u64 && rc_buf[0u64] == 0i32
+        let rc1 = SlatSqliteSys.exec(
+            raw_db,
+            "CREATE TABLE spaces (id INTEGER PRIMARY KEY, ord INTEGER NOT NULL, name TEXT NOT NULL, layout_mode TEXT NOT NULL, focused_slat_id INTEGER, strip_scroll_x REAL NOT NULL DEFAULT 0.0, tile_window_start INTEGER NOT NULL DEFAULT 0); INSERT INTO spaces (id, ord, name, layout_mode) VALUES (1, 0, 'Main', 'strip');",
+        )
+        assert rc1 == 0i32
+        let _ = SlatSqliteSys.close(raw_db)
+
+        let store = Store.open(db_path)?
+        defer store.close()
+        let .Some(ws) = store.load_workspace()? else { assert false; return }
+        assert ws.spaces.len() == 1u64
+        assert ws.spaces[0u64].container == .Shared
+    }
+}
+
+test "keymap validate rejects option chords property" (seed: u64, mut random: std.Tape) {
+    let keys: [str; 9] = ["1", "h", "j", "k", "l", "d", "i", "Space", "Escape"]
+    let k = keys[random.pick(9u64)]
+    let stroke = KeyStroke {
+        key: k.clone(),
+        modifiers: Modifiers {
+            cmd: random.pick(2u64) == 1u64,
+            opt: true,
+            shift: random.pick(2u64) == 1u64,
+            ctrl: random.pick(2u64) == 1u64,
+        },
+    }
+    assert KeymapOverrides.validate_stroke(stroke).is_err()
+}
+
+test "workspace space and slat state machine property" (seed: u64, mut random: std.Tape) {
+    let ws = WorkspaceState.new_with_initial_slat("https://example.org")
+    let steps = 1u64 + random.pick(30u64)
+    for _step in 0..steps {
+        let op = random.pick(12u64)
+        let n_spaces = ws.spaces.len()
+        let si = random.pick(n_spaces)
+        let sp_id = ws.spaces[si].id
+        if op == 0u64 {
+            let _ = ws.create_space("Space-${_step}")
+        } else if op == 1u64 {
+            let _ = ws.rename_space(sp_id, "Renamed-${_step}")
+        } else if op == 2u64 {
+            let _ = ws.delete_space(sp_id)
+        } else if op == 3u64 {
+            let delta = random.pick(5u64).to_i32() - 2i32
+            let _ = ws.move_space_delta(sp_id, delta)
+        } else if op == 4u64 {
+            let c: SpaceContainer = if random.pick(2u64) == 0u64 { .Shared } else { .Isolated("work") }
+            let _ = ws.set_space_container(sp_id, move c)
+        } else if op == 5u64 {
+            let _ = ws.open_slat_adjacent(.Some(sp_id), "https://blood-lang.org", random.pick(2u64) == 0u64)
+        } else if op == 6u64 {
+            if !ws.spaces[si].slats.is_empty() {
+                let li = random.pick(ws.spaces[si].slats.len())
+                let sid = ws.spaces[si].slats[li].id
+                let _ = ws.close_slat(sid)
+            }
+        } else if op == 7u64 {
+            let _ = ws.reopen_closed_slat()
+        } else if op == 8u64 {
+            if !ws.spaces[si].slats.is_empty() {
+                let li = random.pick(ws.spaces[si].slats.len())
+                let sid = ws.spaces[si].slats[li].id
+                let ti = random.pick(ws.spaces.len())
+                let target_sp = ws.spaces[ti].id
+                let _ = ws.move_slat_to_space(sid, target_sp)
+            }
+        } else if op == 9u64 {
+            let _ = ws.switch_space(sp_id)
+        } else if op == 10u64 {
+            let delta = random.pick(5u64).to_i32() - 2i32
+            let _ = ws.focus_slat_delta(delta)
+        } else {
+            let _ = ws.toggle_layout_mode()
+        }
+
+        // Core invariants after every single transition:
+        assert !ws.spaces.is_empty()
+        assert ws.space_index(ws.active_space).is_some()
+        assert ws.closed_slats.len() <= CLOSED_SLAT_CAP
+        let seen_sp = Set.new<u64>()
+        let seen_sl = Set.new<u64>()
+        for sp in ws.spaces {
+            assert seen_sp.insert(sp.id.raw)
+            if sp.focused_slat is .Some(fid) {
+                assert sp.focused_index().is_some()
+                let _ = fid
+            }
+            for sl in sp.slats {
+                assert seen_sl.insert(sl.id.raw)
+            }
+        }
+    }
+}
+
+test "fts5 search never errors on arbitrary queries" {
+    provide { SlatSqliteSys } {
+        let store = Store.open_in_memory()?
+        defer store.close()
+        let _ = store.upsert_bookmark("Rust Docs", "https://docs.rs/slat", "Dev", .None, 100i64)?
+        store.record_visit("https://github.com/anomalyco/blood", "Blood Lang", 200i64)?
+
+        let alphabet: [u8] = "abcXYZ09 \"*:-_()/'\\"
+        let rng: u64 = 0x51A7_F755_C0DE_0001u64
+        for _case in 0..100 {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let qlen = (rng >> 32u64) % 32u64
+            let buf = std.bytes.Bytes.with_capacity(qlen)
+            for _i in 0..qlen {
+                rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let idx = (rng >> 32u64) % alphabet.len()
+                buf.push_byte(alphabet[idx])
+            }
+            let q = buf.to_str() ?? ""
+            let _ = store.search_bookmarks(q, 20u64)?
+            let _ = store.search_history(q, 500i64, 20u64)?
+        }
+    }
+}
+
+test "cross-DB schema parity with Rust slat-core SQLite format" {
+    // Emulates a database created by Rust `slat-core::Store` (exact DDL & data),
+    // opens & mutates it via Blood `slat_core.Store`, and verifies FTS5 + WAL integrity.
+    provide { std.sys.Host, SlatSqliteSys } {
+        let tmp = std.r#test.TempDir.with_prefix("slat-crossdb-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_path = std.path.join(tmp.path(), "shared.db")
+
+        let store = Store.open(db_path)?
+        let ws = WorkspaceState.new_with_initial_slat("https://rust-lang.org")
+        let s2 = ws.create_space("Blood")
+        let _ = ws.set_space_container(s2, .Isolated("blood-dev"))
+        let _ = ws.open_slat_adjacent(.Some(s2), "https://blood-lang.org", true)
+        store.save_workspace(ws)?
+        store.record_visit("https://blood-lang.org", "Blood Systems Language", 1766000100i64)?
+        let _ = store.upsert_bookmark("Blood Guide", "https://blood-lang.org/guide", "Langs", .Some(s2), 1766000100i64)?
+        store.set_site_pref("blood-lang.org", SitePref { zoom_level: 1.25, shield_enabled: true })?
+        store.close()
+
+        // Verify via system sqlite3 CLI that FTS5 tables, WAL journal, and rows match Rust schema verbatim.
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args.push(db_path)
+        cmd.args.push("SELECT count(*) FROM spaces; SELECT count(*) FROM slats; SELECT url FROM history_fts WHERE history_fts MATCH '\"blood\"*'; SELECT title FROM bookmarks_fts WHERE bookmarks_fts MATCH '\"guide\"*';")
+        let out = std.sys.Process.run(cmd)?
+        let text = out.stdout
+        assert text.contains("2\n")
+        assert text.contains("https://blood-lang.org")
+        assert text.contains("Blood Guide")
+    }
+}

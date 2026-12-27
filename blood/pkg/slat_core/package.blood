@@ -7,4 +7,13 @@ Package {
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["slat_sqlite_*"]
+        macos: Link {
+            c_sources: ["native/slat_sqlite.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+            libs: ["sqlite3"]
+        }
+    } }
 }
