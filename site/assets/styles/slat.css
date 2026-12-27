@@ -1135,11 +1135,11 @@ code, pre, kbd {
 }
 
 /* Search Widget */
-.marrow-search {
+.rubric-search {
   position: relative;
 }
 
-.marrow-search-input {
+.rubric-search-input {
   width: 100%;
   padding: 0.52rem 0.7rem;
   font-family: var(--font-mono);
@@ -1150,11 +1150,11 @@ code, pre, kbd {
   outline: none;
 }
 
-.marrow-search-input:focus {
+.rubric-search-input:focus {
   border-color: var(--crimson);
 }
 
-.marrow-search-results {
+.rubric-search-results {
   list-style: none;
   margin: 0.35rem 0 0;
   padding: 0;
@@ -1162,15 +1162,15 @@ code, pre, kbd {
   border: 1px solid rgba(17, 18, 23, 0.22);
 }
 
-.marrow-search-results:empty {
+.rubric-search-results:empty {
   display: none;
 }
 
-.marrow-search-results li + li {
+.rubric-search-results li + li {
   border-top: 1px solid rgba(17, 18, 23, 0.12);
 }
 
-.marrow-search-results a {
+.rubric-search-results a {
   display: block;
   padding: 0.45rem 0.65rem;
   font-size: 0.82rem;
@@ -1178,7 +1178,7 @@ code, pre, kbd {
   color: var(--ink);
 }
 
-.marrow-search-results a:hover {
+.rubric-search-results a:hover {
   background: var(--bone-tint);
   color: var(--seal);
 }
@@ -1304,7 +1304,7 @@ code, pre, kbd {
 
 /* Sumi Ink Code Blocks */
 .prose pre,
-.prose pre.marrow-code {
+.prose pre.rubric-code {
   margin: 1.25rem 0 1.5rem;
   padding: 1rem 1.1rem;
   background: var(--sumi);
@@ -1323,7 +1323,7 @@ code, pre, kbd {
   font-size: inherit;
 }
 
-/* Marrow Syntax Highlighting Tokens */
+/* Rubric Syntax Highlighting Tokens */
 .tok-keyword { color: #F04A56; font-weight: 600; }
 .tok-string { color: #E8C28E; }
 .tok-comment { color: #857F77; font-style: italic; }
@@ -1338,17 +1338,17 @@ code, pre, kbd {
 /* Code block metadata title wrapper */
 .prose figure.code-block,
 .code-block,
-.marrow-code-wrap {
+.rubric-code-wrap {
   margin: 1.25rem 0 1.5rem;
 }
 
 .prose figure.code-block pre,
-.prose figure.code-block pre.marrow-code,
-.marrow-code-wrap pre {
+.prose figure.code-block pre.rubric-code,
+.rubric-code-wrap pre {
   margin: 0;
 }
 
-.code-title, .marrow-code-title {
+.code-title, .rubric-code-title {
   background: #171922;
   color: #D2CCC1;
   font-family: var(--font-mono);

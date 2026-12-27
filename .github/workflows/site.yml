@@ -30,16 +30,16 @@ jobs:
         id: pages
         uses: actions/configure-pages@v5
 
-      - name: Install Marrow CLI
+      - name: Install Rubric CLI
         shell: bash
         run: |
           set -euo pipefail
-          MARROW_VERSION="v0.3.1"
-          mkdir -p "$RUNNER_TEMP/marrow"
-          curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/xchrisbailey/marrow/main/install.sh" \
-            | sh -s -- --version "$MARROW_VERSION" --dir "$RUNNER_TEMP/marrow" --no-modify-path --no-completions
-          echo "$RUNNER_TEMP/marrow" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/marrow/marrow" --version
+          RUBRIC_VERSION="v0.4.0"
+          mkdir -p "$RUNNER_TEMP/rubric"
+          curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/xchrisbailey/rubric/main/install.sh" \
+            | sh -s -- --version "$RUBRIC_VERSION" --dir "$RUNNER_TEMP/rubric" --no-modify-path --no-completions
+          echo "$RUNNER_TEMP/rubric" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/rubric/rubric" --version
 
       - name: Configure site URL and base_path for Pages
         shell: bash
@@ -56,7 +56,7 @@ jobs:
           origin = (os.environ.get("PAGES_ORIGIN") or "https://xchrisbailey.github.io").rstrip("/")
           site_url = f"{origin}{base_path}/"
 
-          cfg_path = Path("site/marrow.toml")
+          cfg_path = Path("site/rubric.toml")
           text = cfg_path.read_text(encoding="utf-8")
 
           text = re.sub(r'^base_path\s*=.*\n?', '', text, flags=re.M)
@@ -77,8 +77,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          marrow build -r site --clean --minify --strict --stats
-          marrow check -r site --strict
+          rubric build -r site --clean --minify --strict --stats
+          rubric check -r site --strict
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
