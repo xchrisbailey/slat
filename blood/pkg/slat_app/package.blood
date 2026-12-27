@@ -13,4 +13,13 @@ Package {
         Dep { name: "color", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["slat_mac_*"]
+        macos: Link {
+            c_sources: ["native/slat_mac.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "Foundation", "CoreText", "IOSurface", "CoreFoundation"]
+        }
+    } }
 }

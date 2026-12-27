@@ -1,0 +1,94 @@
+namespace slat_app
+
+/// Renders matched and candidate home-row Hint badges (`f` / `F`) clamped within the focused Slat's bounds.
+pub fn draw_hint_overlay(
+    app: SlatApp,
+    pal: ThemePalette,
+    focused_rect: slat_core.SlatRect,
+    vw: f32,
+    vh: f32,
+    mut v: ui.View<SlatMsg>,
+) {
+    let .Some(session) = app.hint_session else { return }
+
+    let clamped_x = slat_core.f32_clamp(focused_rect.x, 0.0f32, slat_core.f32_max(vw - 32.0f32, 0.0f32))
+    let surface_top = slat_core.f32_clamp(focused_rect.y + SLAT_HEADER_HEIGHT, 0.0f32, slat_core.f32_max(vh - 24.0f32, 0.0f32))
+    let max_surface_w = slat_core.f32_max(vw - clamped_x, 32.0f32)
+    let max_surface_h = slat_core.f32_max(vh - surface_top, 24.0f32)
+    let surface_w = slat_core.f32_min(slat_core.f32_max(focused_rect.width, 32.0f32), max_surface_w)
+    let surface_h = slat_core.f32_min(slat_core.f32_max(focused_rect.height - SLAT_HEADER_HEIGHT, 24.0f32), max_surface_h)
+
+    let hint_font = pal.font_mono(11.0f32)
+    let matched_st = v.style(ui.Style {
+        color: .Some(pal.hint_matched),
+        font: hint_font,
+        text_trim: .Cap,
+    })
+    let rest_st = v.style(ui.Style {
+        color: .Some(pal.hint_fg),
+        font: hint_font,
+        text_trim: .Cap,
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.hint_bg),
+        border_w: 1.0f32,
+        border: .Some(pal.hint_border),
+        radius: 5.0f32,
+        pad: ui.Insets.xy(5.0f32, 2.0f32),
+        shadow_blur: if pal.hint_glow is .Some(_) { 10.0f32 } else { 4.0f32 },
+        shadow_dy: 1.0f32,
+        shadow_alpha: 0.28f32,
+    })
+    let clip_st = v.style(ui.Style { clip_children: true })
+
+    let visible = session.visible_indices()
+    v.col("hint-overlay-pos", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        pad: ui.Insets { left: clamped_x, top: surface_top, right: 0.0f32, bottom: 0.0f32 },
+    }) { mut v =>
+        v.stack("hint-overlay", ui.Box {
+            w: .Fixed { pt: surface_w },
+            h: .Fixed { pt: surface_h },
+            style: clip_st,
+        }) { mut v =>
+            for i in 0u64..visible.len() {
+                let (entry_idx, matched_len) = visible[i]
+                let entry = session.entries[entry_idx]
+                let label_bytes: [u8] = entry.label
+                let label_len = label_bytes.len()
+                let est_w = slat_core.f32_max(label_len.to_f32() * 8.0f32 + 14.0f32, 24.0f32)
+                let est_h = 20.0f32
+                let max_x = slat_core.f32_max(surface_w - est_w - 2.0f32, 0.0f32)
+                let max_y = slat_core.f32_max(surface_h - est_h - 2.0f32, 0.0f32)
+                let bx = slat_core.f32_clamp(entry.target.x, 2.0f32, max_x)
+                let by = slat_core.f32_clamp(entry.target.y, 2.0f32, max_y)
+
+                let split_at = if matched_len < label_len { matched_len } else { label_len }
+                let matched_txt = std.text.from_utf8_slice(label_bytes[0u64..split_at]) ?? ""
+                let rest_txt = std.text.from_utf8_slice(label_bytes[split_at..label_len]) ?? ""
+
+                v.col_at("hint-pos", i, ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    pad: ui.Insets { left: bx, top: by, right: 0.0f32, bottom: 0.0f32 },
+                }) { mut v =>
+                    v.row("badge", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: est_h },
+                        align: .Center,
+                        justify: .Center,
+                        style: badge_st,
+                    }) { mut v =>
+                        if !matched_txt.is_empty() {
+                            v.text("m", matched_txt, matched_st)
+                        }
+                        if !rest_txt.is_empty() {
+                            v.text("r", rest_txt, rest_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

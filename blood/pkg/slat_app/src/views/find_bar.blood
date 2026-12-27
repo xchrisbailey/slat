@@ -1,0 +1,121 @@
+namespace slat_app
+
+/// Stable `ui.Id` for focusing the Find bar text input when opened (`Cmd+F`).
+pub fn find_field_id() -> ui.Id {
+    ui.key("root").child("find-overlay").child("find-bar").child("find-input")
+}
+
+/// Renders the compact floating top-right Find-in-Page bar (`Cmd+F`).
+pub fn draw_find_bar(app: SlatApp, pal: ThemePalette, mut v: ui.View<SlatMsg>) {
+    let no_mods = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let bar_st = v.style(floating_card_style(pal, 10.0f32))
+    let input_font = pal.font_sans(12.5f32, 450.0f32)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.well),
+        color: .Some(pal.fg),
+        font: input_font,
+        border_w: 1.0f32,
+        border: .Some(pal.border_subtle),
+        radius: 6.0f32,
+        pad: ui.Insets.xy(9.0f32, 4.0f32),
+    })
+    let badge_st = v.style(ui.Style {
+        color: .Some(pal.fg_muted),
+        font: pal.font_mono(11.0f32),
+        text_trim: .Cap,
+    })
+    let nav_btn_st = v.style(ui.Style {
+        hover_bg: .Some(pal.surface_hover),
+        pressed_bg: .Some(pal.surface_press),
+        radius: 6.0f32,
+    })
+    let nav_txt_st = v.style(ui.Style {
+        color: .Some(pal.fg),
+        font: pal.font_mono(11.0f32),
+        text_trim: .Cap,
+    })
+
+    let count_text = if app.find_bar.query.is_empty() {
+        "0/0"
+    } else {
+        "${app.find_bar.active_ordinal}/${app.find_bar.count}"
+    }
+
+    v.row("find-overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .Start,
+        pad: ui.Insets {
+            left: 14.0f32,
+            top: SPACE_RAIL_HEIGHT + 10.0f32,
+            right: 14.0f32,
+            bottom: 14.0f32,
+        },
+        style: overlay_st,
+    }) { mut v =>
+        v.row("find-bar", ui.Box {
+            w: .Hug,
+            h: .Hug,
+            gap: 6.0f32,
+            align: .Center,
+            pad: ui.Insets.xy(10.0f32, 6.0f32),
+            style: bar_st,
+        }) { mut v =>
+            v.field(
+                "find-input",
+                "Find in page...",
+                app.find_bar.query,
+                ui.FieldSpec {
+                    w: .Fixed { pt: 210.0f32 },
+                    h: .Fixed { pt: 28.0f32 },
+                    font: .Some(input_font),
+                    style: input_st,
+                },
+                { move next => SlatMsg.FindQueryChanged(move next) },
+            )
+            v.on_key(.Escape, no_mods, .CloseFind)
+            v.on_key(.Enter, no_mods, .FindNext)
+            v.on_key(.Enter, shift, .FindPrev)
+
+            v.row("find-count", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                align: .Center,
+                pad: ui.Insets.xy(4.0f32, 0.0f32),
+            }) { mut v =>
+                v.text("cnt", count_text, badge_st)
+            }
+
+            v.row("find-prev", ui.Box {
+                w: .Fixed { pt: 24.0f32 },
+                h: .Fixed { pt: 24.0f32 },
+                align: .Center,
+                justify: .Center,
+                style: nav_btn_st,
+            }) { mut v =>
+                v.text("up", "↑", nav_txt_st)
+            }
+            v.on_click(.FindPrev)
+
+            v.row("find-next", ui.Box {
+                w: .Fixed { pt: 24.0f32 },
+                h: .Fixed { pt: 24.0f32 },
+                align: .Center,
+                justify: .Center,
+                style: nav_btn_st,
+            }) { mut v =>
+                v.text("dn", "↓", nav_txt_st)
+            }
+            v.on_click(.FindNext)
+
+            draw_close_button(mut v, "find-close", pal, .CloseFind)
+        }
+    }
+}

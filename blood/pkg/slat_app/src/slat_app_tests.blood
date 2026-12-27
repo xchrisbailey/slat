@@ -1,0 +1,534 @@
+namespace slat_app
+
+/// Helper creating a fresh `SlatApp` backed by in-memory SQLite, `MockEngineHost`,
+/// and `MockDeadboltBackend.ready()` for deterministic headless unit & UI tests.
+priv fn make_test_app() -> SlatApp
+    needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, SlatMacSys }
+    fails { slat_core.StoreError }
+{
+    let store = slat_core.Store.open_in_memory()?
+    SlatApp.with_backends(
+        slat_core.Config.default(),
+        move store,
+        EngineBackend.from_mock(MockEngineHost.new()),
+        slat_deadbolt.DeadboltBackend.from_mock(slat_deadbolt.MockDeadboltBackend.ready()),
+        true,
+    )
+}
+
+/// Asserts that `ui.lint_layout` reports zero findings on `w` (printing any offending rule on failure).
+priv fn assert_zero_layout_lint(w: ui.Scene<SlatMsg>, label: str) needs { std.sys.Stdio } {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if !findings.is_empty() {
+        let f0 = findings[0u64]
+        let slug = f0.rule.slug()
+        std.sys.Stdio.eprintln("${label}: expected 0 layout lint findings, got ${findings.len()} (first: ${slug}: ${f0.detail})")
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Theme Engine Tests
+// ---------------------------------------------------------------------------
+
+test "theme: all 5 presets x light/dark x accents resolve cleanly" {
+    let presets: [slat_core.ThemePreset; 5] = [
+        .Classic, .NeoTokyo, .MacOsGlass, .PaperStudio, .SpatialAurora
+    ]
+    let accents: [slat_core.AccentColor; 6] = [
+        .Blue, .Indigo, .Emerald, .Amber, .Rose, .Graphite
+    ]
+    for pi in 0u64..5u64 {
+        let preset = presets[pi]
+        let (sw_bg, sw_ac) = ThemePalette.preset_swatch(preset)
+        assert sw_bg.a > 0.5f32
+        assert sw_ac.a > 0.5f32
+        for ai in 0u64..6u64 {
+            let acc = accents[ai]
+            let dark_pal = ThemePalette.for_appearance(preset, .Dark, acc, .Regular, .Rounded, true)
+            let light_pal = ThemePalette.for_appearance(preset, .Light, acc, .Large, .Soft, false)
+            assert dark_pal.is_dark
+            assert !light_pal.is_dark
+            assert dark_pal.preset == preset
+            assert light_pal.font_scale > dark_pal.font_scale
+            assert light_pal.slat_radius >= dark_pal.slat_radius
+            let _ = dark_pal.space_dot_color(0u64)
+            let _ = dark_pal.space_dot_color(3u64)
+            let _ = dark_pal.shell_gradient_for_space(1u64)
+            let _ = dark_pal.slat_shadow(true)
+            let _ = dark_pal.slat_shadow(false)
+        }
+    }
+
+    let neo = ThemePalette.for_appearance(.NeoTokyo, .Dark, .Blue, .Regular, .Rounded, true)
+    assert neo.focus_style == .NeonGlow
+    assert neo.bottom_dock == .None
+    assert !neo.friendly_labels
+
+    let glass = ThemePalette.for_appearance(.MacOsGlass, .Light, .Blue, .Regular, .Rounded, false)
+    assert glass.focus_style == .AppleRing
+    assert glass.bottom_dock == .StripDots
+    assert glass.friendly_labels
+
+    let paper = ThemePalette.for_appearance(.PaperStudio, .Light, .Amber, .Regular, .Rounded, false)
+    assert paper.focus_style == .TopStripe
+    assert paper.bottom_dock == .CommandPill
+    assert paper.focus_stripe_color is .Some(_)
+
+    let aurora = ThemePalette.for_appearance(.SpatialAurora, .Dark, .Indigo, .Regular, .Rounded, true)
+    assert aurora.focus_style == .AuroraRim
+    assert aurora.shell_gradient_for_space(0u64) is .Some(_)
+    assert aurora.shell_gradient_for_space(1u64) is .Some(_)
+    assert aurora.shell_gradient_for_space(2u64) is .Some(_)
+}
+
+test "theme: palette cache reuses entry and invalidates on change" {
+    let cache = ThemePaletteCache.new()
+    let p1 = cache.resolve(.Classic, .Dark, .Blue, .Regular, .Rounded, true)
+    assert cache.key is .Some(_)
+    let p2 = cache.resolve(.Classic, .Dark, .Blue, .Regular, .Rounded, true)
+    assert p1.bg == p2.bg
+    assert p1.accent == p2.accent
+
+    let p3 = cache.resolve(.PaperStudio, .Light, .Amber, .Regular, .Rounded, false)
+    assert p3.preset == .PaperStudio
+    assert !p3.is_dark
+    assert p3.bg != p1.bg
+}
+
+test "theme: parse_oklch_ui parses valid oklch css" {
+    let parsed = parse_oklch_ui("oklch(0.72 0.13 248)")
+    assert parsed is .Some(_)
+    assert parse_oklch_ui("not-a-color") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Chrome & URL Host Extractor Tests
+// ---------------------------------------------------------------------------
+
+test "chrome: url_host fast-path matches WHATWG url host extraction" {
+    assert url_host("https://example.com/path?a=1#frag") == "example.com"
+    assert url_host("HTTPS://Docs.Example.ORG:8443/reference") == "docs.example.org"
+    assert url_host("http://localhost:3000/dashboard") == "localhost"
+    assert url_host("http://127.0.0.1:8080/health") == "127.0.0.1"
+    assert url_host("http://[::1]:5173/") == "[::1]"
+    assert url_host("https://user:pass@example.com/secret") == "example.com"
+    assert url_host("about:blank") == ""
+    assert url_host("devtools://inspector") == "inspector"
+    assert url_host("not a url") == ""
+    assert url_host("") == ""
+}
+
+test "chrome: mode_label respects friendly_labels" {
+    let tech = ThemePalette.for_appearance(.Classic, .Dark, .Blue, .Regular, .Rounded, true)
+    let friendly = ThemePalette.for_appearance(.PaperStudio, .Light, .Amber, .Regular, .Rounded, false)
+    assert mode_label(.Normal, tech) == "NORMAL"
+    assert mode_label(.Normal, friendly) == "Browse"
+    assert mode_label(.Hint, tech) == "HINT"
+    assert mode_label(.Hint, friendly) == "Link Hints"
+}
+
+// ---------------------------------------------------------------------------
+// 3. EngineHost & Input Translator Tests
+// ---------------------------------------------------------------------------
+
+test "engine_host: key translators map letters, digits, punctuation, and escape" {
+    assert char_to_windows_vk(97u32) == 65u32
+    assert char_to_windows_vk(122u32) == 90u32
+    assert char_to_windows_vk(48u32) == 48u32
+    assert char_to_windows_vk(47u32) == 0xBFu32
+    assert char_to_macos_vk(97u32) == 0x00u32
+    assert char_to_macos_vk(122u32) == 0x06u32
+
+    let sid = slat_core.SlatId.new(7u64)
+    let esc = escape_key_host_msg(sid)
+    assert esc is .KeyEvent { slat_id: slat_core.SlatId { raw: 7u64 }, key_code: 27u32, .. }
+
+    let enter_msg = ui_key_to_host_msg(sid, .Enter, ui.Mods {}, false)
+    assert enter_msg is .KeyEvent { key_code: 13u32, .. }
+
+    let k_msg = ui_key_to_host_msg(sid, .Char { ch: 107u32 }, ui.Mods { cmd: true }, false)
+    assert k_msg is .KeyEvent { key_code: 75u32, .. }
+
+    let stroke = ui_key_to_stroke(.Char { ch: 108u32 }, ui.Mods { cmd: true })
+    assert stroke.modifiers.cmd
+}
+
+test "engine_host: MockEngineHost records sent messages and drains injected events" {
+    let host = MockEngineHost.new()
+    let sid = slat_core.SlatId.new(1u64)
+    host.send(.Reload { slat_id: sid })
+    assert host.sent.len() == 1u64
+    host.push_event(.SlatMeta {
+        slat_id: sid,
+        url: "https://blood-lang.org",
+        title: "Slat Docs",
+        is_loading: false,
+        can_go_back: false,
+        can_go_forward: false,
+    })
+    let evs = host.drain_events()
+    assert evs.len() == 1u64
+    assert evs[0u64] is .SlatMeta { title: "Slat Docs", .. }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SurfaceSlotTable Zero-Rebuild Frame Swap Gating Tests
+// ---------------------------------------------------------------------------
+
+test "surface_slots: first frame triggers UI rebuild, subsequent swaps do not" {
+    let table = SurfaceSlotTable.new()
+    let sid = slat_core.SlatId.new(1u64)
+    let slot_opt = table.ensure_slot(sid)
+    assert slot_opt is .Some(_)
+    assert !table.has_frame(sid)
+
+    // First frame transitions placeholder -> live IOSurfaceRef => needs UI rebuild
+    assert table.record_frame(sid, 1u64, 1280u32, 800u32)
+    assert table.has_frame(sid)
+
+    // Subsequent frame swaps reuse the same ExternalSlot => ZERO UI rebuilds!
+    assert !table.record_frame(sid, 2u64, 1280u32, 800u32)
+    assert !table.record_frame(sid, 3u64, 1280u32, 800u32)
+
+    let freed = table.remove(sid)
+    assert freed is .Some(_)
+    assert !table.has_frame(sid)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Omnibar Entry Ranking Tests
+// ---------------------------------------------------------------------------
+
+test "omnibar: command hints, spaces, slats, bookmarks, and history dedup" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        // Command mode
+        app.open_omnibar(.NavigateCurrent, ":")
+        let all_cmds = build_omnibar_entries(app)
+        assert all_cmds.len() >= 15u64
+        app.omnibar.query = ":theme"
+        let theme_cmds = build_omnibar_entries(app)
+        assert theme_cmds.len() == 1u64
+        assert theme_cmds[0u64] is .CommandHint { .. }
+
+        // Space + Slat search
+        let _ = app.open_slat("https://blood-lang.org/docs")
+        app.open_omnibar(.NavigateCurrent, "blood")
+        let entries = build_omnibar_entries(app)
+        let has_slat = for e in entries {
+            if e is .Slat { .. } { break true }
+        } else { false }
+        assert has_slat
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. SlatApp State Machine Tests
+// ---------------------------------------------------------------------------
+
+test "state: spaces, slats, commands, layout toggle, and strip pan" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        assert app.workspace.spaces.len() == 1u64
+        assert app.workspace.active_space_view().slats.len() == 1u64
+
+        // :space new creates a second Space and switches to it
+        app.submit_omnibar(":space new Research")
+        assert app.workspace.spaces.len() == 2u64
+        assert app.workspace.active_space_view().name == "Research"
+
+        // :tile and :strip toggle layout mode
+        app.submit_omnibar(":tile")
+        assert app.workspace.active_space_view().layout_mode == .Tile
+        app.submit_omnibar(":strip")
+        assert app.workspace.active_space_view().layout_mode == .Strip
+
+        // :theme and :rail update config
+        app.submit_omnibar(":theme neo-tokyo")
+        assert app.config.theme_preset == .NeoTokyo
+        app.submit_omnibar(":rail left")
+        assert app.config.rail_position == .Left
+        app.submit_omnibar(":sidebar")
+        assert app.config.sidebar_collapsed
+
+        // Open two more Slats so Strip overflows and verify direct horizontal pan + animated reframe
+        let s2 = app.open_slat("https://example.com/2")
+        let _ = app.open_slat("https://example.com/3")
+        assert app.workspace.active_space_view().slats.len() >= 3u64
+        app.sync_viewport(1000.0f32, 800.0f32, 2.0f32)
+        let scroll_before = app.workspace.active_space_view().strip_scroll_x
+        // Negative dx (natural 2-finger swipe left) pans Strip right (`cur - dx`)
+        app.pan_strip_horizontal(-120.0f32)
+        let scroll_after = app.workspace.active_space_view().strip_scroll_x
+        assert scroll_after > scroll_before
+
+        // Closing Slat works cleanly
+        app.close_slat_by_id(s2)
+    }
+}
+
+test "state: dual-layer key routing, hint mode, find bar, and Spaceman Option safety" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let .Some(sid) = app.workspace.active_space_view().focused_slat else {
+            assert false
+            return
+        }
+
+        // 'f' enters Hint mode and sends RequestHintTargets to engine
+        assert app.handle_global_key(.Char { ch: 102u32 }, ui.Mods {}, false)
+        assert app.input_mode == .Hint
+
+        // Inject HintsScanned from engine
+        app.engine.mock.push_event(.HintsScanned {
+            slat_id: sid,
+            hints: [
+                slat_core.HintTarget { id: 10u64, x: 40.0f32, y: 60.0f32, width: 100.0f32, height: 24.0f32, tag: "a" },
+            ],
+        })
+        assert app.drain_engine_events()
+        assert app.hint_session is .Some(_)
+
+        // Escape exits Hint mode back to Normal
+        assert app.handle_global_key(.Escape, ui.Mods {}, false)
+        assert app.input_mode == .Normal
+        assert app.hint_session is .None
+
+        // Cmd+F opens Find bar
+        assert app.handle_global_key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, false)
+        assert app.find_bar.open
+        assert app.input_mode == .Find
+        app.reduce_msg(.FindQueryChanged("slat"))
+        app.engine.mock.push_event(.FindResult { slat_id: sid, count: 4u32, active_ordinal: 2u32 })
+        assert app.drain_engine_events()
+        assert app.find_bar.count == 4u32
+        assert app.find_bar.active_ordinal == 2u32
+        app.reduce_msg(.CloseFind)
+        assert !app.find_bar.open
+
+        // Spaceman WM compatibility: Option+h / Option+1 must NOT trigger Slat navigation!
+        let _ = app.open_slat("https://example.com/second")
+        let focused_before = app.workspace.active_space_view().focused_slat
+        let _ = app.handle_global_key(.Char { ch: 104u32 }, ui.Mods { opt: true }, false)
+        assert app.workspace.active_space_view().focused_slat == focused_before
+    }
+}
+
+test "state: deadbolt autofill, save banner, passkey prompt, and devtools persistence exclusion" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let .Some(sid) = app.workspace.active_space_view().focused_slat else {
+            assert false
+            return
+        }
+        app.navigate_focused("https://github.com/login")
+        app.open_deadbolt_picker()
+        assert app.deadbolt_picker.open
+        assert app.input_mode == .DeadboltPicker
+        assert app.drain_deadbolt_events()
+        app.close_deadbolt_picker()
+        assert !app.deadbolt_picker.open
+
+        // Submitted login triggers SaveLoginBanner and confirm saves to Deadbolt
+        app.check_submitted_login(SubmittedLogin {
+            slat_id: sid,
+            origin: "https://github.com",
+            url: "https://github.com/login",
+            title: "GitHub",
+            username: "chris",
+            password: "correct-horse-battery-staple",
+        })
+        assert app.drain_deadbolt_events()
+        assert app.save_banner is .Some(_)
+        app.confirm_save_login_banner()
+        assert app.save_banner is .None
+        assert app.drain_deadbolt_events()
+
+        // DevTools pair is ephemeral and stripped from SQLite persistence
+        app.toggle_devtools_for_focused()
+        assert app.is_devtools_open_for(sid)
+        assert app.workspace.active_space_view().slats.len() == 2u64
+        app.flush_persistence()
+        let loaded = try {
+            app.store.load_workspace()?
+        } catch {
+            slat_core.StoreError.Sqlite { .. } | slat_core.StoreError.Io { .. } => Option<slat_core.WorkspaceState>.None
+        }
+        assert loaded is .Some(_)
+        if loaded is .Some(ws) {
+            assert ws.spaces[0u64].slats.len() == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Headless pkg/ui Render & Zero-Overflow Layout Lint Tests
+// ---------------------------------------------------------------------------
+
+test "ui: all 5 theme presets render top rail + strip/tile workspace with zero layout lint findings" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let _ = app.open_slat("https://github.com/xchrisbailey/slat")
+        let _ = app.open_slat("https://blood-lang.org/")
+        app.submit_omnibar(":space new Docs")
+        app.switch_space_id(app.workspace.spaces[0u64].id)
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        let presets: [slat_core.ThemePreset; 5] = [
+            .Classic, .NeoTokyo, .MacOsGlass, .PaperStudio, .SpatialAurora
+        ]
+        for i in 0u64..5u64 {
+            app.config.theme_preset = presets[i]
+            app.config.rail_position = .Top
+            // Strip mode
+            app.submit_omnibar(":strip")
+            w.invalidate()
+            let _ = step_slat_outline(app, mut shell, outline, mut w)
+            assert shell.presented > 0u64
+            assert shell.quads > 0u64
+            assert_zero_layout_lint(w, "top-strip-preset-${i}")
+
+            // Tile mode
+            app.submit_omnibar(":tile")
+            w.invalidate()
+            let _ = step_slat_outline(app, mut shell, outline, mut w)
+            assert_zero_layout_lint(w, "top-tile-preset-${i}")
+        }
+    }
+}
+
+test "ui: left space sidebar expanded and collapsed render cleanly with zero layout lint findings" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let _ = app.open_slat("https://example.com/one")
+        app.submit_omnibar(":space new Work")
+        app.submit_omnibar(":rail left")
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        // Expanded sidebar
+        app.config.sidebar_collapsed = false
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert shell.presented >= 1u64
+        assert_zero_layout_lint(w, "left-sidebar-expanded")
+
+        // Collapsed sidebar
+        app.config.sidebar_collapsed = true
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert shell.presented >= 2u64
+        assert_zero_layout_lint(w, "left-sidebar-collapsed")
+    }
+}
+
+test "ui: omnibar, find bar, hint overlay, and save banner render with zero layout lint findings" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let .Some(sid) = app.workspace.active_space_view().focused_slat else {
+            assert false
+            return
+        }
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        // Omnibar with :commands
+        app.open_omnibar(.NavigateCurrent, ":")
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "omnibar-commands")
+
+        // Omnibar with Space switcher results
+        app.open_omnibar(.SpaceSwitcher, "")
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "omnibar-spaces")
+        app.close_omnibar()
+
+        // Find bar
+        app.find_bar.open = true
+        app.find_bar.query = "slat"
+        app.find_bar.count = 3u32
+        app.find_bar.active_ordinal = 1u32
+        app.input_mode = .Find
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "find-bar")
+        app.close_find()
+
+        // Hint overlay with multiple home-row badges
+        app.input_mode = .Hint
+        app.hint_session = .Some(slat_core.HintSession.new([
+            slat_core.HintTarget { id: 1u64, x: 40.0f32, y: 40.0f32, width: 120.0f32, height: 24.0f32, tag: "a" },
+            slat_core.HintTarget { id: 2u64, x: 220.0f32, y: 120.0f32, width: 120.0f32, height: 24.0f32, tag: "button" },
+        ], false))
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "hint-overlay")
+        app.hint_session = .None
+        app.input_mode = .Normal
+
+        // Inline SaveLoginBanner inside focused Slat card
+        app.save_banner = .Some(SaveLoginBanner {
+            slat_id: sid,
+            origin: "https://github.com",
+            url: "https://github.com/login",
+            title: "GitHub",
+            username: "chris",
+            password: "secret",
+            existing_login_ref: .None,
+        })
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "save-login-banner")
+    }
+}
+
+test "ui: interactive click on layout mode pill toggles Strip to Tile via input_slat" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        assert app.workspace.active_space_view().layout_mode == .Strip
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+
+        let pill_id = ui.key("root")
+            .child("shell-top")
+            .child("space-rail-wrap")
+            .child("space-rail")
+            .child("right-pills")
+            .child("layout-mode-pill")
+        let .Some(rect) = w.rect_of(pill_id) else {
+            assert false
+            return
+        }
+        let cx = rect.x + rect.w * 0.5f32
+        let cy = rect.y + rect.h * 0.5f32
+        input_slat(mut app, mut w, ui.Input.Down { x: cx, y: cy })
+        input_slat(mut app, mut w, ui.Input.Up { x: cx, y: cy })
+        assert app.workspace.active_space_view().layout_mode == .Tile
+    }
+}

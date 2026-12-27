@@ -1,0 +1,322 @@
+namespace slat_app
+
+/// Helper returning a copy of `c` with its alpha channel scaled by `factor` (clamped to `0..=1`).
+@inline
+pub fn color_alpha(c: ui.Color, factor: f32) -> ui.Color {
+    let a = slat_core.f32_clamp(c.a * factor, 0.0f32, 1.0f32)
+    ui.Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+/// ASCII case-insensitive prefix match helper for `url_host`.
+priv fn ascii_starts_with_ci(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        let b = bytes[i]
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts ASCII uppercase bytes in `slice` into a lowercase `str`.
+priv fn ascii_to_lower_slice(slice: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(slice.len())
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Fallback authority/host parser matching WHATWG `url::Url::parse(raw).host_str()`
+/// for non-http schemes (`devtools://`, `file://`), userinfo (`user:pass@host`),
+/// and IPv6 literals (`[::1]:5173`).
+priv fn url_host_fallback(raw_url: str) -> str {
+    let bytes: [u8] = raw_url
+    let n = bytes.len()
+    if n == 0u64 {
+        return ""
+    }
+    // Locate "://" after a valid ASCII scheme ([A-Za-z][A-Za-z0-9+.-]*)
+    let first = bytes[0]
+    let first_alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !first_alpha {
+        return ""
+    }
+    let sep_idx: Option<u64> = .None
+    for i in 1u64..n {
+        let b = bytes[i]
+        if b == 58u8 {
+            if i + 2u64 < n && bytes[i + 1u64] == 47u8 && bytes[i + 2u64] == 47u8 {
+                sep_idx = .Some(i + 3u64)
+            }
+            break
+        }
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 43u8
+            || b == 45u8
+            || b == 46u8
+        if !ok {
+            return ""
+        }
+    }
+    let .Some(auth_start) = sep_idx else { return "" }
+    // Authority ends at '/', '?', '#', or '\\'
+    let auth_end = n
+    for i in auth_start..n {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= auth_start {
+        return ""
+    }
+    // Strip optional userinfo up to the last '@' inside authority
+    let host_start = auth_start
+    for i in auth_start..auth_end {
+        if bytes[i] == 64u8 {
+            host_start = i + 1u64
+        }
+    }
+    if host_start >= auth_end {
+        return ""
+    }
+    // IPv6 literal `[...]`
+    if bytes[host_start] == 91u8 {
+        let close_opt: Option<u64> = .None
+        for i in (host_start + 1u64)..auth_end {
+            if bytes[i] == 93u8 {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(close_i) = close_opt else { return "" }
+        return ascii_to_lower_slice(bytes[host_start..(close_i + 1u64)])
+    }
+    // Host up to optional `:port`
+    let host_end = auth_end
+    for i in host_start..auth_end {
+        let b = bytes[i]
+        if b == 58u8 {
+            host_end = i
+            break
+        }
+        if b <= 0x20u8 || b >= 0x7fu8 {
+            return ""
+        }
+    }
+    if host_end <= host_start {
+        return ""
+    }
+    ascii_to_lower_slice(bytes[host_start..host_end])
+}
+
+/// Fast-path host extractor for display in chrome headers, sidebars, and overview cards.
+/// Avoids full URL parsing for standard ASCII `http(s)://` URLs while preserving parity
+/// with `url::Url::parse(raw).host_str()` on edge cases.
+pub fn url_host(raw_url: str) -> str {
+    let bytes: [u8] = raw_url
+    let n = bytes.len()
+    let scheme_len: u64 = if ascii_starts_with_ci(bytes, "https://") {
+        8u64
+    } else if ascii_starts_with_ci(bytes, "http://") {
+        7u64
+    } else {
+        return url_host_fallback(raw_url)
+    }
+
+    let rest_len = n - scheme_len
+    let end = rest_len
+    let colon: Option<u64> = .None
+    let needs_fallback = false
+    let has_upper = false
+
+    for i in 0u64..rest_len {
+        let b = bytes[scheme_len + i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        } else if b == 58u8 {
+            if colon is .None {
+                colon = .Some(i)
+            } else {
+                needs_fallback = true
+                break
+            }
+        } else if b == 64u8 || b == 91u8 || b == 93u8 || b == 37u8 || b == 92u8 || b <= 0x20u8 || b >= 0x7fu8 {
+            needs_fallback = true
+            break
+        } else if b >= 65u8 && b <= 90u8 && (colon is .None) {
+            has_upper = true
+        }
+    }
+
+    if !needs_fallback {
+        let host_len = match colon {
+            .Some(c) => c
+            .None => end
+        }
+        if host_len > 0u64 {
+            let host_slice = bytes[scheme_len..(scheme_len + host_len)]
+            if has_upper {
+                return ascii_to_lower_slice(host_slice)
+            }
+            return std.text.from_utf8_slice(host_slice) ?? ""
+        }
+    }
+
+    url_host_fallback(raw_url)
+}
+
+/// Returns the user-facing mode label matching the active theme preset's tone.
+pub fn mode_label(mode: slat_core.InputMode, palette: ThemePalette) -> str {
+    if palette.friendly_labels {
+        mode.friendly_label()
+    } else {
+        mode.label()
+    }
+}
+
+/// UTF-8 safe single-line text elision with `"…"` so single-line labels never overflow narrow boxes.
+pub fn elide_text(raw: str, max_chars: u64) -> str from {} {
+    let bytes: [u8] = raw
+    if max_chars == 0u64 || bytes.is_empty() {
+        return ""
+    }
+    let count: u64 = 0u64
+    let cut_byte: u64 = bytes.len()
+    let exceeded = for i in 0u64..bytes.len() {
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            if count == max_chars - 1u64 {
+                cut_byte = i
+            }
+            count = count + 1u64
+            if count > max_chars {
+                break true
+            }
+        }
+    } else { false }
+    if !exceeded {
+        return raw.clone()
+    }
+    let prefix = std.text.from_utf8_slice(bytes[0u64..cut_byte]) ?? ""
+    "${prefix}…"
+}
+
+/// Style for a frosted translucent modal surface (Omnibar, Settings, Space Manager, etc.).
+pub fn modal_card_style(palette: ThemePalette) -> ui.Style {
+    ui.Style {
+        bg: .Some(palette.surface_glass),
+        border_w: 1.0f32,
+        border: .Some(palette.border_elevated),
+        radius: 14.0f32,
+        corners: .Rounded,
+        clip_children: true,
+        frost: 0.82f32,
+        shadow_blur: 32.0f32,
+        shadow_dy: 14.0f32,
+        shadow_alpha: palette.modal_shadow_alpha(),
+    }
+}
+
+/// Style for a compact floating surface (Find bar, pagination pill, bottom dock, toasts).
+pub fn floating_card_style(palette: ThemePalette, radius: f32) -> ui.Style {
+    let corners: ui.CornerShape = if radius >= 100.0f32 { .Capsule } else { .Rounded }
+    ui.Style {
+        bg: .Some(palette.surface_glass),
+        border_w: 1.0f32,
+        border: .Some(palette.border_elevated),
+        radius: if radius >= 100.0f32 { 0.0f32 } else { radius },
+        corners,
+        frost: 0.78f32,
+        shadow_blur: 20.0f32,
+        shadow_dy: 8.0f32,
+        shadow_alpha: palette.floating_shadow_alpha(),
+    }
+}
+
+/// Whisper-quiet 1pt horizontal hairline divider.
+pub fn draw_hairline_h(mut v: ui.View<SlatMsg>, key: str, palette: ThemePalette) {
+    let st = v.style(ui.Style { bg: .Some(palette.border_subtle) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0f32 }, style: st })
+}
+
+/// Whisper-quiet 1pt vertical hairline divider of the given height in points.
+pub fn draw_hairline_v(mut v: ui.View<SlatMsg>, key: str, height: f32, palette: ThemePalette) {
+    let st = v.style(ui.Style { bg: .Some(palette.border_subtle) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0f32 }, h: .Fixed { pt: height }, style: st })
+}
+
+/// Circular indicator dot sized in points.
+pub fn draw_status_dot(mut v: ui.View<SlatMsg>, key: str, dot_color: ui.Color, size: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(dot_color),
+        corners: .Circle,
+    })
+    v.rect(key, ui.Box {
+        w: .Fixed { pt: size },
+        h: .Fixed { pt: size },
+        style: st,
+    })
+}
+
+/// Recessed monospace keycap pill for keyboard shortcuts.
+pub fn draw_kbd_pill(mut v: ui.View<SlatMsg>, key: str, label: str, palette: ThemePalette) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(palette.well),
+        border_w: 1.0f32,
+        border: .Some(palette.border_subtle),
+        radius: 5.0f32,
+        pad: ui.Insets.xy(6.0f32, 2.0f32),
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(palette.fg_muted),
+        font: palette.font_mono(10.5f32),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box {
+        w: .Hug,
+        h: .Hug,
+        align: .Center,
+        justify: .Center,
+        style: pill_st,
+    }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+}
+
+/// Borderless 24x24 icon close button with subtle hover/press wash.
+pub fn draw_close_button(mut v: ui.View<SlatMsg>, key: str, palette: ThemePalette, move msg: SlatMsg) {
+    let btn_st = v.style(ui.Style {
+        hover_bg: .Some(palette.surface_hover),
+        pressed_bg: .Some(palette.surface_press),
+        radius: 7.0f32,
+    })
+    let icon_st = v.style(ui.Style {
+        color: .Some(palette.fg_muted),
+        font: palette.font_sans(14.0f32, 500.0f32),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 24.0f32 },
+        h: .Fixed { pt: 24.0f32 },
+        align: .Center,
+        justify: .Center,
+        style: btn_st,
+    }) { mut v =>
+        v.text("x", "×", icon_st)
+    }
+    v.on_click(move msg)
+}
