@@ -108,12 +108,17 @@ priv struct CliConfig {
 }
 
 priv fn default_profile_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            return std.path.join(home, "Library/Application Support/slat/profile")
+    if std.sys.Env.var("SLAT_PROFILE_DIR") is .Some(explicit) {
+        if !explicit.is_empty() {
+            return explicit
         }
     }
-    "/tmp/slat-profile"
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, "Library/Application Support/slat/profile-blood")
+        }
+    }
+    "/tmp/slat-profile-blood"
 }
 
 priv fn downloads_dir() -> str needs { std.sys.Env } {

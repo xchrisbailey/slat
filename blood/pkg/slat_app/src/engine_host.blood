@@ -297,14 +297,21 @@ pub fn locate_engine_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs, Sl
     .None
 }
 
-/// Default profile directory `$HOME/Library/Application Support/slat/profile`.
+/// Default Chromium profile directory `$HOME/Library/Application Support/slat/profile-blood`
+/// (isolated from Rust `Slat.app`'s `profile` so both apps can run side-by-side without
+/// colliding on Chromium's `SingletonLock`; overridable via `SLAT_PROFILE_DIR`).
 pub fn default_profile_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            return "${home}/Library/Application Support/slat/profile"
+    if std.sys.Env.var("SLAT_PROFILE_DIR") is .Some(explicit) {
+        if !explicit.is_empty() {
+            return explicit
         }
     }
-    "/tmp/slat-profile"
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "${home}/Library/Application Support/slat/profile-blood"
+        }
+    }
+    "/tmp/slat-profile-blood"
 }
 
 /// Default filter list cache directory `$HOME/Library/Application Support/slat/filters`.
