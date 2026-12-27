@@ -12,6 +12,9 @@ use tokio::net::{UnixListener, UnixStream};
 /// Default per-line frame cap (4 MiB) to bound memory on malformed or runaway streams.
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum buffer capacity retained across sends by [`IpcWriter`].
+const MAX_RETAINED_WRITE_BUF_BYTES: usize = 64 * 1024;
+
 /// Errors produced by `AF_UNIX` NDJSON framing or transport operations.
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -170,6 +173,22 @@ where
                     });
                 }
 
+                if self.buf.is_empty() {
+                    let raw_line = &available[..newline_pos];
+                    if raw_line.iter().all(u8::is_ascii_whitespace) {
+                        self.reader.consume(consumed);
+                        continue;
+                    }
+                    let line = std::str::from_utf8(raw_line)
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+                    let decoded = match line {
+                        Ok(s) => decode_ndjson_line(s).map_err(IpcError::from),
+                        Err(io_err) => Err(IpcError::Io(io_err)),
+                    };
+                    self.reader.consume(consumed);
+                    return Ok(Some(decoded?));
+                }
+
                 self.buf.extend_from_slice(&available[..newline_pos]);
                 self.reader.consume(consumed);
 
@@ -206,6 +225,7 @@ where
 #[derive(Debug)]
 pub struct IpcWriter<T, W = OwnedWriteHalf> {
     writer: W,
+    buf: Vec<u8>,
     max_line_bytes: usize,
     _marker: PhantomData<fn(&T)>,
 }
@@ -215,6 +235,7 @@ impl<T, W> IpcWriter<T, W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer,
+            buf: Vec::with_capacity(512),
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             _marker: PhantomData,
         }
@@ -239,15 +260,26 @@ where
 {
     /// Serializes `msg` as a `\n`-terminated JSON line and flushes it to the socket.
     pub async fn send(&mut self, msg: &T) -> Result<(), IpcError> {
-        let mut bytes = serde_json::to_vec(msg)?;
-        bytes.push(b'\n');
-        if bytes.len() > self.max_line_bytes {
+        self.buf.clear();
+        serde_json::to_writer(&mut self.buf, msg)?;
+        self.buf.push(b'\n');
+        let len = self.buf.len();
+        if len > self.max_line_bytes {
+            self.buf.clear();
+            if self.buf.capacity() > MAX_RETAINED_WRITE_BUF_BYTES {
+                self.buf.shrink_to(MAX_RETAINED_WRITE_BUF_BYTES);
+            }
             return Err(IpcError::LineTooLarge {
-                len: bytes.len(),
+                len,
                 max: self.max_line_bytes,
             });
         }
-        self.writer.write_all(&bytes).await?;
+        let res = self.writer.write_all(&self.buf).await;
+        if self.buf.capacity() > MAX_RETAINED_WRITE_BUF_BYTES {
+            self.buf.clear();
+            self.buf.shrink_to(MAX_RETAINED_WRITE_BUF_BYTES);
+        }
+        res?;
         self.writer.flush().await?;
         Ok(())
     }
@@ -440,7 +472,7 @@ mod tests {
         let writer = tokio::spawn(async move {
             let mut stream = connect_raw(&client_path).await.expect("connect");
             stream
-                .write_all(br#"{"type":"ready","version""#)
+                .write_all(br#"{"ready":{"version""#)
                 .await
                 .expect("write partial");
             stream.shutdown().await.expect("shutdown");

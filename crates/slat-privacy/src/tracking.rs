@@ -2,40 +2,53 @@
 
 use url::Url;
 
-const TRACKING_EXACT_PARAMS: [&str; 22] = [
-    "fbclid",
-    "gclid",
-    "dclid",
-    "gbraid",
-    "wbraid",
-    "msclkid",
-    "mc_cid",
-    "mc_eid",
-    "igshid",
-    "igsh",
-    "si",
-    "yclid",
-    "_hsenc",
-    "_hsmi",
-    "mkt_tok",
-    "vero_id",
-    "oly_enc_id",
-    "oly_anon_id",
-    "rb_clickid",
-    "s_cid",
-    "twclid",
-    "wickedid",
-];
-
-fn is_tracking_param(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("utm_") || TRACKING_EXACT_PARAMS.contains(&lower.as_str())
+fn is_tracking_param_bytes(name: &[u8]) -> bool {
+    let n = name.len();
+    if n >= 4
+        && name[0].eq_ignore_ascii_case(&b'u')
+        && name[1].eq_ignore_ascii_case(&b't')
+        && name[2].eq_ignore_ascii_case(&b'm')
+        && name[3] == b'_'
+    {
+        return true;
+    }
+    match n {
+        2 => name.eq_ignore_ascii_case(b"si"),
+        4 => name.eq_ignore_ascii_case(b"igsh"),
+        5 => {
+            name.eq_ignore_ascii_case(b"gclid")
+                || name.eq_ignore_ascii_case(b"dclid")
+                || name.eq_ignore_ascii_case(b"yclid")
+                || name.eq_ignore_ascii_case(b"_hsmi")
+                || name.eq_ignore_ascii_case(b"s_cid")
+        }
+        6 => {
+            name.eq_ignore_ascii_case(b"fbclid")
+                || name.eq_ignore_ascii_case(b"gbraid")
+                || name.eq_ignore_ascii_case(b"wbraid")
+                || name.eq_ignore_ascii_case(b"mc_cid")
+                || name.eq_ignore_ascii_case(b"mc_eid")
+                || name.eq_ignore_ascii_case(b"igshid")
+                || name.eq_ignore_ascii_case(b"_hsenc")
+                || name.eq_ignore_ascii_case(b"twclid")
+        }
+        7 => {
+            name.eq_ignore_ascii_case(b"msclkid")
+                || name.eq_ignore_ascii_case(b"mkt_tok")
+                || name.eq_ignore_ascii_case(b"vero_id")
+        }
+        8 => name.eq_ignore_ascii_case(b"wickedid"),
+        10 => name.eq_ignore_ascii_case(b"oly_enc_id") || name.eq_ignore_ascii_case(b"rb_clickid"),
+        11 => name.eq_ignore_ascii_case(b"oly_anon_id"),
+        _ => false,
+    }
 }
 
-/// Strips known tracking query parameters from `raw_url` while keeping functional query
-/// parameters and any URL fragment intact. Returns `None` when nothing changed or `raw_url` is
-/// not an HTTP(S) URL.
-pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
+fn is_tracking_param(name: &str) -> bool {
+    is_tracking_param_bytes(name.as_bytes())
+}
+
+fn strip_tracking_params_url_fallback(raw_url: &str) -> Option<String> {
     let mut parsed = Url::parse(raw_url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -63,6 +76,113 @@ pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
         }
     }
     Some(parsed.into())
+}
+
+/// Strips known tracking query parameters from `raw_url` while keeping functional query
+/// parameters and any URL fragment intact. Returns `None` when nothing changed or `raw_url` is
+/// not an HTTP(S) URL.
+pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
+    let bytes = raw_url.as_bytes();
+    let len = bytes.len();
+
+    let scheme_len = if len >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if len >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return None;
+    };
+
+    let mut q_pos = len;
+    let mut hash_pos = len;
+    for (idx, &b) in bytes.iter().enumerate().skip(scheme_len) {
+        if b == b'?' && q_pos == len {
+            q_pos = idx;
+        } else if b == b'#' {
+            hash_pos = idx;
+            break;
+        }
+    }
+    if q_pos == len || q_pos <= scheme_len {
+        return None;
+    }
+
+    let q_start = q_pos + 1;
+    let q_end = hash_pos;
+
+    // Zero-allocation fast scan: bail out immediately if no tracking param is present.
+    // Fall back to full `url::Url` parsing if any parameter key contains `%` or `+`.
+    let mut any_stripped = false;
+    let mut pos = q_start;
+    while pos <= q_end {
+        let mut seg_end = pos;
+        let mut eq_pos = q_end;
+        let mut key_needs_decode = false;
+        while seg_end < q_end && bytes[seg_end] != b'&' {
+            let b = bytes[seg_end];
+            if b == b'=' && eq_pos == q_end {
+                eq_pos = seg_end;
+            } else if eq_pos == q_end && (b == b'%' || b == b'+') {
+                key_needs_decode = true;
+            }
+            seg_end += 1;
+        }
+        if key_needs_decode {
+            return strip_tracking_params_url_fallback(raw_url);
+        }
+        let key_end = eq_pos.min(seg_end);
+        if seg_end > pos && is_tracking_param_bytes(&bytes[pos..key_end]) {
+            any_stripped = true;
+            // Continue scanning remaining keys only if we haven't checked for percent-encoding yet;
+            // no need to re-scan once we know a fallback could only matter for encoded keys, so
+            // check remaining keys for `%`/`+` during rebuild or break when clean.
+            break;
+        }
+        if seg_end >= q_end {
+            break;
+        }
+        pos = seg_end + 1;
+    }
+    if !any_stripped {
+        return None;
+    }
+
+    // Second pass: rebuild directly into a `String` (all split points are ASCII bytes).
+    let mut out = String::with_capacity(len);
+    out.push_str(&raw_url[..q_pos]);
+    let mut wrote_query = false;
+    let mut pos = q_start;
+    while pos <= q_end {
+        let mut seg_end = pos;
+        let mut eq_pos = q_end;
+        let mut key_needs_decode = false;
+        while seg_end < q_end && bytes[seg_end] != b'&' {
+            let b = bytes[seg_end];
+            if b == b'=' && eq_pos == q_end {
+                eq_pos = seg_end;
+            } else if eq_pos == q_end && (b == b'%' || b == b'+') {
+                key_needs_decode = true;
+            }
+            seg_end += 1;
+        }
+        if key_needs_decode {
+            return strip_tracking_params_url_fallback(raw_url);
+        }
+        let key_end = eq_pos.min(seg_end);
+        if seg_end > pos && !is_tracking_param_bytes(&bytes[pos..key_end]) {
+            out.push(if wrote_query { '&' } else { '?' });
+            out.push_str(&raw_url[pos..seg_end]);
+            wrote_query = true;
+        }
+        if seg_end >= q_end {
+            break;
+        }
+        pos = seg_end + 1;
+    }
+    if hash_pos < len {
+        out.push_str(&raw_url[hash_pos..]);
+    }
+    Some(out)
 }
 
 /// Applies strict-origin cross-origin referrer hardening and HTTPS->HTTP downgrade clearing.
@@ -112,6 +232,78 @@ mod tests {
     use super::*;
     use tear_pbt::r#gen as pbt_gen;
     use tear_pbt::prelude::*;
+
+    const TRACKING_EXACT_PARAMS: [&str; 22] = [
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "igsh",
+        "si",
+        "yclid",
+        "_hsenc",
+        "_hsmi",
+        "mkt_tok",
+        "vero_id",
+        "oly_enc_id",
+        "oly_anon_id",
+        "rb_clickid",
+        "s_cid",
+        "twclid",
+        "wickedid",
+    ];
+
+    #[test]
+    fn fast_matcher_covers_every_exact_tracking_param_case_insensitively() {
+        for param in TRACKING_EXACT_PARAMS {
+            assert!(is_tracking_param(param), "missing lowercase {param}");
+            assert!(
+                is_tracking_param(&param.to_ascii_uppercase()),
+                "missing uppercase {param}"
+            );
+        }
+        assert!(is_tracking_param("utm_source"));
+        assert!(is_tracking_param("UTM_MEDIUM"));
+        assert!(!is_tracking_param("utm"));
+        assert!(!is_tracking_param("keep"));
+        assert!(!is_tracking_param("session_id"));
+    }
+
+    #[test]
+    fn strips_tracking_params_edge_cases() {
+        // Query-like syntax inside a fragment must never be touched.
+        assert_eq!(
+            strip_tracking_params("https://example.com/page#section?utm_source=1"),
+            None
+        );
+        // Uppercase scheme & tracking param names.
+        assert_eq!(
+            strip_tracking_params("HTTPS://example.com/p?UTM_SOURCE=mail&keep=1&FBCLID=abc#top"),
+            Some("HTTPS://example.com/p?keep=1#top".to_string())
+        );
+        // Percent-encoded tracking key falls back to url::Url decoding.
+        assert_eq!(
+            strip_tracking_params("https://example.com/p?%75tm_source=mail&keep=1#sec"),
+            Some("https://example.com/p?keep=1#sec".to_string())
+        );
+        // Tracking param followed by percent-encoded tracking key.
+        assert_eq!(
+            strip_tracking_params("https://example.com/p?fbclid=1&%67clid=2&keep=1"),
+            Some("https://example.com/p?keep=1".to_string())
+        );
+        // Valueless functional parameter is preserved cleanly.
+        assert_eq!(
+            strip_tracking_params("https://example.com/p?keep&fbclid=1"),
+            Some("https://example.com/p?keep".to_string())
+        );
+        // Missing authority before query returns None.
+        assert_eq!(strip_tracking_params("http://?utm_source=1"), None);
+    }
 
     #[test]
     fn strips_tracking_params_preserving_functional_params_and_fragment() {
