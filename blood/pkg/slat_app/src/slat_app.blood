@@ -201,40 +201,37 @@ pub fn route_slat_event(
     alive
 }
 
-/// Decodes a `HostEvent` with `kind == EV_KEY` into a `ui.KeyIn` for Slat's global `KeyRouter`.
-priv fn decode_host_key(ev: ui.engine.HostEvent) -> Option<ui.KeyIn> {
-    let a = ev.a
-    if a == ui.engine.HOST_KEY_TAB { return .Some(.Tab) }
-    if a == ui.engine.HOST_KEY_ENTER { return .Some(.Enter) }
-    if a == ui.engine.HOST_KEY_ESCAPE { return .Some(.Escape) }
-    if a == ui.engine.HOST_KEY_SPACE { return .Some(.Space) }
-    if a == ui.engine.HOST_KEY_BACKSPACE { return .Some(.Backspace) }
-    if a == ui.engine.HOST_KEY_UP { return .Some(.Up) }
-    if a == ui.engine.HOST_KEY_DOWN { return .Some(.Down) }
-    if a == ui.engine.HOST_KEY_LEFT { return .Some(.Left) }
-    if a == ui.engine.HOST_KEY_RIGHT { return .Some(.Right) }
-    if a == ui.engine.HOST_KEY_DELETE { return .Some(.Delete) }
-    if a == ui.engine.HOST_KEY_HOME { return .Some(.Home) }
-    if a == ui.engine.HOST_KEY_END { return .Some(.End) }
-    if a == ui.engine.HOST_KEY_PAGE_UP { return .Some(.PageUp) }
-    if a == ui.engine.HOST_KEY_PAGE_DOWN { return .Some(.PageDown) }
-    if a >= ui.engine.HOST_KEY_F1 && a <= ui.engine.HOST_KEY_F12 {
-        return .Some(.F { n: (a - ui.engine.HOST_KEY_F1 + 1).to_u8() })
-    }
-    if a > 0 && a <= 0x10FFFF {
-        return .Some(.Char { ch: a.to_u32() })
-    }
-    .None
+/// Classification of a native `EV_KEY` / `EV_TEXT` host event for Slat's Dual-Layer keyboard router.
+@derive(Copy, Eq, Show)
+pub enum HostKeyRoute {
+    /// Not a keyboard key/text event (or empty/unmapped key payload).
+    NotKey,
+    /// Route to `SlatApp.handle_global_key` (Vimium commands, global `Cmd+*` shortcuts, modal keys, or CEF page forwarding).
+    GlobalKey { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool },
+    /// Route to `pkg/ui` (`route_slat_event` / `input_slat`) for active text-field modals.
+    UiField,
 }
 
-/// Decodes `HostEvent.mods` bitmask into `ui.Mods`.
-priv fn decode_host_mods(bits: u32) -> ui.Mods {
-    ui.Mods {
-        shift: (bits & 1u32) != 0u32,
-        ctrl: (bits & 2u32) != 0u32,
-        opt: (bits & 4u32) != 0u32,
-        cmd: (bits & 8u32) != 0u32,
+/// Decodes an `EV_RESIZE` `HostEvent` into clamped logical window `(width, height)` in points
+/// using `pkg/ui`'s official `HostEvent.input` fixed-point (`1/16 pt`) decoder.
+pub fn decode_resize_event(ev: ui.engine.HostEvent) -> Option<(f32, f32)> {
+    if ev.kind != ui.engine.EV_RESIZE {
+        return .None
     }
+    match ev.input(0.0f32, 0.0f32) {
+        .Some(ui.Input.Resize { width, height }) => {
+            .Some((slat_core.f32_max(width, 1.0f32), slat_core.f32_max(height, 1.0f32)))
+        }
+        _ => .None
+    }
+}
+
+/// Syncs `app`'s workspace viewport from full logical window dimensions `(win_w, win_h)`.
+pub fn sync_app_window_size(mut app: SlatApp, win_w: f32, win_h: f32) {
+    let rw = slat_core.f32_max(win_w, 1.0f32)
+    let rh = slat_core.f32_max(win_h, 1.0f32)
+    let (rl, rt) = app.active_rail_insets(rw)
+    app.sync_viewport(slat_core.f32_max(rw - rl, 1.0f32), slat_core.f32_max(rh - rt, 1.0f32), 2.0f32)
 }
 
 /// Returns true when a text field modal (Omnibar, Find bar, Library, Space Manager, or non-recording Settings) owns keyboard input.
@@ -243,6 +240,76 @@ priv fn text_field_overlay_active(app: SlatApp) -> bool {
         return app.settings.recording_action.is_none()
     }
     app.omnibar.open || app.find_bar.open || app.library.open || app.space_manager.open
+}
+
+/// Classifies an `EV_KEY` / `EV_TEXT` `HostEvent` via `pkg/ui`'s official `HostEvent.input` decoder
+/// (`ui.engine.mac_key` and `ui.engine.mac_mods`).
+/// - When `text_field_overlay_active(app)` is true:
+///   - Text-editing `Cmd` chords (`ui.edit_key(key, mods)` is not `.Pass`, e.g. `Cmd+A/C/V/X/Z`,
+///     `Cmd+Shift+Z`, `Cmd+Left/Right/Backspace/Delete`) and all non-`Cmd` keys stay in `.UiField`.
+///   - All other `Cmd+*` shortcuts (`Cmd+L`, `Cmd+K`, `Cmd+,`, `Cmd+T`, `Cmd+W`, `Cmd+1..9`,
+///     `Cmd+Shift+O`, `Cmd+Shift+P`, `Cmd+Q`, etc.) preempt to `.GlobalKey`.
+/// - Otherwise both `EV_KEY` and `EV_TEXT` go to `.GlobalKey`.
+pub fn classify_host_key_event(app: SlatApp, ev: ui.engine.HostEvent) -> HostKeyRoute {
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT {
+        return .NotKey
+    }
+    let decoded = ev.input(0.0f32, 0.0f32)
+    let .Some(ui.Input.Key { key, mods }) = decoded else {
+        return .NotKey
+    }
+    if text_field_overlay_active(app) {
+        if mods.cmd && (ui.edit_key(key, mods) is .Pass) {
+            let is_repeat = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+            return .GlobalKey { key, mods, is_repeat }
+        }
+        return .UiField
+    }
+    let is_repeat = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+    .GlobalKey { key, mods, is_repeat }
+}
+
+/// Headless equivalent of `run_live_app`'s `HostEvent` dispatch loop (used by regression tests).
+/// Returns `true` when the scene needs a rebuild/step.
+pub fn dispatch_live_host_event(
+    mut app: SlatApp,
+    mut w: ui.Scene<SlatMsg>,
+    ev: ui.engine.HostEvent,
+) -> bool needs { slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, SlatMacPlatform, SlatMacSys } {
+    if ev.kind == ui.engine.EV_QUIT {
+        app.flush_persistence()
+        app.engine.shutdown()
+        app.quit_requested = true
+        return false
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        if decode_resize_event(ev) is .Some((rw, rh)) {
+            sync_app_window_size(mut app, rw, rh)
+            input_slat(mut app, mut w, ui.Input.Resize { width: rw, height: rh })
+        }
+        let _ = SlatMacPlatform.configure_window_chrome()
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match classify_host_key_event(app, ev) {
+            .GlobalKey { key, mods, is_repeat } => {
+                let _ = app.handle_global_key(key, mods, is_repeat)
+                return true
+            }
+            .UiField => {
+                if ev.input(0.0f32, 0.0f32) is .Some(inp) {
+                    input_slat(mut app, mut w, inp)
+                }
+                return true
+            }
+            .NotKey => return false
+        }
+    }
+    if ev.input(0.0f32, 0.0f32) is .Some(inp) {
+        input_slat(mut app, mut w, inp)
+        return true
+    }
+    false
 }
 
 /// Syncs pending window-level side effects (focusing Omnibar/Find fields, font reload, window drag,
@@ -455,18 +522,23 @@ priv fn run_live_app() -> u8
                         let _ = fw.rearm()
                     }
                 } else if ev.kind == ui.engine.EV_RESIZE {
-                    let rw = slat_core.f32_max(ev.a.to_f32(), 1.0f32)
-                    let rh = slat_core.f32_max(ev.b.to_f32(), 1.0f32)
-                    input_slat(mut app, mut w, ui.Input.Resize { width: rw, height: rh })
-                    let (rl, rt) = app.active_rail_insets(rw)
-                    app.sync_viewport(slat_core.f32_max(rw - rl, 1.0f32), slat_core.f32_max(rh - rt, 1.0f32), 2.0f32)
+                    if decode_resize_event(ev) is .Some((rw, rh)) {
+                        sync_app_window_size(mut app, rw, rh)
+                    }
+                    let _ = route_slat_event(mut app, mut sh, mut w, ev)
+                    let _ = SlatMacPlatform.configure_window_chrome()
                     need_rebuild = true
-                } else if ev.kind == ui.engine.EV_KEY && !text_field_overlay_active(app) {
-                    if decode_host_key(ev) is .Some(key_in) {
-                        let mods = decode_host_mods(ev.mods)
-                        let is_rep = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
-                        let _ = app.handle_global_key(key_in, mods, is_rep)
-                        need_rebuild = true
+                } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+                    match classify_host_key_event(app, ev) {
+                        .GlobalKey { key, mods, is_repeat } => {
+                            let _ = app.handle_global_key(key, mods, is_repeat)
+                            need_rebuild = true
+                        }
+                        .UiField => {
+                            let _ = route_slat_event(mut app, mut sh, mut w, ev)
+                            need_rebuild = true
+                        }
+                        .NotKey => {}
                     }
                 } else {
                     let _ = route_slat_event(mut app, mut sh, mut w, ev)

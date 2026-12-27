@@ -532,3 +532,179 @@ test "ui: interactive click on layout mode pill toggles Strip to Tile via input_
         assert app.workspace.active_space_view().layout_mode == .Tile
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Live HostEvent Regression Tests (EV_RESIZE, EV_KEY mods, EV_TEXT, modal preemption)
+// ---------------------------------------------------------------------------
+
+test "live_events: EV_RESIZE divides 1/16pt fixed-point dimensions and keeps settings-pill on screen" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        // HostEvent packs EV_RESIZE dimensions as w * 16 and h * 16.
+        let resize_ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_RESIZE,
+            mods: 0u32,
+            a: 1360 * 16,
+            b: 860 * 16,
+            t_ns: 1_000_000u64,
+        }
+        assert dispatch_live_host_event(mut app, mut w, resize_ev)
+        assert app.last_viewport_w == 1360.0f32
+        assert app.last_viewport_h == 860.0f32 - SPACE_RAIL_HEIGHT
+
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "live-resize-1360x860")
+
+        let settings_id = ui.key("root")
+            .child("shell-top")
+            .child("space-rail-wrap")
+            .child("space-rail")
+            .child("right-pills")
+            .child("settings-pill")
+        let .Some(srect) = w.rect_of(settings_id) else {
+            assert false
+            return
+        }
+        assert srect.x > 0.0f32
+        assert srect.x < 1360.0f32
+        assert srect.x + srect.w <= 1360.0f32
+
+        // Resizing down to 1080x720 must re-sync viewport and keep settings-pill inside 1080pt.
+        let resize_small = ui.engine.HostEvent {
+            kind: ui.engine.EV_RESIZE,
+            mods: 0u32,
+            a: 1080 * 16,
+            b: 720 * 16,
+            t_ns: 2_000_000u64,
+        }
+        assert dispatch_live_host_event(mut app, mut w, resize_small)
+        assert app.last_viewport_w == 1080.0f32
+        assert app.last_viewport_h == 720.0f32 - SPACE_RAIL_HEIGHT
+
+        w.invalidate()
+        let _ = step_slat_outline(app, mut shell, outline, mut w)
+        assert_zero_layout_lint(w, "live-resize-1080x720")
+
+        let .Some(srect2) = w.rect_of(settings_id) else {
+            assert false
+            return
+        }
+        assert srect2.x > 0.0f32
+        assert srect2.x + srect2.w <= 1080.0f32
+    }
+}
+
+test "live_events: EV_KEY Cmd bit 0 opens Omnibar, SpaceSwitcher, Settings toggle, Overview, and Slats" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+
+        // Ctrl+L (bit 3 = 8u32, NOT Cmd) must NOT open Omnibar.
+        let ctrl_l = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8u32, a: 108, b: 0, t_ns: 10u64 }
+        assert dispatch_live_host_event(mut app, mut w, ctrl_l)
+        assert !app.omnibar.open
+
+        // Cmd+L (bit 0 = 1u32) opens Omnibar in NavigateCurrent mode.
+        let cmd_l = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 108, b: 0, t_ns: 20u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_l)
+        assert app.omnibar.open
+        assert app.omnibar.mode == .NavigateCurrent
+
+        // Cmd+K (bit 0 = 1u32) while Omnibar is open preempts to SpaceSwitcher mode.
+        let cmd_k = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 107, b: 0, t_ns: 30u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_k)
+        assert app.omnibar.open
+        assert app.omnibar.mode == .SpaceSwitcher
+
+        // Cmd+, (a = 44, bit 0 = 1u32) while Omnibar is open switches cleanly to Settings.
+        let cmd_comma = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 44, b: 0, t_ns: 40u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_comma)
+        assert app.settings.open
+        assert !app.omnibar.open
+
+        // Pressing Cmd+, again while Settings is open toggles Settings closed.
+        assert dispatch_live_host_event(mut app, mut w, cmd_comma)
+        assert !app.settings.open
+
+        // Cmd+Shift+O (bit 0 | bit 1 = 3u32) toggles Overview.
+        let cmd_shift_o = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 3u32, a: 111, b: 0, t_ns: 50u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_shift_o)
+        assert app.overview.open
+        assert dispatch_live_host_event(mut app, mut w, cmd_shift_o)
+        assert !app.overview.open
+
+        // Cmd+T opens a second Slat and Cmd+W closes it (not the whole window).
+        let slats_before = app.workspace.active_space_view().slats.len()
+        let cmd_t = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 116, b: 0, t_ns: 60u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_t)
+        assert app.workspace.active_space_view().slats.len() == slats_before + 1u64
+
+        let cmd_w = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 119, b: 0, t_ns: 70u64 }
+        assert dispatch_live_host_event(mut app, mut w, cmd_w)
+        assert app.workspace.active_space_view().slats.len() == slats_before
+        assert !app.quit_requested
+    }
+}
+
+test "live_events: EV_TEXT routes bare printable keys in Normal mode and edits inside text-field modals" {
+    provide { std.sys.Host, slat_core.SlatSqliteSys, slat_ipc.SlatMachSys, SlatMacSys, SlatMacPlatformFake(FakeMacConfig {}) } {
+        let app = make_test_app()?
+        defer app.close()
+
+        let w = ui.Scene.open<SlatMsg>(4096u64, INITIAL_WINDOW_W, INITIAL_WINDOW_H)
+
+        // Bare 'o' via EV_TEXT (b = 111) opens Omnibar in NavigateCurrent mode.
+        let text_o = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 111, t_ns: 10u64 }
+        assert dispatch_live_host_event(mut app, mut w, text_o)
+        assert app.omnibar.open
+        assert app.omnibar.mode == .NavigateCurrent
+
+        // While Omnibar is open: Cmd+C / Cmd+V / Cmd+A / Cmd+X / Cmd+Z / Cmd+Shift+Z / Cmd+Left / Cmd+Backspace
+        // must route to the UI text field (not global key router), while Cmd+, routes to global key!
+        let cmd_c = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99, b: 0, t_ns: 20u64 }
+        let cmd_v = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 0, t_ns: 21u64 }
+        let cmd_a = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 97, b: 0, t_ns: 22u64 }
+        let cmd_x = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 120, b: 0, t_ns: 23u64 }
+        let cmd_z = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 122, b: 0, t_ns: 24u64 }
+        let cmd_shift_z = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 3u32, a: 122, b: 0, t_ns: 25u64 }
+        let cmd_left = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: ui.engine.HOST_KEY_LEFT, b: 0, t_ns: 26u64 }
+        let cmd_bs = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: ui.engine.HOST_KEY_BACKSPACE, b: 0, t_ns: 27u64 }
+        let text_q = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 113, t_ns: 28u64 }
+        let cmd_comma = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 44, b: 0, t_ns: 29u64 }
+
+        assert classify_host_key_event(app, cmd_c) == .UiField
+        assert classify_host_key_event(app, cmd_v) == .UiField
+        assert classify_host_key_event(app, cmd_a) == .UiField
+        assert classify_host_key_event(app, cmd_x) == .UiField
+        assert classify_host_key_event(app, cmd_z) == .UiField
+        assert classify_host_key_event(app, cmd_shift_z) == .UiField
+        assert classify_host_key_event(app, cmd_left) == .UiField
+        assert classify_host_key_event(app, cmd_bs) == .UiField
+        assert classify_host_key_event(app, text_q) == .UiField
+        assert classify_host_key_event(app, cmd_comma) is .GlobalKey { .. }
+
+        app.close_omnibar()
+        assert !app.omnibar.open
+
+        // Shift+O via EV_TEXT (b = 79, mods = 2u32 Shift) opens Omnibar in NavigateNewSlat mode.
+        let text_shift_o = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2u32, a: 0, b: 79, t_ns: 30u64 }
+        assert dispatch_live_host_event(mut app, mut w, text_shift_o)
+        assert app.omnibar.open
+        assert app.omnibar.mode == .NavigateNewSlat
+        app.close_omnibar()
+
+        // '?' via EV_TEXT (b = 63, mods = 2u32 Shift) opens Help overlay.
+        let text_help = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 2u32, a: 0, b: 63, t_ns: 40u64 }
+        assert dispatch_live_host_event(mut app, mut w, text_help)
+        assert app.help_open
+    }
+}
