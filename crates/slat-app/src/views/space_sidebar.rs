@@ -7,7 +7,7 @@ use crate::updater::UpdateState;
 use crate::views::chrome;
 use crate::views::settings_panel::SettingsTab;
 use crate::views::space_rail::{layout_glyph, overview_glyph};
-use rune::{Color, El, Family, PointerEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, El, Family, HelpKey, PointerEvent, ScrollSpec, Tx, col, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode, SlatRect};
 use slat_deadbolt::VaultStatus;
 
@@ -882,6 +882,8 @@ fn collapsed_view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) 
                 .radius(7.0)
                 .continuous_corners()
                 .center()
+                .help("Settings")
+                .help_keys([HelpKey::cmd(), HelpKey::text(",")])
                 .fill(if state.settings.open {
                     palette.surface_active
                 } else {
@@ -892,7 +894,14 @@ fn collapsed_view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32) 
                 .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
                     app.toggle_settings();
                 })
-                .child(text("···").font(compact_style).color(palette.fg_muted)),
+                .child(chrome::settings_icon(
+                    if state.settings.open {
+                        palette.fg
+                    } else {
+                        palette.fg_muted
+                    },
+                    14.0,
+                )),
         );
 
     let mut sidebar = col()

@@ -7338,4 +7338,74 @@ mod tests {
         );
         assert_eq!(app.workspace.slat(sid).unwrap().1.blocked_count, 7);
     }
+
+    #[test]
+    fn headless_top_rail_settings_icon_button_layout_a11y_and_click() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slat-settings-icon.db");
+        let app = make_test_app(&db_path);
+
+        let mut rt = App::new(app_spec(|| unreachable!()))
+            .with_state(app)
+            .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+
+        let assert_settings_icon_btn = |elements: &[rune::ElementInfo], expected_size: [f32; 2]| {
+            let btn = elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some("settings-pill"))
+                .expect("settings-pill button must exist");
+            assert_eq!(btn.role, "button");
+            assert_eq!(btn.rect[2], expected_size[0]);
+            assert_eq!(btn.rect[3], expected_size[1]);
+            assert!(
+                btn.accessible_name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Settings")),
+                "expected accessible_name starting with Settings, got {:?}",
+                btn.accessible_name
+            );
+            let [bx, by, bw, bh] = btn.rect;
+            let has_icon = elements.iter().any(|el| {
+                el.role == "icon"
+                    && (el.path.starts_with(&btn.path)
+                        || (el.rect[0] >= bx
+                            && el.rect[1] >= by
+                            && el.rect[0] + el.rect[2] <= bx + bw
+                            && el.rect[1] + el.rect[3] <= by + bh))
+            });
+            assert!(has_icon, "settings-pill must contain an icon element");
+        };
+
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "top rail overflow warnings: {:?}",
+            rt.overflow_warnings()
+        );
+        assert_settings_icon_btn(&rt.elements(), [24.0, 24.0]);
+
+        rt.click("settings-pill");
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.input_mode, InputMode::Settings);
+        rt.click("settings-pill");
+        assert!(!rt.state.settings.open);
+        assert_eq!(rt.state.input_mode, InputMode::Normal);
+
+        rt.update(|app, _tx| {
+            app.set_rail_position(RailPosition::Left);
+            app.config.sidebar_collapsed = true;
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "collapsed left sidebar overflow warnings: {:?}",
+            rt.overflow_warnings()
+        );
+        assert_settings_icon_btn(&rt.elements(), [30.0, 26.0]);
+
+        rt.click("settings-pill");
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.input_mode, InputMode::Settings);
+    }
 }
