@@ -6,7 +6,7 @@ use crate::theme::ThemePalette;
 use crate::updater::UpdateState;
 use crate::views::chrome;
 use crate::views::settings_panel::SettingsTab;
-use rune::{Color, El, Family, PointerEvent, Shadow, Tx, col, el, row, text};
+use rune::{Color, El, Family, HelpKey, PointerEvent, Shadow, Tx, col, el, row, text};
 use slat_core::{Action, InputMode, LayoutMode, ThemePreset};
 use slat_deadbolt::VaultStatus;
 
@@ -511,12 +511,13 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32, win_w:
     let settings_pill = el()
         .key("settings-pill")
         .role("button")
-        .h(24.0)
-        .px(8.0)
+        .size(24.0, 24.0)
         .radius(7.0)
         .continuous_corners()
         .center()
         .shrink_by(0.0)
+        .help("Settings")
+        .help_keys([HelpKey::cmd(), HelpKey::text(",")])
         .fill(if state.settings.open {
             palette.surface_active
         } else {
@@ -528,15 +529,14 @@ pub fn view(state: &SlatApp, palette: &ThemePalette, titlebar_inset: f32, win_w:
         .on_press(|app: &mut SlatApp, _tx: &mut Tx| {
             app.toggle_settings();
         })
-        .child(
-            text("Settings")
-                .font(compact_style)
-                .color(if state.settings.open {
-                    palette.fg
-                } else {
-                    palette.fg_muted
-                }),
-        );
+        .child(chrome::settings_icon(
+            if state.settings.open {
+                palette.fg
+            } else {
+                palette.fg_muted
+            },
+            14.0,
+        ));
 
     let help_pill = el()
         .key("help-pill")

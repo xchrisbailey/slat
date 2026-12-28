@@ -2,7 +2,7 @@
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
-use rune::{BackdropBlur, Color, El, Family, Transition, Tx, el, text};
+use rune::{BackdropBlur, Color, El, Family, Icon, Transition, Tx, el, icon, text};
 use slat_core::InputMode;
 use std::borrow::Cow;
 
@@ -115,6 +115,32 @@ pub fn mode_label(mode: InputMode, palette: &ThemePalette) -> &'static str {
     }
 }
 
+static SETTINGS_GEAR_ICON: Icon = Icon {
+    name: "slat-settings-gear",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M9.25 5.80Q10.25 5.22 10.40 4.08L10.49 3.43Q10.64 2.30 11.78 2.30"#,
+        r#"L12.22 2.30Q13.36 2.30 13.51 3.43L13.60 4.08Q13.75 5.22 14.75 5.80"#,
+        r#"L16.00 6.52Q16.99 7.09 18.06 6.65L18.66 6.40Q19.72 5.97 20.30 6.96"#,
+        r#"L20.51 7.34Q21.09 8.33 20.18 9.03L19.66 9.43Q18.75 10.13 18.75 11.28"#,
+        r#"L18.75 12.72Q18.75 13.87 19.66 14.57L20.18 14.97Q21.09 15.67 20.51 16.66"#,
+        r#"L20.30 17.04Q19.72 18.03 18.66 17.60L18.06 17.35Q16.99 16.91 16.00 17.48"#,
+        r#"L14.75 18.20Q13.75 18.78 13.60 19.92L13.51 20.57Q13.36 21.70 12.22 21.70"#,
+        r#"L11.78 21.70Q10.64 21.70 10.49 20.57L10.40 19.92Q10.25 18.78 9.25 18.20"#,
+        r#"L8.00 17.48Q7.01 16.91 5.94 17.35L5.34 17.60Q4.28 18.03 3.70 17.04"#,
+        r#"L3.49 16.66Q2.91 15.67 3.82 14.97L4.34 14.57Q5.25 13.87 5.25 12.72"#,
+        r#"L5.25 11.28Q5.25 10.13 4.34 9.43L3.82 9.03Q2.91 8.33 3.49 7.34"#,
+        r#"L3.70 6.96Q4.28 5.97 5.34 6.40L5.94 6.65Q7.01 7.09 8.00 6.52L9.25 5.80Z""#,
+        r#" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.85"/>"#,
+    ),
+};
+
+/// Monochrome 6-tooth settings gear SVG icon tinted to `color`.
+pub fn settings_icon(color: Color, size: f32) -> El {
+    icon(&SETTINGS_GEAR_ICON, size).color(color).shrink_by(0.0)
+}
+
 /// Borderless 24x24 icon close button with subtle hover/press wash and press scale feedback.
 pub fn close_button(
     key_name: &str,
@@ -181,6 +207,16 @@ pub fn kbd_pill(label: &str, palette: &ThemePalette) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_gear_icon_is_valid_svg() {
+        assert_eq!(SETTINGS_GEAR_ICON.view_box(), Some([0.0, 0.0, 24.0, 24.0]));
+        let svg = format!(
+            r#"<svg viewBox="0 0 {} {}">{}</svg>"#,
+            SETTINGS_GEAR_ICON.view, SETTINGS_GEAR_ICON.view, SETTINGS_GEAR_ICON.body
+        );
+        assert!(rune::admit_icon_svg(&svg).is_ok());
+    }
 
     #[test]
     fn url_host_fast_path_matches_url_parse() {

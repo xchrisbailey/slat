@@ -1,4 +1,4 @@
-//! Extensible Settings modal overlay (`Cmd+,`, `:settings`, or top-rail `Settings` pill).
+//! Extensible Settings modal overlay (`Cmd+,`, `:settings`, or top-rail settings icon button).
 
 use crate::state::SlatApp;
 use crate::theme::ThemePalette;
