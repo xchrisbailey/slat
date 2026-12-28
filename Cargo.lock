@@ -2844,7 +2844,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slat-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rune",
  "serde",
@@ -2863,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "slat-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "slat-deadbolt"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "deadbolt-client",
  "deadbolt-proto",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "slat-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cef",
  "cef-dll-sys",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "slat-ipc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "rune",
@@ -2925,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "slat-privacy"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "adblock",
  "serde",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "slat-tear"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "deadbolt-client",
  "deadbolt-proto",
