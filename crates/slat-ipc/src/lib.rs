@@ -4,7 +4,9 @@ pub mod mach_rx;
 pub mod protocol;
 pub mod socket;
 
-pub use mach_rx::{FRAME_MSG_ID, MachPipeError, MachSurfacePipe, MachSurfaceSender};
+pub use mach_rx::{
+    FRAME_MSG_ID, MachPipeError, MachSurfacePipe, MachSurfaceSender, OwnedIoSurface,
+};
 pub use protocol::{
     ContextMenuContext, CursorKind, EditCommand, EngineMsg, HintTarget, HostMsg, KeyEventKind,
     Modifiers, MouseButton, PROTOCOL_VERSION, PasskeyAssertionPayload, PasskeyCreatedPayload,

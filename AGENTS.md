@@ -27,6 +27,7 @@ Issues and specs live in GitHub Issues for `xchrisbailey/slat` via the `gh` CLI.
 - `crates/slat-engine`: minimal macOS CEF 158 OSR sidecar (`slat-engine` + `slat-engine-helper` packaged as `Slat Engine.app`).
 - `crates/slat-app`: native macOS Rune UI, Vimium/Hint/Deadbolt UX, crash recovery, and headless `--smoke` harness (`#![forbid(unsafe_code)]`).
 - `crates/slat-tear`: `tear-host` model-based & concurrent test suites (`ui-state-machine`, `engine-ipc-recovery`, `deadbolt-passkey-async`, `osr-frame-pipeline`, `#![forbid(unsafe_code)]`).
+- `crates/slat-bench`: Rust benchmark runner for the Rust vs Blood comparison, driven by `benchmarks/run-all.sh` in [`xchrisbailey/slat-blood`](https://github.com/xchrisbailey/slat-blood) (`#![forbid(unsafe_code)]`).
 
 ## Verification Gate
 
