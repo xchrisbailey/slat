@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUBRIC_VERSION="v0.4.0"
+          RUBRIC_VERSION="v0.4.1"
           mkdir -p "$RUNNER_TEMP/rubric"
           curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/xchrisbailey/rubric/main/install.sh" \
             | sh -s -- --version "$RUBRIC_VERSION" --dir "$RUNNER_TEMP/rubric" --no-modify-path --no-completions
